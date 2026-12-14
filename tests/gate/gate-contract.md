@@ -37,6 +37,6 @@ the build and check areas so the copies do not recurse into the harness.
 - **When:** The gate runs on the unchanged copy (`OMP_RPC_GATE_SELF_CHECK=0`, as the
   embedded harness's affirmative control) or the normal invocation runs on the
   repository.
-- **Then:** `lake build` succeeds, every recorded check area (`tests/wire/run.sh`) runs
-  and passes, and the gate exits zero.
+- **Then:** `lake build` succeeds, every recorded check area (`tests/wire/run.sh`,
+  `tests/chunk/run.sh`) runs and passes, and the gate exits zero.
 - **Why:** A passing tree builds the library and leaves every check area green.
