@@ -1,0 +1,200 @@
+# ROADMAP — 0.1.0
+
+0.1.0 delivers the omp session RPC protocol as a Lean library in two halves: a pure model
+under `OmpRpc/` — the frame values, the JSONL wire codec, the v2 chunk reassembler, the
+correlation engine, the session lifecycle driver, and the spawn-options model — and a
+concrete implementation under `packages/transport-leanin/` that spawns `omp --mode rpc`
+and carries the model's actions over the child's stdio with LeanIn.
+
+## Protocol decisions
+
+- **Protocol v2 only.** The client sends `negotiate_protocol` for version 2 the moment the
+  `ready` frame advertises it in `supportedProtocolVersions`, and refuses to start against
+  a server that advertises only `1`, with an error naming the versions the server offers.
+  The v1 lossy degradation paths — oversized responses answered as failures, elided event
+  fields — are not modelled. The `ready` frame is parsed as data, so a v1 fallback stays
+  an additive change rather than a rebuilt one.
+- **Typed in tiers.** Tier 1 (P1) covers the `ready`, `response` and lifecycle frames plus
+  the prompting, state, session and protocol commands, fully typed. Tier 2 (P6) covers
+  conversation content: content blocks, `message_update` deltas, and the `get_messages`
+  payloads. An unknown-frame constructor carrying raw JSON remains for forward
+  compatibility; frames outside the two tiers arrive as a typed envelope first and widen
+  when a consumer asks.
+- **Checks never call a model or a network service.** The model is exercised against
+  scripted JSONL sequences and fake children; the transport's live check spawns a real
+  `omp` and stops at handshake, state, parse recovery and shutdown with no model call. An
+  end-to-end prompt against a live model is a reported smoke run, never the gate.
+
+## Items
+
+| Id | Item | Depends on |
+| --- | --- | --- |
+| P1 | Tier-1 protocol values and wire codec | — |
+| P2 | v2 chunk reassembly | P1 |
+| P3 | Spawn options model | P1 |
+| P4 | Session engine | P1, P2 |
+| P5 | Session lifecycle driver | P4 |
+| P6 | Conversation message content | P5 |
+| P7 | LeanIn transport package | P3, P5, P6 |
+| P8 | 0.1.0 documentation | P7 |
+
+Most of the chain is deliberately serial: each core module imports the one before it
+(`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
+list sets the order. The first free pair is P2 and P3 — the spawn-options model reaches
+no further than the values it builds arguments from.
+
+## Gate and delivery
+
+- The gate is `nix develop "path:$PWD" -c tests/gate/run.sh`: it builds the library, then
+  runs every `tests/*/run.sh` it finds, exiting nonzero on the first failure. P1 creates
+  it. Each check area is self-contained — its own `run.sh`, and its own Lake package
+  where it needs one — so adding a check never edits the root `lakefile.lean` or the
+  gate itself.
+- Items merge into `dag/0-1-0` from their own branches; the whole result leaves as one
+  draft pull request against `main`. Continuous integration is advisory: the repository
+  has none yet, and the local gate is the evidence.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/0-1-0",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c tests/gate/run.sh",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "P1",
+      "title": "Tier-1 protocol values and wire codec",
+      "outcome": "Every tier-1 frame — ready, response, prompting/state/session/protocol commands, and the agent lifecycle events — encodes to and decodes from one JSONL line through checked entry points, with a typed refusal for malformed JSON, non-UTF-8 input, and frames over the advertised limit; the repository gate builds the library and runs every recorded check, exiting nonzero on a failure.",
+      "dependsOn": [],
+      "ownedPaths": ["OmpRpc/", "lakefile.lean", "tests/gate/", "tests/wire/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p1-wire",
+      "evidence": [
+        "tests/wire/run.sh: round-trip of every tier-1 frame through the public codec entry points",
+        "tests/wire/run.sh: typed refusals for malformed JSONL, non-UTF-8 bytes, and frames over the advertised limit",
+        "tests/gate/run.sh exits nonzero when any check fails"
+      ],
+      "commit": "feat: add tier-1 protocol values and wire codec"
+    },
+    {
+      "id": "P2",
+      "title": "v2 chunk reassembly",
+      "outcome": "An oversized stdout object announced by a negotiated v2 server reassembles from its rpc_chunk sequence in index order, and a sequence with a wrong chunkId, index, count or byteLength, an interleaved or interrupted sequence, or one crossing the advertised reassembly cap is refused with a typed error.",
+      "dependsOn": ["P1"],
+      "ownedPaths": ["OmpRpc/Chunk.lean", "tests/chunk/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p2-chunk",
+      "evidence": [
+        "tests/chunk/run.sh: valid reassembly concatenates decoded bytes in index order",
+        "tests/chunk/run.sh: rejection of wrong chunkId/index/count/byteLength, interleaved and interrupted sequences, and cap violations"
+      ],
+      "commit": "feat: add v2 chunk reassembly"
+    },
+    {
+      "id": "P3",
+      "title": "Spawn options model",
+      "outcome": "A spawn-options value renders to the exact omp argv and environment for RPC mode — mode, session selection, config isolation, model and workspace flags, environment passthrough — and refuses an @file argument and other flags RPC mode rejects, as a pure function with no I/O.",
+      "dependsOn": ["P1"],
+      "ownedPaths": ["OmpRpc/Spawn.lean", "tests/spawn/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p3-spawn",
+      "evidence": [
+        "tests/spawn/run.sh: golden argv and environment for each option combination",
+        "tests/spawn/run.sh: refusal of @file and RPC-mode-illegal flags"
+      ],
+      "commit": "feat: add spawn options model"
+    },
+    {
+      "id": "P4",
+      "title": "Session engine",
+      "outcome": "The engine drives a command stream to typed outcomes: responses matched to their id regardless of emission order, each accepted prompt completed exactly once through its response or prompt_result, the yield-versus-settled transitions reduced from the event sequence, protocol negotiation decided from the ready frame's advertised versions, and capability-gated fields withheld when the server does not advertise them.",
+      "dependsOn": ["P1", "P2"],
+      "ownedPaths": ["OmpRpc/Engine.lean", "tests/engine/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p4-engine",
+      "evidence": [
+        "tests/engine/run.sh: out-of-order response correlation by id",
+        "tests/engine/run.sh: exactly-once prompt completion across response and prompt_result",
+        "tests/engine/run.sh: negotiation refused against a ready frame advertising only version 1"
+      ],
+      "commit": "feat: add session engine"
+    },
+    {
+      "id": "P5",
+      "title": "Session lifecycle driver",
+      "outcome": "A session over injected hooks walks ready, negotiation, prompt, result, settled, drain and shutdown in order, surfacing spawn failure, recoverable parse errors, and the output-delivery deadline as typed failures, with no IO in the model itself.",
+      "dependsOn": ["P4"],
+      "ownedPaths": ["OmpRpc/Session.lean", "tests/session/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p5-session",
+      "evidence": [
+        "tests/session/run.sh: the full lifecycle against scripted hooks",
+        "tests/session/run.sh: typed failures for spawn failure, parse error, and the shutdown delivery deadline"
+      ],
+      "commit": "feat: add session lifecycle driver"
+    },
+    {
+      "id": "P6",
+      "title": "Conversation message content",
+      "outcome": "Conversation content — text, thinking and tool-call blocks, message_update deltas across fragmenting frames, and the get_messages payloads — decodes to typed values and reassembles to the delivered message, adopted by the engine and the driver with no JSON payload left on the tier-2 surface.",
+      "dependsOn": ["P5"],
+      "ownedPaths": [
+        "OmpRpc/Message.lean",
+        "OmpRpc/Value.lean",
+        "OmpRpc/Wire.lean",
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Session.lean",
+        "tests/message/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p6-messages",
+      "evidence": [
+        "tests/message/run.sh: content-block decode and delta reassembly across fragmented message_update frames",
+        "tests/message/run.sh: get_messages payloads decode to typed messages"
+      ],
+      "commit": "feat: type conversation message content"
+    },
+    {
+      "id": "P7",
+      "title": "LeanIn transport package",
+      "outcome": "A packages/transport-leanin client spawns omp --mode rpc through LeanIn's subprocess API, carries the engine's actions over the child's stdio with independent read and write loops, negotiates protocol v2, and shuts down cleanly against both a fake child and a real omp handshake that makes no model call.",
+      "dependsOn": ["P3", "P5", "P6"],
+      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p7-transport",
+      "evidence": [
+        "tests/transport/run.sh: spawn, handshake, and clean shutdown against a fake child emitting scripted frames",
+        "tests/transport/run.sh: recorded live omp handshake — ready, negotiate, get_state, parse recovery, stdin-close drain — with no model call"
+      ],
+      "commit": "feat: add LeanIn transport package"
+    },
+    {
+      "id": "P8",
+      "title": "0.1.0 documentation",
+      "outcome": "The README and AGENTS.md describe the shipped 0.1.0 surface — modules, packages, build, and every recorded check command — each claim verified against a clean checkout of the final tree.",
+      "dependsOn": ["P7"],
+      "ownedPaths": ["README.md", "AGENTS.md"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p8-docs",
+      "evidence": [
+        "README.md and AGENTS.md verified claim by claim against the final tree from a clean checkout",
+        "every AGENTS.md-recorded check command runs green from the gate"
+      ],
+      "commit": "docs: record the 0.1.0 surface and checks"
+    }
+  ]
+}
+```
