@@ -30,6 +30,19 @@ frame or a `prompt_result` with `sessionSettled := true` settles the session. Th
 settled transition is sticky and emitted exactly once; events carrying neither marker
 produce no transition. Other frames whose behavior belongs to later protocol slices are
 handled without a refusal.
+
+Protocol negotiation is decided once from the `ready` frame's advertised versions: the
+offered list is `supportedProtocolVersions` when present, else `[protocolVersion]` when
+present, else empty. When version 2 is offered the engine immediately replies with an
+engine-assigned `negotiate_protocol` command for version 2 and records the negotiation;
+otherwise it refuses with `EngineError.protocolUnsupported` naming the offered versions.
+A second `ready` frame after negotiation is refused as `EngineError.duplicateReady`, so
+negotiation is never emitted twice.
+
+The `ready` frame's `supportsBashExcludeFromContext := some true` records the bash
+capability. `submit` withholds a `bash` request's `excludeFromContext` (renders it as
+`none`) unless that capability is advertised; before any ready frame the capability is
+absent, so the field is withheld then too. The command still sends.
 -/
 
 /-- Lifecycle of a submitted prompt in the pending-prompt table. A completed entry stays
@@ -64,19 +77,28 @@ structure EngineState where
   pendingCommands : List (String × String) := []
   /-- Pending-prompt table: correlation id to its completion lifecycle. -/
   pendingPrompts : List (String × PromptProgress) := []
+  /-- Whether a `ready` frame advertising protocol version 2 launched negotiation. Once
+  set, a duplicate `ready` frame is refused rather than negotiated a second time. -/
+  negotiated : Bool := false
+  /-- Whether a `ready` frame advertised `supportsBashExcludeFromContext := some true`.
+  Until then the capability set is empty and `bash` withholds `excludeFromContext`. -/
+  supportsBashExcludeFromContext : Bool := false
   /-- Sticky settled flag: once a settlement is observed it stays set and no second
   settled transition is emitted. -/
   settled : Bool := false
   deriving BEq, Inhabited
 
 /-- A fresh engine state with the default frame limits, an idle assembler, correlation
-ids starting at 1, no pending commands or prompts, and no settlement recorded. -/
+ids starting at 1, no pending commands or prompts, no negotiation or advertised
+capability, and no settlement recorded. -/
 def EngineState.new : EngineState :=
   { assembler := ChunkAssembler.new
     maxFrameBytes := defaultMaxFrameBytes
     nextId := 1
     pendingCommands := []
     pendingPrompts := []
+    negotiated := false
+    supportsBashExcludeFromContext := false
     settled := false }
 
 /-- A host-issued request the engine renders to an outgoing command frame. -/
@@ -128,6 +150,12 @@ inductive EngineError where
   | chunk (error : ChunkError)
   /-- Decoding a reassembled frame failed. -/
   | wire (error : WireError)
+  /-- The `ready` frame offered no protocol version 2; `offered` lists the versions the
+  server advertised. -/
+  | protocolUnsupported (offered : List Int)
+  /-- A second `ready` frame arrived after negotiation had already been launched; no
+  second `negotiate_protocol` reply is emitted. -/
+  | duplicateReady
   deriving BEq, Repr, Inhabited
 
 /-- Remove the first entry with correlation id `id` from a pending table, returning its
@@ -163,6 +191,53 @@ private def removePrompt (id : String) (entries : List (String × PromptProgress
 
 private def uncorrelated (state : EngineState) (frame : Frame) : EngineStep :=
   { outcomes := [.uncorrelatedFrame frame], replies := [], state := state }
+
+/-- Decide protocol negotiation from a `ready` frame's advertised versions and record
+its limits and bash capability.
+
+The offered-version list is `supportedProtocolVersions` when present, else
+`[protocolVersion]` when present, else empty. When 2 is offered, the reply is a
+`negotiate_protocol` command for version 2 under the next engine-assigned id, that id is
+registered as pending, and the state records the negotiation. Otherwise the frame is
+refused with `protocolUnsupported offered`. A `ready` frame after negotiation is refused
+as `duplicateReady`, never a second negotiation emission. -/
+private def handleReady (state : EngineState) (protocolVersion : Option Int)
+    (supportedProtocolVersions : Option (List Int)) (maxFrameBytes : Option Int)
+    (maxReassembledFrameBytes : Option Int) (supportsBash : Option Bool) :
+    Except EngineError EngineStep :=
+  if state.negotiated then
+    .error .duplicateReady
+  else
+    let offered :=
+      match supportedProtocolVersions with
+      | some versions => versions
+      | none =>
+          match protocolVersion with
+          | some version => [version]
+          | none => []
+    if offered.contains 2 then
+      let id := toString state.nextId
+      let reply := Frame.negotiate_protocol (some id) { protocolVersion := 2 }
+      let frameLimit :=
+        match maxFrameBytes with
+        | some limit => if limit ≥ 0 then limit.toNat else defaultMaxFrameBytes
+        | none => defaultMaxFrameBytes
+      let cap :=
+        match maxReassembledFrameBytes with
+        | some bytes => if bytes ≥ 0 then bytes.toNat else defaultMaxReassembledBytes
+        | none => defaultMaxReassembledBytes
+      .ok { outcomes := []
+            replies := [reply]
+            state := { state with
+              maxFrameBytes := frameLimit
+              assembler := ChunkAssembler.new cap
+              nextId := state.nextId + 1
+              pendingCommands :=
+                state.pendingCommands ++ [(id, "negotiate_protocol")]
+              negotiated := true
+              supportsBashExcludeFromContext := supportsBash == some true } }
+    else
+      .error (.protocolUnsupported offered)
 
 /-- Record a settlement transition after `outcomes`, emitting the settled outcome on the
 first settlement only. Once the sticky flag is set, the transition is never repeated and
@@ -250,31 +325,22 @@ private def handlePromptResult (state : EngineState) (frame : Frame) (id : Optio
             state := state }
 
 /-- Handle one non-chunk frame that the assembler passed through untouched. -/
-private def handleFrame (state : EngineState) (frame : Frame) : EngineStep :=
+private def handleFrame (state : EngineState) (frame : Frame) :
+    Except EngineError EngineStep :=
   match frame with
-  | .ready _ _ maxFrameBytes maxReassembledFrameBytes _ =>
-      let frameLimit :=
-        match maxFrameBytes with
-        | some limit => if limit ≥ 0 then limit.toNat else defaultMaxFrameBytes
-        | none => defaultMaxFrameBytes
-      let cap :=
-        match maxReassembledFrameBytes with
-        | some bytes => if bytes ≥ 0 then bytes.toNat else defaultMaxReassembledBytes
-        | none => defaultMaxReassembledBytes
-      { outcomes := []
-        replies := []
-        state := { state with
-          maxFrameBytes := frameLimit
-          assembler := ChunkAssembler.new cap } }
+  | .ready protocolVersion supportedProtocolVersions maxFrameBytes
+      maxReassembledFrameBytes supportsBash =>
+      handleReady state protocolVersion supportedProtocolVersions maxFrameBytes
+        maxReassembledFrameBytes supportsBash
   | .response id _ success data error code =>
-      handleResponse state frame id success data error code
+      .ok (handleResponse state frame id success data error code)
   | .prompt_result id agentInvoked status error sessionSettled =>
       let stepped := handlePromptResult state frame id agentInvoked status error
-      if sessionSettled then settle stepped.state stepped.outcomes else stepped
-  | .session_settled => settle state []
+      .ok (if sessionSettled then settle stepped.state stepped.outcomes else stepped)
+  | .session_settled => .ok (settle state [])
   | .agent_end _ _ _ (some true) _ _ _ =>
-      { outcomes := [.yielded], replies := [], state := state }
-  | _ => { outcomes := [], replies := [], state := state }
+      .ok { outcomes := [.yielded], replies := [], state := state }
+  | _ => .ok { outcomes := [], replies := [], state := state }
 
 namespace Engine
 
@@ -286,10 +352,13 @@ the decoded frame is fed through the same step; a chunk or wire refusal returns 
 corresponding typed error. Non-chunk frames while the assembler is idle are handled by
 the engine's frame handlers.
 
-A yielding `agent_end` produces the `yielded` transition. A `session_settled` frame or
-a `prompt_result` with `sessionSettled := true` produces the `settled` transition on the
-first settlement only, sticky in `EngineState.settled`. Frames whose observable behavior
-belongs to later protocol slices leave the state unchanged and produce no outcome. -/
+A yielding `agent_end` produces the `yielded` transition. A `session_settled` frame or a
+`prompt_result` with `sessionSettled := true` produces the `settled` transition on the
+first settlement only, sticky in `EngineState.settled`. A `ready` frame advertising
+version 2 produces a `negotiate_protocol` reply and records the negotiation; a `ready`
+frame offering no version 2 is refused as `protocolUnsupported`, and a repeat `ready`
+after negotiation as `duplicateReady`. Frames whose observable behavior belongs to later
+protocol slices leave the state unchanged and produce no outcome. -/
 partial def step (state : EngineState) (frame : Frame) :
     Except EngineError EngineStep :=
   match pushChunk state.assembler frame with
@@ -297,7 +366,7 @@ partial def step (state : EngineState) (frame : Frame) :
   | .ok (.pending, assembler) =>
       .ok { outcomes := [], replies := [], state := { state with assembler := assembler } }
   | .ok (.passthrough echoed, assembler) =>
-      .ok (handleFrame { state with assembler := assembler } echoed)
+      handleFrame { state with assembler := assembler } echoed
   | .ok (.complete bytes, assembler) =>
       match decodeFrame state.maxFrameBytes bytes with
       | .error err => .error (.wire err)
@@ -308,7 +377,10 @@ correlation id, and register the pending entry for its response.
 
 Ids are decimal strings from the state's monotonic counter, starting at "1", consumed on
 every submission. A `prompt` request also registers in the pending-prompt table awaiting
-its completion; a `bash` request registers only its command entry. -/
+its completion; a `bash` request registers only its command entry. A `bash` request's
+`excludeFromContext` is rendered as the caller gave it only when the state records the
+advertised bash capability; otherwise the field is withheld as `none` while the command
+still sends. -/
 def submit (state : EngineState) (request : EngineRequest) :
     Except EngineError (Frame × EngineState) :=
   match request with
@@ -323,7 +395,12 @@ def submit (state : EngineState) (request : EngineRequest) :
       .ok (frame, nextState)
   | .bash params =>
       let id := toString state.nextId
-      let frame := Frame.bash (some id) params
+      let renderedParams :=
+        if state.supportsBashExcludeFromContext then
+          params
+        else
+          { params with excludeFromContext := none }
+      let frame := Frame.bash (some id) renderedParams
       let nextState := { state with
         nextId := state.nextId + 1
         pendingCommands := state.pendingCommands ++ [(id, "bash")] }

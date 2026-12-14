@@ -135,6 +135,200 @@ private def expectMalformedJson (failures : Nat) (name : String)
       check failures name false
         s!"expected malformedJson, got ok outcomes={outcomesStr step.outcomes}"
 
+private def stateStrE3 (state : EngineState) : String :=
+  s!"{stateStr state} negotiated={state.negotiated} supportsBashExcludeFromContext={state.supportsBashExcludeFromContext} maxFrameBytes={state.maxFrameBytes} maxReassembledBytes={state.assembler.maxReassembledBytes}"
+
+private def expectError (failures : Nat) (name : String)
+    (res : Except EngineError EngineStep) (expected : EngineError) : IO Nat := do
+  match res with
+  | .error err =>
+      check failures name (err == expected)
+        s!"error={reprStr err} expected={reprStr expected}"
+  | .ok step =>
+      check failures name false
+        s!"expected error {reprStr expected}, got ok outcomes={outcomesStr step.outcomes} replies={reprStr (step.replies.map encodeFrame)}"
+
+private def runE3 : IO Nat := do
+  let mut failures := 0
+  let readyV2Capability ← loadFrame "ready_v2_capability.jsonl"
+  let readyV2NoCapability ← loadFrame "ready_v2_no_capability.jsonl"
+  let readyV1Supported ← loadFrame "ready_v1_supported.jsonl"
+  let readyV1ProtocolOnly ← loadFrame "ready_v1_protocol_only.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_2.jsonl"
+  let bashResp1 ← loadFrame "response_bash_1.jsonl"
+
+  -- EN12: negotiation emitted when ready advertises v2 with limits and capability.
+  let fresh12 := EngineState.new
+  let r ← stepOkOr failures "EN12 ready v2 step ok" fresh12 readyV2Capability
+  failures := r.1
+  let step12 := r.2
+  failures ← expectOutcomes failures "EN12 ready v2 produces no outcomes" step12 []
+  let expectedReply12 := Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
+  failures ← check failures
+    "EN12 ready v2 replies exactly negotiate_protocol id 1 version 2"
+    (step12.replies == [expectedReply12])
+    s!"replies={reprStr (step12.replies.map encodeFrame)}"
+  failures ← check failures "EN12 ready v2 records negotiation and capability"
+    (step12.state.negotiated && step12.state.supportsBashExcludeFromContext)
+    (stateStrE3 step12.state)
+  failures ← check failures "EN12 ready v2 applies frame and reassembly limits"
+    (step12.state.maxFrameBytes == 1048576 &&
+      step12.state.assembler.maxReassembledBytes == 67108864)
+    (stateStrE3 step12.state)
+  failures ← check failures "EN12 ready v2 consumes next id and registers pending command"
+    (step12.state.nextId == 2 &&
+      step12.state.pendingCommands == [("1", "negotiate_protocol")])
+    (stateStrE3 step12.state)
+
+  -- EN13: negotiation refused against ready frames advertising only version 1.
+  let fresh13 := EngineState.new
+  let r ← submitOkOr failures "EN13 submit bash before refused readies" fresh13
+    (.bash (bashParams "echo control"))
+  failures := r.1
+  let submittedFrame13 := r.2.1
+  let state13 := r.2.2
+  failures ← check failures "EN13 pre-ready bash submit renders id 1"
+    (submittedFrame13 == Frame.bash (some "1") (bashParams "echo control"))
+    s!"got {encodeFrame submittedFrame13}"
+  failures ← expectError failures
+    "EN13 ready advertising only supportedProtocolVersions [1] refused"
+    (Engine.step state13 readyV1Supported) (.protocolUnsupported [1])
+  failures ← expectError failures
+    "EN13 ready carrying only protocolVersion 1 refused"
+    (Engine.step state13 readyV1ProtocolOnly) (.protocolUnsupported [1])
+  failures ← check failures "EN13 caller-kept state unchanged before affirmative control"
+    (state13 ==
+      { EngineState.new with
+          nextId := 2
+          pendingCommands := [("1", "bash")] })
+    (stateStrE3 state13)
+  let r ← stepOkOr failures "EN13 affirmative control response step ok" state13
+    bashResp1
+  failures := r.1
+  let afterControl13 := r.2
+  failures ← expectOutcomes failures
+    "EN13 caller-kept state still correlates submitted bash response"
+    afterControl13 [.correlatedResponse "1" "bash" bashResp1]
+
+  -- EN14: duplicate ready after negotiation is refused, never a second negotiation.
+  let fresh14 := EngineState.new
+  let r ← stepOkOr failures "EN14 first ready negotiation step ok" fresh14
+    readyV2Capability
+  failures := r.1
+  let negotiated14 := r.2
+  let expectedNegotiated14 :=
+    { EngineState.new with
+        maxFrameBytes := 1048576
+        nextId := 2
+        pendingCommands := [("1", "negotiate_protocol")]
+        negotiated := true
+        supportsBashExcludeFromContext := true
+        assembler := ChunkAssembler.new 67108864 }
+  failures ← check failures "EN14 first ready reaches EN12 negotiated state"
+    (negotiated14.state == expectedNegotiated14)
+    (stateStrE3 negotiated14.state)
+  failures ← expectError failures
+    "EN14 second ready refused as duplicateReady with no reply or second negotiation"
+    (Engine.step negotiated14.state readyV2Capability) .duplicateReady
+  failures ← check failures
+    "EN14 caller-kept negotiated state unchanged and counter not consumed"
+    (negotiated14.state == expectedNegotiated14 &&
+      negotiated14.state.nextId == 2 &&
+      negotiated14.state.pendingCommands == [("1", "negotiate_protocol")])
+    (stateStrE3 negotiated14.state)
+
+  -- EN15: the negotiation response correlates and clears its pending entry.
+  failures ← check failures "EN15 negotiate response fixture carries negotiateProtocol 2"
+    (negotiateResp ==
+      Frame.response (some "1") "negotiate_protocol" true
+        (.negotiateProtocol 2) none none)
+    s!"got {encodeFrame negotiateResp}"
+  let fresh15 := EngineState.new
+  let r ← stepOkOr failures "EN15 ready v2 step ok" fresh15 readyV2Capability
+  failures := r.1
+  let st15 := r.2.state
+  let r ← stepOkOr failures "EN15 negotiation response step ok" st15 negotiateResp
+  failures := r.1
+  let step15 := r.2
+  failures ← expectOutcomes failures
+    "EN15 negotiation response correlates as negotiate_protocol"
+    step15 [.correlatedResponse "1" "negotiate_protocol" negotiateResp]
+  failures ← check failures "EN15 negotiation pending entry cleared"
+    (step15.state.pendingCommands == [] && step15.state.negotiated == true)
+    (stateStrE3 step15.state)
+
+  -- EN16: capability-gated excludeFromContext withheld and rendered.
+  let params16 : BashParams :=
+    { command := "echo one", excludeFromContext := some true }
+  let withheld16 : BashParams :=
+    { command := "echo one", excludeFromContext := none }
+  let fresh16a := EngineState.new
+  let r ← submitOkOr failures "EN16 before ready submit bash step ok" fresh16a
+    (.bash params16)
+  failures := r.1
+  let frame16a := r.2.1
+  let state16a := r.2.2
+  failures ← check failures "EN16 before ready withholds excludeFromContext as none"
+    (frame16a == Frame.bash (some "1") withheld16)
+    s!"got {encodeFrame frame16a}"
+  failures ← check failures "EN16 before ready still sends and registers bash entry"
+    (state16a.pendingCommands == [("1", "bash")] && state16a.nextId == 2)
+    (stateStrE3 state16a)
+  let fresh16b := EngineState.new
+  let r ← stepOkOr failures "EN16 ready v2 without capability step ok" fresh16b
+    readyV2NoCapability
+  failures := r.1
+  let afterReady16b := r.2
+  failures ← check failures "EN16 ready v2 without capability negotiates under id 1"
+    (afterReady16b.replies ==
+        [Frame.negotiate_protocol (some "1") { protocolVersion := 2 }] &&
+      afterReady16b.state.supportsBashExcludeFromContext == false)
+    s!"replies={reprStr (afterReady16b.replies.map encodeFrame)} {stateStrE3 afterReady16b.state}"
+  let r ← submitOkOr failures "EN16 after no-capability ready submit bash step ok"
+    afterReady16b.state (.bash params16)
+  failures := r.1
+  let frame16b := r.2.1
+  let state16b := r.2.2
+  failures ← check failures
+    "EN16 after no-capability ready withholds field and assigns id 2 after negotiation"
+    (frame16b == Frame.bash (some "2") withheld16)
+    s!"got {encodeFrame frame16b}"
+  failures ← check failures "EN16 no-capability submit registers bash entry id 2"
+    (state16b.pendingCommands ==
+        [("1", "negotiate_protocol"), ("2", "bash")] &&
+      state16b.nextId == 3)
+    (stateStrE3 state16b)
+  let fresh16c := EngineState.new
+  let r ← stepOkOr failures "EN16 ready v2 with capability step ok" fresh16c
+    readyV2Capability
+  failures := r.1
+  let afterReady16c := r.2
+  let r ← submitOkOr failures "EN16 after capability ready submit bash step ok"
+    afterReady16c.state (.bash params16)
+  failures := r.1
+  let frame16c := r.2.1
+  let state16c := r.2.2
+  failures ← check failures
+    "EN16 capability-advertising ready renders excludeFromContext some true verbatim"
+    (frame16c == Frame.bash (some "2") params16)
+    s!"got {encodeFrame frame16c}"
+  failures ← check failures "EN16 capability-advertising submit registers bash entry id 2"
+    (state16c.pendingCommands ==
+        [("1", "negotiate_protocol"), ("2", "bash")] &&
+      state16c.nextId == 3)
+    (stateStrE3 state16c)
+  let noneParams16 : BashParams :=
+    { command := "echo two", excludeFromContext := none }
+  let r ← submitOkOr failures "EN16 capability ready caller-supplied none submit ok"
+    state16c (.bash noneParams16)
+  failures := r.1
+  let frame16d := r.2.1
+  failures ← check failures
+    "EN16 caller-supplied none renders none and is never invented to some"
+    (frame16d == Frame.bash (some "3") noneParams16)
+    s!"got {encodeFrame frame16d}"
+  pure failures
+
 private def run : IO UInt32 := do
   let mut failures := 0
 
@@ -542,6 +736,9 @@ private def run : IO UInt32 := do
     (outcomes11 == [.yielded, .settled, .yielded]) (outcomesStr outcomes11)
   failures ← check failures "EN11 final state settled true"
     state11.settled (stateStr state11)
+
+  let e3Failures ← runE3
+  failures := failures + e3Failures
 
   if failures == 0 then
     IO.println "engine checks: all passed"

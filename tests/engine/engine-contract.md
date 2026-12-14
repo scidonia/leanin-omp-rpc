@@ -303,3 +303,140 @@ boundary, given, when, and observable outcome.
 - **Why:** Across a realistic mixed event stream, only the yield and first-settlement
   transitions surface, and a later yield still reports while a repeated settlement stays
   silent.
+
+## E3 decision record
+
+Fields shared by scenarios EN12–EN16; each scenario's own section states its actor,
+boundary, given, when, and observable outcome.
+
+- **Reachability: `new surface` for each of EN12–EN16.** Base observation at revision
+  `89e467fe34685c33b66b471619b8a8fc07721bc3`, extracted with
+  `git archive 89e467fe34685c33b66b471619b8a8fc07721bc3 | tar -x -C <fresh temporary directory outside the repository>`:
+  `OmpRpc/Engine.lean` exists and carries the E1/E2 correlation, completion, yield, and
+  settlement surface, but no negotiation or capability boundary exists under any name.
+  `EngineError` has no `protocolUnsupported` or `duplicateReady` constructor;
+  `EngineState` has no `negotiated` or `supportsBashExcludeFromContext` field; the
+  `ready` arm matches `maxFrameBytes` and `maxReassembledFrameBytes` only, updating the
+  frame limit and assembler cap without reading `protocolVersion`,
+  `supportedProtocolVersions`, or `supportsBashExcludeFromContext` and producing no
+  reply; and `submit`'s `.bash params` arm renders `BashParams` verbatim without reading
+  any state capability. A detector scanning `OmpRpc/Engine.lean` at that revision for
+  `protocolUnsupported`, `duplicateReady`, `negotiated`, and
+  `supportsBashExcludeFromContext` finds no match. Affirmative control for the same
+  detector at that revision: it finds the E1/E2 surface `correlatedResponse`,
+  `promptCompleted`, `settled`, and `EngineState.new` in `OmpRpc/Engine.lean`, and the
+  pinned EN1–EN11 scenarios demonstrate that surface. No cut is constructed: the
+  contract runs green against the current tree bytes.
+- **Mock shape:** none. Every scenario drives pure library functions
+  (`EngineState.new`, `Engine.submit`, `Engine.step`) over frames decoded from
+  hand-written sanitized JSONL fixtures through the public `decodeFrame` or built in Lean
+  from typed values. No scenario reaches a network, model, clock, or other external
+  system; the only filesystem input is the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Engine.lean` (E3 delta); check source
+  `tests/engine/EngineCheck.lean`; fixtures `tests/engine/fixtures/` (5 new hand-written
+  sanitized JSONL files: `ready_v2_capability.jsonl`,
+  `ready_v2_no_capability.jsonl`, `ready_v1_supported.jsonl`,
+  `ready_v1_protocol_only.jsonl`, `response_negotiate_protocol_2.jsonl`); runner
+  `tests/engine/run.sh`; scenario sections `### EN12`–`### EN16` in this file.
+- **Focused command (runs all of EN1–EN16 in one suite):** `nix develop "path:$PWD" -c
+  tests/engine/run.sh` from the worktree root; exits nonzero on any scenario mismatch.
+- **Scope fences:** the earlier fences are consumed. `ready` behavior is pinned here,
+  and `submit`'s bash `excludeFromContext` rendering is pinned in both the withheld and
+  rendered cases; the `yielded` and `settled` nullary outcomes remain as pinned. Scenario
+  ids are `EN`-prefixed to stay distinct from ledger ids.
+
+### EN12 — Negotiation emitted when ready advertises v2
+
+- **Actor:** A protocol client driving the pure engine over the server's first frame,
+  calling `EngineState.new` and `Engine.step` from `engine_check`.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; fixture `ready_v2_capability.jsonl`, a `ready`
+  frame advertising `supportedProtocolVersions [1, 2]` with `maxFrameBytes` `1048576`,
+  `maxReassembledFrameBytes` `67108864`, and `supportsBashExcludeFromContext := true`,
+  decoded through `decodeFrame`.
+- **When:** The decoded `ready` frame is fed to `Engine.step`.
+- **Then:** The step returns `.ok` with outcomes `[]` and replies exactly
+  `[Frame.negotiate_protocol (some "1") { protocolVersion := 2 }]`. The resulting state
+  records `negotiated == true`, `supportsBashExcludeFromContext == true`,
+  `maxFrameBytes == 1048576`, `assembler.maxReassembledBytes == 67108864`, `nextId == 2`,
+  and `pendingCommands == [("1", "negotiate_protocol")]`.
+- **Why:** A ready frame that offers version 2 launches negotiation once under an
+  engine-assigned correlation id, applies the advertised limits, and records the
+  advertised bash capability.
+
+### EN13 — Negotiation refused against a ready frame advertising only version 1
+
+- **Actor:** A protocol client with a submitted command whose engine state receives a
+  `ready` frame offering only version 1.
+- **Boundary:** `Engine.submit` and `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new` with a submitted `bash` command (id "1"); fixtures
+  `ready_v1_supported.jsonl` (offering only `supportedProtocolVersions [1]`) and
+  `ready_v1_protocol_only.jsonl` (offering only `protocolVersion 1`), decoded through
+  `decodeFrame`; fixture `response_bash_1.jsonl` as the affirmative control.
+- **When:** Each v1-only `ready` frame is fed to `Engine.step` from the same submitted
+  state; then the response for the previously submitted id "1" is fed to that same state.
+- **Then:** Each `ready` step returns exactly `.error (.protocolUnsupported [1])`, with
+  no reply emitted. The caller-kept state is unchanged (still `negotiated == false`, with
+  its pending command entry and counter intact) and usable: the affirmative control still
+  correlates the submitted id "1" as `[.correlatedResponse "1" "bash" <frame>]`.
+- **Why:** A server offering no version 2 is refused with the exact offered list, and the
+  refusal leaves the caller's state intact and able to correlate existing commands.
+
+### EN14 — Duplicate ready refused, never a second negotiation
+
+- **Actor:** A protocol client that has already negotiated on a first `ready` and receives
+  a second `ready`.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new` stepped first with `ready_v2_capability.jsonl` to
+  reach EN12's negotiated state (`negotiated == true`, `nextId == 2`,
+  `pendingCommands == [("1", "negotiate_protocol")]`); the same fixture as a second
+  `ready`.
+- **When:** The second `ready` frame is fed to `Engine.step` from the negotiated state.
+- **Then:** The step returns exactly `.error .duplicateReady` with no reply and no
+  outcome; the caller-kept state is unchanged (`negotiated == true`, `nextId == 2`,
+  `pendingCommands == [("1", "negotiate_protocol")]`, no second negotiation and counter
+  not consumed).
+- **Why:** Negotiation is launched once per state; a repeated ready is refused without
+  emitting or registering a second `negotiate_protocol`.
+
+### EN15 — The negotiation response correlates
+
+- **Actor:** A protocol client feeding the server's response to the engine's
+  `negotiate_protocol` command.
+- **Boundary:** `Engine.submit` and `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** The negotiated state reached by stepping `ready_v2_capability.jsonl` from
+  `EngineState.new`; fixture `response_negotiate_protocol_2.jsonl`, a success response
+  with id "1", command `negotiate_protocol`, and `data` carrying `protocolVersion := 2`
+  (decoded as `ResponseData.negotiateProtocol 2`), decoded through `decodeFrame`.
+- **When:** The decoded response is fed to `Engine.step` from the negotiated state.
+- **Then:** The step returns exactly outcomes `[.correlatedResponse "1"
+  "negotiate_protocol" <frame>]`, binding the decoded response frame and the registered
+  command name, and clears the pending entry (`pendingCommands == []`) while
+  `negotiated` remains `true`.
+- **Why:** The negotiation reply's response correlates through the same command table as
+  any submitted request and retires its pending entry.
+
+### EN16 — Capability-gated field withheld and rendered
+
+- **Actor:** A host submitting a `bash` command carrying `excludeFromContext`.
+- **Boundary:** `Engine.submit` on the public `OmpRpc.Engine` surface.
+- **Given:** Three sub-cases, each starting from `EngineState.new`: before any `ready`,
+  a `bash` request with `excludeFromContext := some true`; fixture
+  `ready_v2_no_capability.jsonl` advertising `[1, 2]` with the capability absent,
+  stepped from fresh, followed by the same request; and fixture
+  `ready_v2_capability.jsonl` advertising the capability, stepped from fresh, followed
+  by the same `some true` request and then a `bash` request with
+  `excludeFromContext := none`.
+- **When:** Each `bash` request is submitted via `Engine.submit` from its prepared state.
+- **Then:** Before any `ready`, the rendered frame is exactly `Frame.bash (some "1")`
+  with the command and `excludeFromContext := none` — withheld while still sent and
+  registered (`pendingCommands == [("1", "bash")]`, `nextId == 2`). After the
+  no-capability `ready` (which negotiated under id "1"), the rendered frame is exactly
+  `Frame.bash (some "2")` with `excludeFromContext := none`, the assigned id "2" showing
+  negotiation consumed the counter, and the entry registers as `("2", "bash")`. After
+  the capability-advertising `ready`, the same `some true` request renders
+  `Frame.bash (some "2")` with `excludeFromContext := some true` verbatim, and the
+  caller-supplied `none` renders `excludeFromContext := none`, never invented to `some`.
+- **Why:** Bash exclusion is withheld until the capability is advertised, while the
+  command still sends and registers, and it is rendered verbatim once advertised without
+  inventing a value for a caller who passed `none`.
