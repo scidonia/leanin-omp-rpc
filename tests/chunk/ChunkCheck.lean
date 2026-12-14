@@ -371,6 +371,24 @@ private def run : IO UInt32 := do
     (jNat 2) (Lean.Json.str "QUI=")
   let r ← pushPendingOr failures "C7 one-padding canonical base64 control accepted" start onePaddingCanonical
   failures := r.1
+  let paddedMidTwo := chunkFrameWith (Lean.Json.str "env-4") (jNat 0) (jNat 2)
+    (jNat 4) (Lean.Json.str "QA==AAAA")
+  failures ← expectInvalidData failures "C7 mid-sequence two-padding base64 refused"
+    (pushChunk start paddedMidTwo)
+  let paddedMidBoth := chunkFrameWith (Lean.Json.str "env-5") (jNat 0) (jNat 2)
+    (jNat 2) (Lean.Json.str "QQ==QQ==")
+  failures ← expectInvalidData failures "C7 padding in both quanta refused"
+    (pushChunk start paddedMidBoth)
+  let multiQuantumPadded := chunkFrameWith (Lean.Json.str "env-6") (jNat 0) (jNat 1)
+    (jNat 4) (Lean.Json.str "QUJDRA==")
+  let r ← pushCompleteOr failures "C7 multi-quantum canonical one-padding control completes"
+    start multiQuantumPadded
+  failures := r.1
+  let multiQuantumBytes := r.2.1
+  let multiQuantumNext := r.2.2
+  failures ← check failures "C7 multi-quantum control decodes and returns idle"
+    (multiQuantumBytes == String.toUTF8 "ABCD" && multiQuantumNext == start)
+    "multi-quantum control mismatch"
   let long128 := String.ofList (List.replicate 128 'a')
   let long129 := String.ofList (List.replicate 129 'a')
   let okLong := chunkFrameWith (Lean.Json.str long128) (jNat 0) (jNat 2)

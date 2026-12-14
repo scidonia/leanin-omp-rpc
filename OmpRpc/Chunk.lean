@@ -155,9 +155,12 @@ private def decodeCanonicalBase64 (s : String) : Option ByteArray :=
       match cs with
       | [] => some acc
       | c0 :: c1 :: c2 :: c3 :: rest =>
-          match decodeBase64Quantum c0 c1 c2 c3 with
-          | some bytes => go rest (bytes.foldl (fun out b => out.push b) acc)
-          | none => none
+          if (c0 == '=' || c1 == '=' || c2 == '=' || c3 == '=') && !rest.isEmpty then
+            none
+          else
+            match decodeBase64Quantum c0 c1 c2 c3 with
+            | some bytes => go rest (bytes.foldl (fun out b => out.push b) acc)
+            | none => none
       | _ => none
     go chars ByteArray.empty
 
