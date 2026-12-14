@@ -10,8 +10,8 @@ codecs and engine arrive with the model work. The submodule glob picks each modu
 it lands. The concrete implementation ships as separate Lake packages under `packages/`,
 so this package's import closure stays free of any runtime.
 
-The library uses the `.submodules` glob now that the first module under `OmpRpc/` has
-landed.
+The library selects the root module with `.one` and joins the modules under `OmpRpc/`
+with `.submodules`, so `OmpRpc.lean` and its submodules build with the default target.
 -/
 
 package «omp-rpc» where
@@ -22,8 +22,8 @@ package «omp-rpc» where
   licenseFiles := #["LICENSE", "NOTICE"]
   fixedToolchain := true
 
-/-- The `OmpRpc` library. Its root module is `OmpRpc`; the submodule glob joins the modules
-under `OmpRpc/`, and test modules stay out of this target. -/
+/-- The `OmpRpc` library. Its root module `OmpRpc` is selected with `.one` and the
+submodules under `OmpRpc/` with `.submodules`; test modules stay out of this target. -/
 @[default_target]
 lean_lib OmpRpc where
-  globs := #[.submodules `OmpRpc]
+  globs := #[.one `OmpRpc, .submodules `OmpRpc]

@@ -775,11 +775,11 @@ structure SetLabelParams where
   deriving BEq, Inhabited
 
 /-- Parameters of `set_event_filter` (`rpcCommands2`). `events` is nullable
-(`string[] | null`): `none` is JSON `null`. `messageUpdates` is client-omitted on encode.
+(`string[] | null`): `none` is JSON `null`. The response's `messageUpdates` member is
+response-side only (`clientOmit` in the schema) and is not a request parameter.
 -/
 structure SetEventFilterParams where
   events : Option (List String)
-  messageUpdates : Option MessageUpdates
   deriving BEq, Inhabited
 
 /-- Parameters of `set_host_tools` (`rpcCommands2`). -/

@@ -1,0 +1,1 @@
+{"id":"x1","type":"response","command":"bogus_command","success":false,"error":"Unknown command: bogus_command"}
