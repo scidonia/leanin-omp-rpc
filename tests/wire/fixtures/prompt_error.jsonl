@@ -1,0 +1,1 @@
+{"type":"prompt_result","id":"p2","agentInvoked":true,"status":"error","error":{"message":"limit reached","provider":"example","model":"m1","httpStatus":429,"retryable":false,"code":"cost_cap"},"sessionSettled":true}
