@@ -185,3 +185,121 @@ boundary, given, when, and observable outcome.
 - **Why:** Chunk and wire refusals on intake surface as the exact typed `EngineError`
   constructors wrapping their `ChunkError`/`WireError` causes, while a valid control
   chunk is accepted by the same intake.
+
+## E2 decision record
+
+Fields shared by scenarios EN8–EN11; each scenario's own section states its actor,
+boundary, given, when, and observable outcome.
+
+- **Reachability: `new surface` for each of EN8–EN11.** Base observation at revision
+  `b9e6f21649dbcac13a23c89200dfa5e64968e8b8`, extracted with
+  `git archive b9e6f21649dbcac13a23c89200dfa5e64968e8b8 | tar -x -C <fresh temporary directory outside the repository>`:
+  `OmpRpc/Engine.lean` exists and carries the E1 correlation and exactly-once completion
+  surface, but has no yield or settlement boundary under any name. `EngineOutcome` has
+  no `yielded` or `settled` constructor; `EngineState` has no `settled` field; the frame
+  handling has no settlement reduction — `agent_end` is matched without reading
+  `yielded`, `session_settled` falls through to the no-op arm, and the `prompt_result`
+  handler discards `sessionSettled` (`_`). A detector scanning `OmpRpc/Engine.lean` for
+  `yielded`, `settled`, and `settle` finds no match. Affirmative control for the same
+  detector at that revision: it finds the E1 surface `correlatedResponse`,
+  `promptCompleted`, and `EngineState.new` in `OmpRpc/Engine.lean`, and the pinned
+  EN1–EN7 scenarios demonstrate that surface. No cut is constructed: the contract runs
+  green against the current tree bytes.
+- **Mock shape:** none. Every scenario drives pure library functions
+  (`EngineState.new`, `Engine.submit`, `Engine.step`) over frames decoded from
+  hand-written sanitized JSONL fixtures through the public `decodeFrame`. No scenario
+  reaches a network, model, clock, or other external system; the only filesystem input
+  is the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Engine.lean`; check source
+  `tests/engine/EngineCheck.lean`; fixtures `tests/engine/fixtures/` (10 new hand-written
+  sanitized JSONL files: `agent_end_yielded.jsonl`,
+  `agent_end_not_yielded_none.jsonl`, `agent_end_not_yielded_false.jsonl`,
+  `agent_start.jsonl`, `turn_start.jsonl`, `turn_end.jsonl`, `session_settled.jsonl`,
+  `prompt_result_completed_settled_1.jsonl`,
+  `prompt_result_uncorrelated_settled_9.jsonl`,
+  `prompt_result_aborted_settled_1.jsonl`); runner `tests/engine/run.sh`; scenario
+  sections `### EN8`–`### EN11` in this file.
+- **Focused command (runs all of EN1–EN11 in one suite):** `nix develop "path:$PWD" -c
+  tests/engine/run.sh` from the worktree root; exits nonzero on any scenario mismatch.
+- **Scope fences:** nothing is pinned about `ready` frames (E3 owns them); `yielded` and
+  `settled` are pinned nullary outcomes. Scenario ids are `EN`-prefixed to stay distinct
+  from ledger ids.
+
+### EN8 — Yielding agent_end yields control, other lifecycle events emit nothing
+
+- **Actor:** A protocol client driving the pure engine over a parsed session-event frame
+  stream, calling `Engine.step` from `engine_check`.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; fixtures `agent_end_yielded.jsonl` (`agent_end`
+  with `yielded := true`), `agent_end_not_yielded_none.jsonl` (`agent_end` with no
+  `yielded` field), `agent_end_not_yielded_false.jsonl` (`agent_end` with
+  `yielded := false`), `agent_start.jsonl`, `turn_start.jsonl`, and `turn_end.jsonl`,
+  decoded through `decodeFrame`.
+- **When:** Each decoded frame is fed to `Engine.step` from a fresh state.
+- **Then:** The yielding `agent_end` yields exactly `[.yielded]` and leaves the state
+  unchanged from `EngineState.new` with `settled == false`. Each non-yielding
+  `agent_end` (absent and `false`) yields exactly `[]` and leaves the state unchanged.
+  `agent_start`, `turn_start`, and `turn_end` each yield exactly `[]` and leave the
+  state unchanged.
+- **Why:** Only a yielding `agent_end` signals the yield transition; non-yielding agent
+  endings and unrelated lifecycle events produce no outcome and no state change.
+
+### EN9 — session_settled settles once and stays sticky
+
+- **Actor:** A protocol client feeding repeated settlement events to the engine.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; fixture `session_settled.jsonl` decoded through
+  `decodeFrame`.
+- **When:** The `session_settled` frame is fed to `Engine.step`, then the same frame is
+  fed a second time to the resulting state.
+- **Then:** The first step yields exactly `[.settled]` and sets `state.settled` to
+  `true`. The second step yields exactly `[]` and leaves the state unchanged from the
+  state after the first step.
+- **Why:** Settlement is reported once and the sticky flag suppresses any repeat.
+
+### EN10 — sessionSettled appends after the frame's own outcome
+
+- **Actor:** A protocol client feeding `prompt_result` frames carrying
+  `sessionSettled := true` for accepted, unknown, and already-completed prompts.
+- **Boundary:** `Engine.submit` and `Engine.step` on the public `OmpRpc.Engine`
+  surface.
+- **Given:** Fixture `prompt_result_completed_settled_1.jsonl` (id "1",
+  `agentInvoked := true`, `status := completed`, `sessionSettled := true`); fixture
+  `prompt_result_uncorrelated_settled_9.jsonl` (id "9", `status := completed`,
+  `sessionSettled := true`); fixtures `prompt_result_completed_1.jsonl`
+  (`sessionSettled := false`) and `prompt_result_aborted_settled_1.jsonl` (id "1",
+  `status := aborted`, `sessionSettled := true`); a fresh `EngineState.new` per
+  sub-case.
+- **When:** In the accepted sub-case a prompt (message "hello") is submitted under id
+  "1" and `prompt_result_completed_settled_1.jsonl` is fed. In the unknown-id sub-case
+  `prompt_result_uncorrelated_settled_9.jsonl` is fed to a fresh state. In the stale
+  sub-case a prompt is submitted under id "1", `prompt_result_completed_1.jsonl`
+  completes it once, and then `prompt_result_aborted_settled_1.jsonl` is fed.
+- **Then:** The accepted sub-case yields exactly
+  `[.promptCompleted "1" (.result true .completed none), .settled]`. The unknown-id
+  sub-case yields exactly
+  `[.uncorrelatedFrame <prompt_result_uncorrelated_settled_9 frame>, .settled]`. The
+  stale sub-case's settling step yields exactly
+  `[.stalePromptCompletion "1" (.result true .aborted none), .settled]`. In every
+  sub-case the settlement is appended after the frame's own outcome and the final state
+  has `settled == true`.
+- **Why:** A settling `prompt_result` reports its own completion, stale, or
+  uncorrelated outcome first and then the single settled transition.
+
+### EN11 — Mixed event stream reduces to its yield and settle transitions
+
+- **Actor:** A protocol client replaying a scripted mixed session-event sequence through
+  the engine.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; fixtures, decoded through `decodeFrame`, in
+  order: `agent_start.jsonl`, `agent_end_yielded.jsonl`, `turn_start.jsonl`,
+  `turn_end.jsonl`, `agent_end_not_yielded_none.jsonl`, `session_settled.jsonl`,
+  `agent_end_yielded.jsonl`, `session_settled.jsonl`.
+- **When:** The eight frames are fed to `Engine.step` in that order, threading the state
+  from each step into the next.
+- **Then:** The outcomes across all steps concatenate to exactly
+  `[.yielded, .settled, .yielded]`, with no other outcome anywhere, and the final state
+  has `settled == true`.
+- **Why:** Across a realistic mixed event stream, only the yield and first-settlement
+  transitions surface, and a later yield still reports while a repeated settlement stays
+  silent.

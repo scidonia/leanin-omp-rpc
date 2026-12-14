@@ -22,8 +22,14 @@ emission order: the matching outcome carries the response id, the command name r
 at submission, and the response frame itself. An accepted `prompt` completes exactly once:
 a successful `prompt` response whose `promptAck` carries `agentInvoked := some false`
 completes it locally, otherwise its matching `prompt_result` completes it. A failed
-`prompt` response means the prompt was not accepted and drops the pending entry. Frames
-whose behavior belongs to later protocol slices are handled without a refusal.
+`prompt` response means the prompt was not accepted and drops the pending entry.
+
+The intake also reduces the event stream to yield-versus-settled transitions: a
+yielding `agent_end` (`yielded := some true`) yields control, and a `session_settled`
+frame or a `prompt_result` with `sessionSettled := true` settles the session. The
+settled transition is sticky and emitted exactly once; events carrying neither marker
+produce no transition. Other frames whose behavior belongs to later protocol slices are
+handled without a refusal.
 -/
 
 /-- Lifecycle of a submitted prompt in the pending-prompt table. A completed entry stays
@@ -58,16 +64,20 @@ structure EngineState where
   pendingCommands : List (String × String) := []
   /-- Pending-prompt table: correlation id to its completion lifecycle. -/
   pendingPrompts : List (String × PromptProgress) := []
+  /-- Sticky settled flag: once a settlement is observed it stays set and no second
+  settled transition is emitted. -/
+  settled : Bool := false
   deriving BEq, Inhabited
 
 /-- A fresh engine state with the default frame limits, an idle assembler, correlation
-ids starting at 1, and no pending commands or prompts. -/
+ids starting at 1, no pending commands or prompts, and no settlement recorded. -/
 def EngineState.new : EngineState :=
   { assembler := ChunkAssembler.new
     maxFrameBytes := defaultMaxFrameBytes
     nextId := 1
     pendingCommands := []
-    pendingPrompts := [] }
+    pendingPrompts := []
+    settled := false }
 
 /-- A host-issued request the engine renders to an outgoing command frame. -/
 inductive EngineRequest where
@@ -95,6 +105,11 @@ inductive EngineOutcome where
   /-- A terminator frame that carries no correlation the engine can bind: a
   `response` or `prompt_result` with a missing or unknown id. -/
   | uncorrelatedFrame (frame : Frame)
+  /-- The session yielded control: an `agent_end` event carried `yielded := some true`. -/
+  | yielded
+  /-- The session settled: the first `session_settled` frame or `prompt_result` with
+  `sessionSettled := true`. Emitted at most once per state. -/
+  | settled
   deriving BEq, Inhabited
 
 /-- What one `Engine.step` observed, what it wants sent, and the next state. -/
@@ -148,6 +163,17 @@ private def removePrompt (id : String) (entries : List (String × PromptProgress
 
 private def uncorrelated (state : EngineState) (frame : Frame) : EngineStep :=
   { outcomes := [.uncorrelatedFrame frame], replies := [], state := state }
+
+/-- Record a settlement transition after `outcomes`, emitting the settled outcome on the
+first settlement only. Once the sticky flag is set, the transition is never repeated and
+the state is unchanged. -/
+private def settle (state : EngineState) (outcomes : List EngineOutcome) : EngineStep :=
+  if state.settled then
+    { outcomes := outcomes, replies := [], state := state }
+  else
+    { outcomes := outcomes ++ [.settled]
+      replies := []
+      state := { state with settled := true } }
 
 /-- Settle one `response` frame: correlate it through the in-flight command table and
 apply the exactly-once prompt completion rules. -/
@@ -242,8 +268,12 @@ private def handleFrame (state : EngineState) (frame : Frame) : EngineStep :=
           assembler := ChunkAssembler.new cap } }
   | .response id _ success data error code =>
       handleResponse state frame id success data error code
-  | .prompt_result id agentInvoked status error _ =>
-      handlePromptResult state frame id agentInvoked status error
+  | .prompt_result id agentInvoked status error sessionSettled =>
+      let stepped := handlePromptResult state frame id agentInvoked status error
+      if sessionSettled then settle stepped.state stepped.outcomes else stepped
+  | .session_settled => settle state []
+  | .agent_end _ _ _ (some true) _ _ _ =>
+      { outcomes := [.yielded], replies := [], state := state }
   | _ => { outcomes := [], replies := [], state := state }
 
 namespace Engine
@@ -254,8 +284,12 @@ Every frame is offered to the embedded chunk assembler first. A pending chunk se
 yields no outcome; a completed sequence is decoded under the advertised frame limit and
 the decoded frame is fed through the same step; a chunk or wire refusal returns the
 corresponding typed error. Non-chunk frames while the assembler is idle are handled by
-the engine's frame handlers. Frames whose observable behavior belongs to later protocol
-slices leave the state unchanged and produce no outcome. -/
+the engine's frame handlers.
+
+A yielding `agent_end` produces the `yielded` transition. A `session_settled` frame or
+a `prompt_result` with `sessionSettled := true` produces the `settled` transition on the
+first settlement only, sticky in `EngineState.settled`. Frames whose observable behavior
+belongs to later protocol slices leave the state unchanged and produce no outcome. -/
 partial def step (state : EngineState) (frame : Frame) :
     Except EngineError EngineStep :=
   match pushChunk state.assembler frame with

@@ -60,6 +60,8 @@ private def outcomeStr : EngineOutcome → String
   | .stalePromptCompletion id completion =>
       s!"stalePromptCompletion({id},{completionStr completion})"
   | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
+  | .yielded => "yielded"
+  | .settled => "settled"
 
 private def outcomesStr (outcomes : List EngineOutcome) : String :=
   outcomes.foldl (fun acc o => acc ++ outcomeStr o ++ "; ") ""
@@ -72,7 +74,7 @@ private def promptTableStr (entries : List (String × PromptProgress)) : String 
   entries.foldl (fun acc (id, progress) => acc ++ s!"({id},{progressStr progress}) ") ""
 
 private def stateStr (state : EngineState) : String :=
-  s!"pendingCommands={reprStr state.pendingCommands} pendingPrompts={promptTableStr state.pendingPrompts} nextId={state.nextId}"
+  s!"pendingCommands={reprStr state.pendingCommands} pendingPrompts={promptTableStr state.pendingPrompts} nextId={state.nextId} settled={state.settled}"
 
 private def hasPromptCompleted : List EngineOutcome → Bool
   | [] => false
@@ -152,6 +154,17 @@ private def run : IO UInt32 := do
   let chunkMalformed ← loadFrame "chunk_malformed_metadata.jsonl"
   let chunkBadJson0 ← loadFrame "chunk_invalid_json_0.jsonl"
   let chunkBadJson1 ← loadFrame "chunk_invalid_json_1.jsonl"
+  let agentEndYielded ← loadFrame "agent_end_yielded.jsonl"
+  let agentEndNotYieldedNone ← loadFrame "agent_end_not_yielded_none.jsonl"
+  let agentEndNotYieldedFalse ← loadFrame "agent_end_not_yielded_false.jsonl"
+  let agentStart ← loadFrame "agent_start.jsonl"
+  let turnStart ← loadFrame "turn_start.jsonl"
+  let turnEnd ← loadFrame "turn_end.jsonl"
+  let sessionSettled ← loadFrame "session_settled.jsonl"
+  let promptResultCompletedSettled ← loadFrame "prompt_result_completed_settled_1.jsonl"
+  let promptResultUncorrelatedSettled ←
+    loadFrame "prompt_result_uncorrelated_settled_9.jsonl"
+  let promptResultAbortedSettled ← loadFrame "prompt_result_aborted_settled_1.jsonl"
 
   -- EN1: out-of-order correlation by id, binding id, registered command, and frame.
   let fresh1 := EngineState.new
@@ -376,6 +389,159 @@ private def run : IO UInt32 := do
   failures ← expectInvalidMetadata failures
     "EN7 malformed chunk envelope refused as invalidMetadata"
     (Engine.step EngineState.new chunkMalformed)
+
+  -- EN8: yielding agent_end yields control; non-yielding and lifecycle events emit none.
+  let fresh8 := EngineState.new
+  let r ← stepOkOr failures "EN8 yielding agent_end step ok" fresh8 agentEndYielded
+  failures := r.1
+  let afterYielded := r.2
+  failures ← expectOutcomes failures "EN8 yielding agent_end emits only yielded"
+    afterYielded [.yielded]
+  failures ← check failures "EN8 yielding agent_end leaves state unchanged and unsettled"
+    (afterYielded.state == fresh8 && afterYielded.state.settled == false)
+    (stateStr afterYielded.state)
+  let r ← stepOkOr failures "EN8 agent_end without yielded step ok" fresh8
+    agentEndNotYieldedNone
+  failures := r.1
+  let afterNotYieldedNone := r.2
+  failures ← expectOutcomes failures "EN8 agent_end with yielded absent emits nothing"
+    afterNotYieldedNone []
+  failures ← check failures "EN8 agent_end with yielded absent leaves state unchanged"
+    (afterNotYieldedNone.state == fresh8) (stateStr afterNotYieldedNone.state)
+  let r ← stepOkOr failures "EN8 agent_end with yielded false step ok" fresh8
+    agentEndNotYieldedFalse
+  failures := r.1
+  let afterNotYieldedFalse := r.2
+  failures ← expectOutcomes failures "EN8 agent_end with yielded false emits nothing"
+    afterNotYieldedFalse []
+  failures ← check failures "EN8 agent_end with yielded false leaves state unchanged"
+    (afterNotYieldedFalse.state == fresh8) (stateStr afterNotYieldedFalse.state)
+  let r ← stepOkOr failures "EN8 agent_start step ok" fresh8 agentStart
+  failures := r.1
+  let afterAgentStart := r.2
+  failures ← expectOutcomes failures "EN8 agent_start emits nothing" afterAgentStart []
+  failures ← check failures "EN8 agent_start leaves state unchanged"
+    (afterAgentStart.state == fresh8) (stateStr afterAgentStart.state)
+  let r ← stepOkOr failures "EN8 turn_start step ok" fresh8 turnStart
+  failures := r.1
+  let afterTurnStart := r.2
+  failures ← expectOutcomes failures "EN8 turn_start emits nothing" afterTurnStart []
+  failures ← check failures "EN8 turn_start leaves state unchanged"
+    (afterTurnStart.state == fresh8) (stateStr afterTurnStart.state)
+  let r ← stepOkOr failures "EN8 turn_end step ok" fresh8 turnEnd
+  failures := r.1
+  let afterTurnEnd := r.2
+  failures ← expectOutcomes failures "EN8 turn_end emits nothing" afterTurnEnd []
+  failures ← check failures "EN8 turn_end leaves state unchanged"
+    (afterTurnEnd.state == fresh8) (stateStr afterTurnEnd.state)
+
+  -- EN9: session_settled settles once, sticky and silent on repeat.
+  let fresh9 := EngineState.new
+  let r ← stepOkOr failures "EN9 session_settled step ok" fresh9 sessionSettled
+  failures := r.1
+  let afterSettled := r.2
+  failures ← expectOutcomes failures "EN9 session_settled emits settled"
+    afterSettled [.settled]
+  failures ← check failures "EN9 session_settled sets settled flag true"
+    afterSettled.state.settled (stateStr afterSettled.state)
+  let r ← stepOkOr failures "EN9 second session_settled step ok" afterSettled.state
+    sessionSettled
+  failures := r.1
+  let afterSecondSettled := r.2
+  failures ← expectOutcomes failures "EN9 second session_settled emits nothing"
+    afterSecondSettled []
+  failures ← check failures "EN9 second session_settled leaves state unchanged"
+    (afterSecondSettled.state == afterSettled.state) (stateStr afterSecondSettled.state)
+
+  -- EN10: sessionSettled appends settled after the frame's own outcome.
+  let fresh10a := EngineState.new
+  let r ← submitOkOr failures "EN10 accepted submit prompt 1" fresh10a
+    (.prompt (promptParams "hello"))
+  failures := r.1
+  let r ← stepOkOr failures "EN10 accepted settled prompt_result step ok" r.2.2
+    promptResultCompletedSettled
+  failures := r.1
+  let afterAcceptedSettled := r.2
+  failures ← expectOutcomes failures
+    "EN10 accepted settled prompt_result appends settled after completion"
+    afterAcceptedSettled
+    [.promptCompleted "1" (.result true .completed none), .settled]
+  failures ← check failures "EN10 accepted settled prompt_result sets settled flag true"
+    afterAcceptedSettled.state.settled (stateStr afterAcceptedSettled.state)
+  let fresh10b := EngineState.new
+  let r ← stepOkOr failures "EN10 unknown-id settled prompt_result step ok" fresh10b
+    promptResultUncorrelatedSettled
+  failures := r.1
+  let afterUnknownSettled := r.2
+  failures ← expectOutcomes failures
+    "EN10 unknown-id settled prompt_result appends settled after uncorrelatedFrame"
+    afterUnknownSettled [.uncorrelatedFrame promptResultUncorrelatedSettled, .settled]
+  failures ← check failures "EN10 unknown-id settled prompt_result sets settled flag true"
+    afterUnknownSettled.state.settled (stateStr afterUnknownSettled.state)
+  let fresh10c := EngineState.new
+  let r ← submitOkOr failures "EN10 stale submit prompt 1" fresh10c
+    (.prompt (promptParams "hello"))
+  failures := r.1
+  let st10c := r.2.2
+  let r ← stepOkOr failures "EN10 stale setup prompt_result step ok" st10c
+    promptResultCompleted
+  failures := r.1
+  let afterStaleSetup := r.2
+  failures ← expectOutcomes failures "EN10 stale setup completes prompt once"
+    afterStaleSetup [.promptCompleted "1" (.result true .completed none)]
+  let r ← stepOkOr failures "EN10 stale settled prompt_result step ok"
+    afterStaleSetup.state promptResultAbortedSettled
+  failures := r.1
+  let afterStaleSettled := r.2
+  failures ← expectOutcomes failures
+    "EN10 stale settled prompt_result appends settled after stalePromptCompletion"
+    afterStaleSettled
+    [.stalePromptCompletion "1" (.result true .aborted none), .settled]
+  failures ← check failures "EN10 stale settled prompt_result sets settled flag true"
+    afterStaleSettled.state.settled (stateStr afterStaleSettled.state)
+
+  -- EN11: a scripted mixed event sequence reduces to exactly the yield/settle transitions.
+  let mut state11 := EngineState.new
+  let mut outcomes11 : List EngineOutcome := []
+  let r ← stepOkOr failures "EN11 step agent_start ok" state11 agentStart
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step yielding agent_end ok" state11 agentEndYielded
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step turn_start ok" state11 turnStart
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step turn_end ok" state11 turnEnd
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step non-yielding agent_end ok" state11
+    agentEndNotYieldedNone
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step session_settled ok" state11 sessionSettled
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step second yielding agent_end ok" state11
+    agentEndYielded
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  let r ← stepOkOr failures "EN11 step second session_settled ok" state11 sessionSettled
+  failures := r.1
+  state11 := r.2.state
+  outcomes11 := outcomes11 ++ r.2.outcomes
+  failures ← check failures
+    "EN11 mixed sequence reduces to yielded, settled, yielded"
+    (outcomes11 == [.yielded, .settled, .yielded]) (outcomesStr outcomes11)
+  failures ← check failures "EN11 final state settled true"
+    state11.settled (stateStr state11)
 
   if failures == 0 then
     IO.println "engine checks: all passed"
