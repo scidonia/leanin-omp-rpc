@@ -145,18 +145,25 @@ boundary, and observable outcome.
 - **Actor:** A protocol client receiving a malformed `rpc_chunk` envelope.
 - **Boundary:** `pushChunk` with `ChunkError.invalidMetadata` and
   `ChunkError.invalidData`.
-- **Given:** A fresh assembler, hand-written fixtures covering empty, non-string, and
-  overlong `chunkId`; non-integer, negative, and missing numeric fields; `index ≥
-  count`; bad base64 alphabet, wrong padding, non-canonical padded base64, empty or
-  non-string `data`; Lean-built missing-field, non-object, and extra base64 variants;
-  and valid-chunk controls including `envelope_valid.jsonl`, canonical two-padding and
-  one-padding base64, and a 128-character `chunkId`.
+- **Given:** A fresh assembler, hand-written fixtures covering empty and non-string
+  `chunkId`; non-integer, negative, and missing numeric fields; `index ≥ count`; bad
+  base64 alphabet, wrong padding, non-canonical padded base64, empty or non-string
+  `data`; Lean-built missing-field, non-object, overlong and 128-character `chunkId`,
+  base64 padding outside the final quantum (mid-sequence and in both quanta), and
+  further malformed base64 variants (one-character quantum, all padding, padding in
+  the middle, non-canonical one-padding); and valid-chunk controls including
+  `envelope_valid.jsonl`, canonical two-padding and one-padding base64, a
+  multi-quantum canonical one-padding payload completing with its decoded bytes, and a
+  128-character `chunkId`.
 - **When:** Each malformed envelope is pushed to a fresh assembler; each valid control is
   pushed to a fresh assembler.
 - **Then:** Malformed metadata is refused with `ChunkError.invalidMetadata` and a
   nonempty detail; malformed `data` is refused with `ChunkError.invalidData` and a
-  nonempty detail. Each valid control is accepted as `pending` by the same detectors,
-  including a canonical padded base64 payload.
+  nonempty detail, including padding outside the final base64 quantum. Each valid
+  control is accepted by the same detectors: controls that do not complete their
+  sequence are accepted as `pending`, and the multi-quantum one-padding control
+  completes the sequence with its decoded bytes (`ABCD`) and returns the assembler to
+  idle.
 - **Why:** The envelope shape and canonical base64 encoding are validated before a
   payload enters a sequence, with controls showing the detectors accept valid chunks.
 
