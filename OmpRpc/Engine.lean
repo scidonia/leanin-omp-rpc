@@ -1,0 +1,298 @@
+import OmpRpc.Value
+import OmpRpc.Wire
+import OmpRpc.Chunk
+
+/-!
+# Session engine
+
+The pure protocol engine for the omp session RPC protocol. The engine is a deterministic
+state machine over `Frame` values: `Engine.submit` renders a host request to an outgoing
+command frame with an engine-assigned correlation id, and `Engine.step` consumes the
+incoming frame stream and reports typed outcomes, outgoing replies, and the next state.
+
+Intake embeds the v2 chunk assembler: every incoming frame is offered to `pushChunk`
+first. A non-chunk frame while the assembler is idle passes through to the frame
+handlers; a chunk sequence accumulates until its final chunk completes, after which the
+reassembled bytes are decoded with `decodeFrame` under the advertised frame limit and the
+decoded frame is fed through the same step. Chunk and wire refusals surface as the
+corresponding typed `EngineError`.
+
+Responses are correlated by their id through the in-flight command table, independent of
+emission order: the matching outcome carries the response id, the command name recorded
+at submission, and the response frame itself. An accepted `prompt` completes exactly once:
+a successful `prompt` response whose `promptAck` carries `agentInvoked := some false`
+completes it locally, otherwise its matching `prompt_result` completes it. A failed
+`prompt` response means the prompt was not accepted and drops the pending entry. Frames
+whose behavior belongs to later protocol slices are handled without a refusal.
+-/
+
+/-- Lifecycle of a submitted prompt in the pending-prompt table. A completed entry stays
+in the table so a later terminator for the same id is reported as stale instead of
+completing the prompt a second time. -/
+inductive PromptProgress where
+  /-- The prompt was accepted (or awaits its response) and still owes its completion. -/
+  | awaitingResult
+  /-- The prompt has completed once; no second completion is owed. -/
+  | completed
+  deriving BEq, Inhabited
+
+/-- How an accepted prompt completed. -/
+inductive PromptCompletion where
+  /-- Completed locally by the prompt response's `promptAck` with
+  `agentInvoked := some false`; no `prompt_result` will follow. -/
+  | localAck (ack : PromptAck)
+  /-- Completed by the matching `prompt_result` frame, carrying its terminal status and
+  failure detail. -/
+  | result (agentInvoked : Bool) (status : PromptStatus) (error : Option PromptError)
+  deriving BEq, Inhabited
+
+/-- Pure engine state, a plain public data record. -/
+structure EngineState where
+  /-- The embedded v2 chunk reassembler, carrying the reassembly cap. -/
+  assembler : ChunkAssembler := ChunkAssembler.new
+  /-- Advertised maximum frame size in bytes, applied when decoding a reassembled frame. -/
+  maxFrameBytes : Nat := defaultMaxFrameBytes
+  /-- Next correlation id assigned by `Engine.submit` and the negotiation reply. -/
+  nextId : Nat := 1
+  /-- In-flight command table: correlation id to the command name submitted under it. -/
+  pendingCommands : List (String × String) := []
+  /-- Pending-prompt table: correlation id to its completion lifecycle. -/
+  pendingPrompts : List (String × PromptProgress) := []
+  deriving BEq, Inhabited
+
+/-- A fresh engine state with the default frame limits, an idle assembler, correlation
+ids starting at 1, and no pending commands or prompts. -/
+def EngineState.new : EngineState :=
+  { assembler := ChunkAssembler.new
+    maxFrameBytes := defaultMaxFrameBytes
+    nextId := 1
+    pendingCommands := []
+    pendingPrompts := [] }
+
+/-- A host-issued request the engine renders to an outgoing command frame. -/
+inductive EngineRequest where
+  /-- Submit a prompt (`prompt`). -/
+  | prompt (params : PromptParams)
+  /-- Run a shell command (`bash`). -/
+  | bash (params : BashParams)
+  deriving BEq, Inhabited
+
+/-- A typed observable produced while stepping the incoming frame stream. -/
+inductive EngineOutcome where
+  /-- A `response` frame correlated to its request by id, regardless of emission order.
+  `id` and `response` are the response's own correlation id and full frame;
+  `registeredCommand` is the command name recorded when the request was submitted. -/
+  | correlatedResponse (id : String) (registeredCommand : String) (response : Frame)
+  /-- An accepted prompt completed exactly once, locally by its response's `promptAck`
+  or by its matching `prompt_result`. -/
+  | promptCompleted (id : String) (completion : PromptCompletion)
+  /-- A failed `prompt` response: the prompt was not accepted, its entry was dropped,
+  and no completion is owed. -/
+  | promptNotAccepted (id : String) (error : Option String) (code : Option String)
+  /-- A completion terminator for a prompt that had already completed; no second
+  completion is emitted. -/
+  | stalePromptCompletion (id : String) (completion : PromptCompletion)
+  /-- A terminator frame that carries no correlation the engine can bind: a
+  `response` or `prompt_result` with a missing or unknown id. -/
+  | uncorrelatedFrame (frame : Frame)
+  deriving BEq, Inhabited
+
+/-- What one `Engine.step` observed, what it wants sent, and the next state. -/
+structure EngineStep where
+  /-- Typed outcomes produced by this intake. -/
+  outcomes : List EngineOutcome
+  /-- Outgoing frames the engine wants sent in response to this intake. -/
+  replies : List Frame
+  /-- The engine state after the intake. -/
+  state : EngineState
+  deriving BEq, Inhabited
+
+/-- A typed refusal from the engine's intake or request path. -/
+inductive EngineError where
+  /-- The embedded chunk assembler refused a frame. -/
+  | chunk (error : ChunkError)
+  /-- Decoding a reassembled frame failed. -/
+  | wire (error : WireError)
+  deriving BEq, Repr, Inhabited
+
+/-- Remove the first entry with correlation id `id` from a pending table, returning its
+value and the remaining entries in order. -/
+private def takeEntry {α : Type} (id : String) (entries : List (String × α)) :
+    Option (α × List (String × α)) :=
+  let rec go (pending : List (String × α)) (seen : List (String × α)) :
+      Option (α × List (String × α)) :=
+    match pending with
+    | [] => none
+    | (key, value) :: rest =>
+        if key == id then
+          some (value, seen.reverse ++ rest)
+        else
+          go rest ((key, value) :: seen)
+  go entries []
+
+private def findPromptProgress? (id : String) (entries : List (String × PromptProgress)) :
+    Option PromptProgress :=
+  match entries with
+  | [] => none
+  | (key, progress) :: rest =>
+      if key == id then some progress else findPromptProgress? id rest
+
+private def setPromptProgress (id : String) (progress : PromptProgress)
+    (entries : List (String × PromptProgress)) : List (String × PromptProgress) :=
+  entries.map fun entry =>
+    if entry.1 == id then (entry.1, progress) else entry
+
+private def removePrompt (id : String) (entries : List (String × PromptProgress)) :
+    List (String × PromptProgress) :=
+  entries.filter fun entry => !(entry.1 == id)
+
+private def uncorrelated (state : EngineState) (frame : Frame) : EngineStep :=
+  { outcomes := [.uncorrelatedFrame frame], replies := [], state := state }
+
+/-- Settle one `response` frame: correlate it through the in-flight command table and
+apply the exactly-once prompt completion rules. -/
+private def handleResponse (state : EngineState) (frame : Frame) (id : Option String)
+    (success : Bool) (data : ResponseData) (error : Option String)
+    (code : Option String) : EngineStep :=
+  match id with
+  | none => uncorrelated state frame
+  | some rid =>
+      match takeEntry rid state.pendingCommands with
+      | none => uncorrelated state frame
+      | some (registeredCommand, remaining) =>
+          let state' := { state with pendingCommands := remaining }
+          let responseOutcome :=
+            EngineOutcome.correlatedResponse rid registeredCommand frame
+          match findPromptProgress? rid state'.pendingPrompts with
+          | none =>
+              { outcomes := [responseOutcome], replies := [], state := state' }
+          | some .completed =>
+              if success then
+                match data with
+                | .promptAck ack =>
+                    if ack.agentInvoked == some false then
+                      { outcomes :=
+                          [responseOutcome, .stalePromptCompletion rid (.localAck ack)]
+                        replies := []
+                        state := state' }
+                    else
+                      { outcomes := [responseOutcome], replies := [], state := state' }
+                | _ =>
+                    { outcomes := [responseOutcome], replies := [], state := state' }
+              else
+                { outcomes := [responseOutcome], replies := [], state := state' }
+          | some .awaitingResult =>
+              if success then
+                match data with
+                | .promptAck ack =>
+                    if ack.agentInvoked == some false then
+                      { outcomes :=
+                          [responseOutcome, .promptCompleted rid (.localAck ack)]
+                        replies := []
+                        state := { state' with
+                          pendingPrompts :=
+                            setPromptProgress rid .completed state'.pendingPrompts } }
+                    else
+                      { outcomes := [responseOutcome], replies := [], state := state' }
+                | _ =>
+                    { outcomes := [responseOutcome], replies := [], state := state' }
+              else
+                { outcomes := [responseOutcome, .promptNotAccepted rid error code]
+                  replies := []
+                  state := { state' with
+                    pendingPrompts := removePrompt rid state'.pendingPrompts } }
+
+/-- Settle one `prompt_result` frame: complete a still-pending prompt exactly once,
+report a completed prompt as stale, and surface an unknown id as uncorrelated. -/
+private def handlePromptResult (state : EngineState) (frame : Frame) (id : Option String)
+    (agentInvoked : Bool) (status : PromptStatus) (error : Option PromptError) :
+    EngineStep :=
+  let completion := PromptCompletion.result agentInvoked status error
+  match id with
+  | none => uncorrelated state frame
+  | some rid =>
+      match findPromptProgress? rid state.pendingPrompts with
+      | none => uncorrelated state frame
+      | some .awaitingResult =>
+          { outcomes := [.promptCompleted rid completion]
+            replies := []
+            state := { state with
+              pendingPrompts := setPromptProgress rid .completed state.pendingPrompts } }
+      | some .completed =>
+          { outcomes := [.stalePromptCompletion rid completion]
+            replies := []
+            state := state }
+
+/-- Handle one non-chunk frame that the assembler passed through untouched. -/
+private def handleFrame (state : EngineState) (frame : Frame) : EngineStep :=
+  match frame with
+  | .ready _ _ maxFrameBytes maxReassembledFrameBytes _ =>
+      let frameLimit :=
+        match maxFrameBytes with
+        | some limit => if limit ≥ 0 then limit.toNat else defaultMaxFrameBytes
+        | none => defaultMaxFrameBytes
+      let cap :=
+        match maxReassembledFrameBytes with
+        | some bytes => if bytes ≥ 0 then bytes.toNat else defaultMaxReassembledBytes
+        | none => defaultMaxReassembledBytes
+      { outcomes := []
+        replies := []
+        state := { state with
+          maxFrameBytes := frameLimit
+          assembler := ChunkAssembler.new cap } }
+  | .response id _ success data error code =>
+      handleResponse state frame id success data error code
+  | .prompt_result id agentInvoked status error _ =>
+      handlePromptResult state frame id agentInvoked status error
+  | _ => { outcomes := [], replies := [], state := state }
+
+namespace Engine
+
+/-- Feed one parsed frame to the engine.
+
+Every frame is offered to the embedded chunk assembler first. A pending chunk sequence
+yields no outcome; a completed sequence is decoded under the advertised frame limit and
+the decoded frame is fed through the same step; a chunk or wire refusal returns the
+corresponding typed error. Non-chunk frames while the assembler is idle are handled by
+the engine's frame handlers. Frames whose observable behavior belongs to later protocol
+slices leave the state unchanged and produce no outcome. -/
+partial def step (state : EngineState) (frame : Frame) :
+    Except EngineError EngineStep :=
+  match pushChunk state.assembler frame with
+  | .error err => .error (.chunk err)
+  | .ok (.pending, assembler) =>
+      .ok { outcomes := [], replies := [], state := { state with assembler := assembler } }
+  | .ok (.passthrough echoed, assembler) =>
+      .ok (handleFrame { state with assembler := assembler } echoed)
+  | .ok (.complete bytes, assembler) =>
+      match decodeFrame state.maxFrameBytes bytes with
+      | .error err => .error (.wire err)
+      | .ok decoded => step { state with assembler := assembler } decoded
+
+/-- Render a host request to an outgoing command frame with an engine-assigned
+correlation id, and register the pending entry for its response.
+
+Ids are decimal strings from the state's monotonic counter, starting at "1", consumed on
+every submission. A `prompt` request also registers in the pending-prompt table awaiting
+its completion; a `bash` request registers only its command entry. -/
+def submit (state : EngineState) (request : EngineRequest) :
+    Except EngineError (Frame × EngineState) :=
+  match request with
+  | .prompt params =>
+      let id := toString state.nextId
+      let frame := Frame.prompt (some id) params
+      let nextState := { state with
+        nextId := state.nextId + 1
+        pendingCommands := state.pendingCommands ++ [(id, "prompt")]
+        pendingPrompts :=
+          state.pendingPrompts ++ [(id, PromptProgress.awaitingResult)] }
+      .ok (frame, nextState)
+  | .bash params =>
+      let id := toString state.nextId
+      let frame := Frame.bash (some id) params
+      let nextState := { state with
+        nextId := state.nextId + 1
+        pendingCommands := state.pendingCommands ++ [(id, "bash")] }
+      .ok (frame, nextState)
+
+end Engine

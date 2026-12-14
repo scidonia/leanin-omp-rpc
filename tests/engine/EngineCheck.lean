@@ -1,0 +1,387 @@
+import OmpRpc.Engine
+import OmpRpc.Value
+import OmpRpc.Wire
+
+/-! Executed checks for the `OmpRpc.Engine` session engine. Every scenario drives the
+public `EngineState.new`, `Engine.submit`, and `Engine.step` entry points over parsed
+`Frame` values (decoded from hand-written sanitized JSONL fixtures through `decodeFrame`
+or built from typed values) and exits nonzero on any mismatch. -/
+
+private def check (failures : Nat) (name : String) (ok : Bool) (detail : String := "") :
+    IO Nat := do
+  if ok then
+    IO.println s!"PASS {name}"
+    pure failures
+  else
+    IO.println s!"FAIL {name}: {detail}"
+    pure (failures + 1)
+
+private def stripNewline (s : String) : String :=
+  match s.toList.reverse with
+  | '\n' :: rest => String.ofList rest.reverse
+  | _ => s
+
+private def readText (name : String) : IO String := do
+  let s ← IO.FS.readFile (System.FilePath.mk s!"fixtures/{name}")
+  pure (stripNewline s)
+
+private def loadFrame (name : String) : IO Frame := do
+  let text ← readText name
+  match decodeFrame defaultMaxFrameBytes (String.toUTF8 text) with
+  | .ok frame => pure frame
+  | .error err => throw (IO.userError s!"fixture {name} decode failed: {reprStr err}")
+
+private def bashParams (command : String) : BashParams :=
+  { command := command, excludeFromContext := none }
+
+private def promptParams (message : String) : PromptParams :=
+  { message := message, images := none, streamingBehavior := none }
+
+private def statusStr : PromptStatus → String
+  | .completed => "completed"
+  | .aborted => "aborted"
+  | .error => "error"
+
+private def promptErrorStr : Option PromptError → String
+  | none => "none"
+  | some e => s!"some({e.message})"
+
+private def completionStr : PromptCompletion → String
+  | .localAck ack => s!"localAck(agentInvoked={reprStr ack.agentInvoked})"
+  | .result agentInvoked status error =>
+      s!"result({agentInvoked},{statusStr status},{promptErrorStr error})"
+
+private def outcomeStr : EngineOutcome → String
+  | .correlatedResponse id command response =>
+      s!"correlatedResponse({id},{command},{encodeFrame response})"
+  | .promptCompleted id completion => s!"promptCompleted({id},{completionStr completion})"
+  | .promptNotAccepted id error code =>
+      s!"promptNotAccepted({id},{reprStr error},{reprStr code})"
+  | .stalePromptCompletion id completion =>
+      s!"stalePromptCompletion({id},{completionStr completion})"
+  | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
+
+private def outcomesStr (outcomes : List EngineOutcome) : String :=
+  outcomes.foldl (fun acc o => acc ++ outcomeStr o ++ "; ") ""
+
+private def progressStr : PromptProgress → String
+  | .awaitingResult => "awaitingResult"
+  | .completed => "completed"
+
+private def promptTableStr (entries : List (String × PromptProgress)) : String :=
+  entries.foldl (fun acc (id, progress) => acc ++ s!"({id},{progressStr progress}) ") ""
+
+private def stateStr (state : EngineState) : String :=
+  s!"pendingCommands={reprStr state.pendingCommands} pendingPrompts={promptTableStr state.pendingPrompts} nextId={state.nextId}"
+
+private def hasPromptCompleted : List EngineOutcome → Bool
+  | [] => false
+  | .promptCompleted _ _ :: _ => true
+  | _ :: rest => hasPromptCompleted rest
+
+private def submitOkOr (failures : Nat) (name : String) (state : EngineState)
+    (request : EngineRequest) : IO (Nat × Frame × EngineState) := do
+  match Engine.submit state request with
+  | .ok (frame, next) => pure (failures, frame, next)
+  | .error err =>
+      let f ← check failures name false s!"expected ok, got error {reprStr err}"
+      pure (f, Frame.abort none, state)
+
+private def stepOkOr (failures : Nat) (name : String) (state : EngineState)
+    (frame : Frame) : IO (Nat × EngineStep) := do
+  match Engine.step state frame with
+  | .ok step => pure (failures, step)
+  | .error err =>
+      let f ← check failures name false s!"expected ok, got error {reprStr err}"
+      pure (f, { outcomes := [], replies := [], state := state })
+
+private def expectOutcomes (failures : Nat) (name : String) (step : EngineStep)
+    (expected : List EngineOutcome) : IO Nat :=
+  check failures name (step.outcomes == expected)
+    s!"outcomes={outcomesStr step.outcomes} expected={outcomesStr expected}"
+
+private def expectInvalidMetadata (failures : Nat) (name : String)
+    (res : Except EngineError EngineStep) : IO Nat := do
+  match res with
+  | .error (.chunk (.invalidMetadata detail)) =>
+      check failures name (detail != "") "empty detail"
+  | .error err =>
+      check failures name false s!"wrong error {reprStr err}"
+  | .ok step =>
+      check failures name false
+        s!"expected invalidMetadata, got ok outcomes={outcomesStr step.outcomes}"
+
+private def expectSequenceInterrupted (failures : Nat) (name : String)
+    (res : Except EngineError EngineStep) : IO Nat := do
+  match res with
+  | .error (.chunk (.sequenceInterrupted detail)) =>
+      check failures name (detail != "") "empty detail"
+  | .error err =>
+      check failures name false s!"wrong error {reprStr err}"
+  | .ok step =>
+      check failures name false
+        s!"expected sequenceInterrupted, got ok outcomes={outcomesStr step.outcomes}"
+
+private def expectMalformedJson (failures : Nat) (name : String)
+    (res : Except EngineError EngineStep) : IO Nat := do
+  match res with
+  | .error (.wire (.malformedJson detail)) =>
+      check failures name (detail != "") "empty detail"
+  | .error err =>
+      check failures name false s!"wrong error {reprStr err}"
+  | .ok step =>
+      check failures name false
+        s!"expected malformedJson, got ok outcomes={outcomesStr step.outcomes}"
+
+private def run : IO UInt32 := do
+  let mut failures := 0
+
+  let bashResp1 ← loadFrame "response_bash_1.jsonl"
+  let bashResp2 ← loadFrame "response_bash_2.jsonl"
+  let bashResp3 ← loadFrame "response_bash_3.jsonl"
+  let respNoId ← loadFrame "response_uncorrelated_no_id.jsonl"
+  let respId9 ← loadFrame "response_uncorrelated_id_9.jsonl"
+  let promptAckTrue ← loadFrame "response_prompt_ack_true_1.jsonl"
+  let promptResultCompleted ← loadFrame "prompt_result_completed_1.jsonl"
+  let promptAckFalse ← loadFrame "response_prompt_ack_false_1.jsonl"
+  let promptResultAborted ← loadFrame "prompt_result_aborted_1.jsonl"
+  let promptFailure ← loadFrame "response_prompt_failure_1.jsonl"
+  let chunkResp0 ← loadFrame "chunk_response_0.jsonl"
+  let chunkResp1 ← loadFrame "chunk_response_1.jsonl"
+  let chunkResp2 ← loadFrame "chunk_response_2.jsonl"
+  let chunkMalformed ← loadFrame "chunk_malformed_metadata.jsonl"
+  let chunkBadJson0 ← loadFrame "chunk_invalid_json_0.jsonl"
+  let chunkBadJson1 ← loadFrame "chunk_invalid_json_1.jsonl"
+
+  -- EN1: out-of-order correlation by id, binding id, registered command, and frame.
+  let fresh1 := EngineState.new
+  let p1 := bashParams "echo one"
+  let p2 := bashParams "echo two"
+  let p3 := bashParams "echo three"
+  let r ← submitOkOr failures "EN1 submit bash 1" fresh1 (.bash p1)
+  failures := r.1
+  let frame1 := r.2.1
+  let st1 := r.2.2
+  failures ← check failures "EN1 submit bash 1 renders id 1"
+    (frame1 == Frame.bash (some "1") p1) s!"got {encodeFrame frame1}"
+  let r ← submitOkOr failures "EN1 submit bash 2" st1 (.bash p2)
+  failures := r.1
+  let frame2 := r.2.1
+  let st2 := r.2.2
+  failures ← check failures "EN1 submit bash 2 renders id 2"
+    (frame2 == Frame.bash (some "2") p2) s!"got {encodeFrame frame2}"
+  let r ← submitOkOr failures "EN1 submit bash 3" st2 (.bash p3)
+  failures := r.1
+  let frame3 := r.2.1
+  let st3 := r.2.2
+  failures ← check failures "EN1 submit bash 3 renders id 3"
+    (frame3 == Frame.bash (some "3") p3) s!"got {encodeFrame frame3}"
+  let r ← stepOkOr failures "EN1 response 3 step ok" st3 bashResp3
+  failures := r.1
+  let after3 := r.2
+  failures ← expectOutcomes failures "EN1 response id 3 correlates out of order"
+    after3 [.correlatedResponse "3" "bash" bashResp3]
+  let r ← stepOkOr failures "EN1 response 1 step ok" after3.state bashResp1
+  failures := r.1
+  let after1 := r.2
+  failures ← expectOutcomes failures "EN1 response id 1 correlates out of order"
+    after1 [.correlatedResponse "1" "bash" bashResp1]
+  let r ← stepOkOr failures "EN1 response 2 step ok" after1.state bashResp2
+  failures := r.1
+  let after2 := r.2
+  failures ← expectOutcomes failures "EN1 response id 2 correlates out of order"
+    after2 [.correlatedResponse "2" "bash" bashResp2]
+  failures ← check failures "EN1 final pendingCommands empty and nextId is 4"
+    (after2.state.pendingCommands == [] && after2.state.nextId == 4)
+    (stateStr after2.state)
+
+  -- EN2: uncorrelated responses, with an affirmative control in the same run.
+  let fresh2 := EngineState.new
+  let r ← stepOkOr failures "EN2 response without id step ok" fresh2 respNoId
+  failures := r.1
+  let noIdStep := r.2
+  failures ← expectOutcomes failures "EN2 response without id is uncorrelated"
+    noIdStep [.uncorrelatedFrame respNoId]
+  failures ← check failures "EN2 response without id replies empty and state unchanged"
+    (noIdStep.replies == [] && noIdStep.state == fresh2)
+    s!"replies={noIdStep.replies.length} state={stateStr noIdStep.state}"
+  let r ← stepOkOr failures "EN2 response unknown id step ok" fresh2 respId9
+  failures := r.1
+  let unknownStep := r.2
+  failures ← expectOutcomes failures "EN2 response unknown id is uncorrelated"
+    unknownStep [.uncorrelatedFrame respId9]
+  failures ← check failures "EN2 response unknown id replies empty and state unchanged"
+    (unknownStep.replies == [] && unknownStep.state == fresh2)
+    s!"replies={unknownStep.replies.length} state={stateStr unknownStep.state}"
+  let r ← submitOkOr failures "EN2 affirmative control submit bash" fresh2
+    (.bash (bashParams "echo control"))
+  failures := r.1
+  let controlFrame := r.2.1
+  let controlState := r.2.2
+  failures ← check failures "EN2 affirmative control submit renders id 1"
+    (controlFrame == Frame.bash (some "1") (bashParams "echo control"))
+    s!"got {encodeFrame controlFrame}"
+  let r ← stepOkOr failures "EN2 affirmative control response step ok" controlState bashResp1
+  failures := r.1
+  let controlStep := r.2
+  failures ← expectOutcomes failures "EN2 affirmative control response correlates"
+    controlStep [.correlatedResponse "1" "bash" bashResp1]
+
+  -- EN3: exactly-once prompt completion via prompt_result across interleaving.
+  let fresh3 := EngineState.new
+  let prompt3 := promptParams "hello"
+  let bash3 := bashParams "echo two"
+  let r ← submitOkOr failures "EN3 submit prompt 1" fresh3 (.prompt prompt3)
+  failures := r.1
+  let promptFrame := r.2.1
+  let stPrompt := r.2.2
+  failures ← check failures "EN3 prompt submit renders frame id 1"
+    (promptFrame == Frame.prompt (some "1") prompt3) s!"got {encodeFrame promptFrame}"
+  let r ← submitOkOr failures "EN3 submit bash 2" stPrompt (.bash bash3)
+  failures := r.1
+  let bashFrame := r.2.1
+  let stPromptBash := r.2.2
+  failures ← check failures "EN3 bash submit renders frame id 2"
+    (bashFrame == Frame.bash (some "2") bash3) s!"got {encodeFrame bashFrame}"
+  let r ← stepOkOr failures "EN3 bash response 2 step ok" stPromptBash bashResp2
+  failures := r.1
+  let afterBashResp := r.2
+  failures ← expectOutcomes failures "EN3 response id 2 correlates while prompt pending"
+    afterBashResp [.correlatedResponse "2" "bash" bashResp2]
+  let r ← stepOkOr failures "EN3 prompt ack true step ok" afterBashResp.state promptAckTrue
+  failures := r.1
+  let afterAck := r.2
+  failures ← expectOutcomes failures "EN3 prompt ack agentInvoked true keeps awaiting"
+    afterAck [.correlatedResponse "1" "prompt" promptAckTrue]
+  failures ← check failures "EN3 prompt remains awaiting result after ack true"
+    (afterAck.state.pendingPrompts ==
+      ([("1", PromptProgress.awaitingResult)] : List (String × PromptProgress)))
+    (stateStr afterAck.state)
+  let r ← stepOkOr failures "EN3 first prompt_result step ok" afterAck.state
+    promptResultCompleted
+  failures := r.1
+  let afterResult := r.2
+  failures ← expectOutcomes failures "EN3 prompt_result completes prompt exactly once"
+    afterResult [.promptCompleted "1" (.result true .completed none)]
+  let r ← stepOkOr failures "EN3 second prompt_result step ok" afterResult.state
+    promptResultCompleted
+  failures := r.1
+  let afterSecondResult := r.2
+  failures ← expectOutcomes failures "EN3 second prompt_result is stale completion"
+    afterSecondResult [.stalePromptCompletion "1" (.result true .completed none)]
+  failures ← check failures "EN3 final pendingPrompts completed and pendingCommands empty"
+    (afterSecondResult.state.pendingPrompts ==
+        ([("1", PromptProgress.completed)] : List (String × PromptProgress)) &&
+      afterSecondResult.state.pendingCommands == [])
+    (stateStr afterSecondResult.state)
+
+  -- EN4: exactly-once completion via the local promptAck.
+  let fresh4 := EngineState.new
+  let prompt4 := promptParams "hello"
+  let r ← submitOkOr failures "EN4 submit prompt 1" fresh4 (.prompt prompt4)
+  failures := r.1
+  let promptFrame4 := r.2.1
+  let stPrompt4 := r.2.2
+  failures ← check failures "EN4 prompt submit renders frame id 1"
+    (promptFrame4 == Frame.prompt (some "1") prompt4) s!"got {encodeFrame promptFrame4}"
+  let r ← stepOkOr failures "EN4 local ack response step ok" stPrompt4 promptAckFalse
+  failures := r.1
+  let afterLocalAck := r.2
+  failures ← expectOutcomes failures "EN4 local ack completes prompt after correlated response"
+    afterLocalAck
+    [.correlatedResponse "1" "prompt" promptAckFalse,
+     .promptCompleted "1" (.localAck { agentInvoked := some false })]
+  failures ← check failures "EN4 entry marked completed and pendingCommands empty"
+    (afterLocalAck.state.pendingPrompts ==
+        ([("1", PromptProgress.completed)] : List (String × PromptProgress)) &&
+      afterLocalAck.state.pendingCommands == [])
+    (stateStr afterLocalAck.state)
+  let r ← stepOkOr failures "EN4 later aborted prompt_result step ok" afterLocalAck.state
+    promptResultAborted
+  failures := r.1
+  let afterAborted := r.2
+  failures ← expectOutcomes failures "EN4 later prompt_result is stale after local ack"
+    afterAborted [.stalePromptCompletion "1" (.result true .aborted none)]
+
+  -- EN5: a failed prompt response drops the entry and emits no completion.
+  let fresh5 := EngineState.new
+  let prompt5 := promptParams "hello"
+  let r ← submitOkOr failures "EN5 submit prompt 1" fresh5 (.prompt prompt5)
+  failures := r.1
+  let stPrompt5 := r.2.2
+  let r ← stepOkOr failures "EN5 failure response step ok" stPrompt5 promptFailure
+  failures := r.1
+  let afterFailure := r.2
+  failures ← expectOutcomes failures "EN5 failure reports promptNotAccepted"
+    afterFailure
+    [.correlatedResponse "1" "prompt" promptFailure,
+     .promptNotAccepted "1" (some "boom") (some "E-X")]
+  failures ← check failures "EN5 failed prompt entry dropped"
+    (afterFailure.state.pendingPrompts == [] && afterFailure.state.pendingCommands == [])
+    (stateStr afterFailure.state)
+  let r ← stepOkOr failures "EN5 later prompt_result step ok" afterFailure.state
+    promptResultCompleted
+  failures := r.1
+  let afterDroppedResult := r.2
+  failures ← expectOutcomes failures "EN5 later prompt_result is uncorrelated"
+    afterDroppedResult [.uncorrelatedFrame promptResultCompleted]
+  failures ← check failures "EN5 no promptCompleted emitted anywhere"
+    (!hasPromptCompleted (afterFailure.outcomes ++ afterDroppedResult.outcomes))
+    (outcomesStr (afterFailure.outcomes ++ afterDroppedResult.outcomes))
+
+  -- EN6: correlation survives chunked intake.
+  let fresh6 := EngineState.new
+  let bash6 := bashParams "echo one"
+  let r ← submitOkOr failures "EN6 submit bash 1" fresh6 (.bash bash6)
+  failures := r.1
+  let frame6 := r.2.1
+  let st6 := r.2.2
+  failures ← check failures "EN6 submit bash renders id 1"
+    (frame6 == Frame.bash (some "1") bash6) s!"got {encodeFrame frame6}"
+  let r ← stepOkOr failures "EN6 first chunk step ok" st6 chunkResp0
+  failures := r.1
+  let afterChunk0 := r.2
+  failures ← check failures "EN6 first chunk yields no outcomes and pending assembler"
+    (afterChunk0.outcomes == ([] : List EngineOutcome) &&
+      afterChunk0.state.assembler != st6.assembler)
+    s!"outcomes={outcomesStr afterChunk0.outcomes} state={stateStr afterChunk0.state}"
+  let r ← stepOkOr failures "EN6 second chunk step ok" afterChunk0.state chunkResp1
+  failures := r.1
+  let afterChunk1 := r.2
+  failures ← check failures "EN6 second chunk yields no outcomes and pending assembler"
+    (afterChunk1.outcomes == ([] : List EngineOutcome) &&
+      afterChunk1.state.assembler != st6.assembler)
+    s!"outcomes={outcomesStr afterChunk1.outcomes} state={stateStr afterChunk1.state}"
+  let r ← stepOkOr failures "EN6 final chunk step ok" afterChunk1.state chunkResp2
+  failures := r.1
+  let afterChunk2 := r.2
+  failures ← expectOutcomes failures "EN6 final chunk correlates reassembled response"
+    afterChunk2 [.correlatedResponse "1" "bash" bashResp1]
+
+  -- EN7: intake refusals stay typed, with a fresh-state control chunk.
+  let freshCtl := EngineState.new
+  let r ← stepOkOr failures "EN7 fresh-state control chunk ok" freshCtl chunkBadJson0
+  failures := r.1
+  let controlChunkStep := r.2
+  failures ← check failures "EN7 fresh-state control chunk accepted pending"
+    (controlChunkStep.outcomes == ([] : List EngineOutcome) &&
+      controlChunkStep.state.assembler != freshCtl.assembler)
+    s!"outcomes={outcomesStr controlChunkStep.outcomes} state={stateStr controlChunkStep.state}"
+  failures ← expectMalformedJson failures
+    "EN7 reassembled invalid JSON refused as wire malformedJson"
+    (Engine.step controlChunkStep.state chunkBadJson1)
+  failures ← expectSequenceInterrupted failures
+    "EN7 non-chunk frame while pending refused as sequenceInterrupted"
+    (Engine.step controlChunkStep.state respNoId)
+  failures ← expectInvalidMetadata failures
+    "EN7 malformed chunk envelope refused as invalidMetadata"
+    (Engine.step EngineState.new chunkMalformed)
+
+  if failures == 0 then
+    IO.println "engine checks: all passed"
+    pure 0
+  else
+    IO.println s!"engine checks: {failures} failure(s)"
+    pure 1
+
+def main : IO UInt32 := run
