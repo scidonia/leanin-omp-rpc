@@ -26,8 +26,8 @@ for the transport checks:
 - `--drain-eof`: the same serving behavior until stdin reaches end of file; then every
   remaining scripted frame is written to stdout in order (each with its trailing newline
   and flushed) and the process exits 0.
-- `--close-stdin`: emit the first scripted frame immediately, then close the child's own stdin
-  read end and block forever with no further stdout writes and no exit — a deterministic
+- `--close-stdin`: close the child's own stdin read end, then emit the first scripted frame
+  immediately, then block forever with no further stdout writes and no exit — a deterministic
   mid-session write failure for the transport checks.
 
 Errors are loud and exit nonzero: a missing fixture path argument, an unreadable fixture, an
@@ -154,15 +154,16 @@ def main (args : List String) : IO UInt32 := do
                 pure 2
             | first :: rest => do
                 let stdout ← IO.getStdout
-                emitFrame stdout first
                 if opts.closeStdin then do
-                  if ← closeStdinFd then
+                  if ← closeStdinFd then do
+                    emitFrame stdout first
                     blockForever
                     pure 0
                   else do
                     IO.eprintln "fake_child: failed to close its own stdin read end"
                     pure 2
                 else do
+                  emitFrame stdout first
                   let stdin ← IO.getStdin
                   serve stdin stdout mode rest
                   pure 0

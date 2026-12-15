@@ -395,7 +395,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   with independent read and write paths over the child's stdio and clean shutdown, and
   provably no model call.
 
-### TX10 — 20-cycle teardown stress with terminate
+### TX10 — 100-cycle teardown stress with terminate
 
 - **Actor:** a check caller driving the public `makeHooks` hook record from
   `transport_check` in a bounded stress loop.
@@ -404,7 +404,9 @@ scenario's own section states its actor, boundary, given, when, and observable o
   of each driven program are the observable.
 - **Given:** fixture `fake_drain.jsonl` and `extraArgs := [<fixture path>,
   "--drain-eof"]`; per cycle a FRESH hooks record; N = 100 consecutive cycles in one
-  program.
+  scenario execution; each cycle is driven as its own LeanIn program with its own
+  executor and release, so every loop release is exercised and a failure localizes to
+  its own cycle.
 - **When:** each cycle drives `hooks.spawn` → `.ok ()`; `hooks.readLine none` →
   `.ok (.line <ready frame>)`; `hooks.write (utf8 "trigger\n")` → `.ok ()`;
   `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response frame>)`;
@@ -451,8 +453,10 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Given:** `SpawnOptions` with `program := <fake-child path>` and
   `extraArgs := [<fixtures/fake_lifecycle.jsonl>, "--close-stdin"]`; `SessionConfig` with
   prompt message `"hello"` and `shutdownDeadlineMs := 10000`, built through the
-  `sessionConfig` helper (matching TX5). The fake child emits the ready frame, closes its
-  own stdin read end, and blocks forever with no further stdout writes and no exit.
+  `sessionConfig` helper (matching TX5). The fake child closes its own stdin read end, then
+  emits the ready frame, then blocks forever with no further stdout writes and no exit; the
+  close precedes the emit so the failure is deterministic by construction rather than by
+  timing.
 - **When:** `runSession options config`.
 - **Then:** `.error (.writeFailed detail)` with a nonempty `detail` — the negotiate write
   fails deterministically against the closed read end before any further read — and

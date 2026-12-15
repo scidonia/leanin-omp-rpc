@@ -8,7 +8,7 @@ refusals), and the live `omp --mode rpc --no-session` handshake driven through t
 without a model call. Every scenario drives a public entry point and exits nonzero on any
 mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
 armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teardown cycle
-20 times against the same fixture and fake child, TX11 drives a deterministic mid-session
+100 times against the same fixture and fake child, TX11 drives a deterministic mid-session
 write failure through `runSession` with the fake child's `--close-stdin` flag, TX9 spawns the real `omp` binary on PATH
 without a prompt frame, and TX4 reads `/proc/self/environ`. -/
 
