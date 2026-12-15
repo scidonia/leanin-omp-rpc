@@ -88,6 +88,46 @@ no further than the values it builds arguments from.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "P6 escalation: re-typing tier-2 conversation content ripples into three landed areas' fixtures, one check file, and three contract records whose quotations must stay truthful; conductor grants these as P6 shared surfaces with minimal record rewording and no assertion changes",
+      "changes": [
+        {
+          "item": "P6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "OmpRpc.lean",
+            "lakefile.lean",
+            "tests/message"
+          ],
+          "to": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "OmpRpc.lean",
+            "lakefile.lean",
+            "tests/message",
+            "tests/wire/fixtures/unknown_frame.jsonl",
+            "tests/wire/WireCheck.lean",
+            "tests/wire/wire-contract.md",
+            "tests/engine/fixtures/turn_end.jsonl",
+            "tests/engine/engine-contract.md",
+            "tests/session/fixtures/turn_end.jsonl",
+            "tests/session/session-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -217,7 +257,14 @@ no further than the values it builds arguments from.
         "OmpRpc/Session.lean",
         "OmpRpc.lean",
         "lakefile.lean",
-        "tests/message"
+        "tests/message",
+        "tests/wire/fixtures/unknown_frame.jsonl",
+        "tests/wire/WireCheck.lean",
+        "tests/wire/wire-contract.md",
+        "tests/engine/fixtures/turn_end.jsonl",
+        "tests/engine/engine-contract.md",
+        "tests/session/fixtures/turn_end.jsonl",
+        "tests/session/session-contract.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
