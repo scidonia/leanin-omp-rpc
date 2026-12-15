@@ -57,6 +57,39 @@ no further than the values it builds arguments from.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "P3 residual note, P4 plan note R1 facade ruling, and the P4/P5 wiki findings: the root facade re-export and the package docstring complete with the last core-module item, so P6 owns OmpRpc.lean and lakefile.lean alongside the message surface",
+      "changes": [
+        {
+          "item": "P6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "tests/message"
+          ],
+          "to": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "OmpRpc.lean",
+            "lakefile.lean",
+            "tests/message"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag/0-1-0",
   "base": "origin/main",
   "merge": "merge",
@@ -71,7 +104,12 @@ no further than the values it builds arguments from.
       "title": "Tier-1 protocol values and wire codec",
       "outcome": "Every tier-1 frame — ready, response, prompting/state/session/protocol commands, and the agent lifecycle events — encodes to and decodes from one JSONL line through checked entry points, with a typed refusal for malformed JSON, non-UTF-8 input, and frames over the advertised limit; the repository gate builds the library and runs every recorded check, exiting nonzero on a failure.",
       "dependsOn": [],
-      "ownedPaths": ["OmpRpc/", "lakefile.lean", "tests/gate/", "tests/wire/"],
+      "ownedPaths": [
+        "OmpRpc/",
+        "lakefile.lean",
+        "tests/gate/",
+        "tests/wire/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p1-wire",
@@ -86,8 +124,13 @@ no further than the values it builds arguments from.
       "id": "P2",
       "title": "v2 chunk reassembly",
       "outcome": "An oversized stdout object announced by a negotiated v2 server reassembles from its rpc_chunk sequence in index order, and a sequence with a wrong chunkId, index, count or byteLength, an interleaved or interrupted sequence, or one crossing the advertised reassembly cap is refused with a typed error.",
-      "dependsOn": ["P1"],
-      "ownedPaths": ["OmpRpc/Chunk.lean", "tests/chunk/"],
+      "dependsOn": [
+        "P1"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Chunk.lean",
+        "tests/chunk/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p2-chunk",
@@ -101,8 +144,13 @@ no further than the values it builds arguments from.
       "id": "P3",
       "title": "Spawn options model",
       "outcome": "A spawn-options value renders to the exact omp argv and environment for RPC mode — mode, session selection, config isolation, model and workspace flags, environment passthrough — and refuses an @file argument and other flags RPC mode rejects, as a pure function with no I/O.",
-      "dependsOn": ["P1"],
-      "ownedPaths": ["OmpRpc/Spawn.lean", "tests/spawn/"],
+      "dependsOn": [
+        "P1"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Spawn.lean",
+        "tests/spawn/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p3-spawn",
@@ -116,8 +164,14 @@ no further than the values it builds arguments from.
       "id": "P4",
       "title": "Session engine",
       "outcome": "The engine drives a command stream to typed outcomes: responses matched to their id regardless of emission order, each accepted prompt completed exactly once through its response or prompt_result, the yield-versus-settled transitions reduced from the event sequence, protocol negotiation decided from the ready frame's advertised versions, and capability-gated fields withheld when the server does not advertise them.",
-      "dependsOn": ["P1", "P2"],
-      "ownedPaths": ["OmpRpc/Engine.lean", "tests/engine/"],
+      "dependsOn": [
+        "P1",
+        "P2"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "tests/engine/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p4-engine",
@@ -132,8 +186,13 @@ no further than the values it builds arguments from.
       "id": "P5",
       "title": "Session lifecycle driver",
       "outcome": "A session over injected hooks walks ready, negotiation, prompt, result, settled, drain and shutdown in order, surfacing spawn failure, recoverable parse errors, and the output-delivery deadline as typed failures, with no IO in the model itself.",
-      "dependsOn": ["P4"],
-      "ownedPaths": ["OmpRpc/Session.lean", "tests/session/"],
+      "dependsOn": [
+        "P4"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "tests/session/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p5-session",
@@ -147,14 +206,18 @@ no further than the values it builds arguments from.
       "id": "P6",
       "title": "Conversation message content",
       "outcome": "Conversation content — text, thinking and tool-call blocks, message_update deltas across fragmenting frames, and the get_messages payloads — decodes to typed values and reassembles to the delivered message, adopted by the engine and the driver with no JSON payload left on the tier-2 surface.",
-      "dependsOn": ["P5"],
+      "dependsOn": [
+        "P5"
+      ],
       "ownedPaths": [
         "OmpRpc/Message.lean",
         "OmpRpc/Value.lean",
         "OmpRpc/Wire.lean",
         "OmpRpc/Engine.lean",
         "OmpRpc/Session.lean",
-        "tests/message/"
+        "OmpRpc.lean",
+        "lakefile.lean",
+        "tests/message"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -169,8 +232,15 @@ no further than the values it builds arguments from.
       "id": "P7",
       "title": "LeanIn transport package",
       "outcome": "A packages/transport-leanin client spawns omp --mode rpc through LeanIn's subprocess API, carries the engine's actions over the child's stdio with independent read and write loops, negotiates protocol v2, and shuts down cleanly against both a fake child and a real omp handshake that makes no model call.",
-      "dependsOn": ["P3", "P5", "P6"],
-      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "dependsOn": [
+        "P3",
+        "P5",
+        "P6"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/transport/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p7-transport",
@@ -184,8 +254,13 @@ no further than the values it builds arguments from.
       "id": "P8",
       "title": "0.1.0 documentation",
       "outcome": "The README and AGENTS.md describe the shipped 0.1.0 surface — modules, packages, build, and every recorded check command — each claim verified against a clean checkout of the final tree.",
-      "dependsOn": ["P7"],
-      "ownedPaths": ["README.md", "AGENTS.md"],
+      "dependsOn": [
+        "P7"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/p8-docs",
