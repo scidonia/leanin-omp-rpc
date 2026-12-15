@@ -47,7 +47,11 @@ successor roadmap: streaming outcome delivery to a consumer, and reconnect/resum
 for a server that outlives a child process.
 
 The demo item P12 rides the same roadmap: after the driver lands, a small program asks the
-two canonical questions on one child and prints the answers — the library's MVP proof.
+two canonical questions on one child and prints the answers — the library's MVP proof. Its
+live run exposed one genuine defect in the just-landed substrate — omp's deferred
+`session_settled` twin can close a brand-new stretch across a re-arming submit — and the
+user authorized the repair item P13 on the P11 surface; P12's live-run and README evidence
+resume once P13 lands, so the demo never advertises a driver that reports a false settle.
 
 ## Items
 
@@ -457,7 +461,7 @@ no further than the values it builds arguments from.
       "id": "P12",
       "title": "Two-questions demo",
       "outcome": "A runnable demo program under demo/ spawns one omp child with the default model and, on that single long-lived session through the P11 driver, asks what the capital of France is and what a cow says in sequence, printing each answer as it arrives — the minimal demonstration that the library drives a real multi-prompt omp session end to end. The program is not a gate member: checks never call a model (AGENTS.md), so its evidence is a clean build in the flake plus a reported live run with a sanitized transcript.",
-      "dependsOn": ["P11"],
+      "dependsOn": ["P11", "P13"],
       "ownedPaths": ["demo/", "README.md"],
       "profile": "Focused",
       "workflow": "build-first",
@@ -468,6 +472,22 @@ no further than the values it builds arguments from.
         "README gains a short example section pointing at the demo and its run command"
       ],
       "commit": "feat: add the two-questions demo"
+    },
+    {
+      "id": "P13",
+      "title": "Cross-submit settlement repair",
+      "outcome": "The Converse driver's settlement bookkeeping is immune to omp's deferred session_settled twin across submits: after a settled session is re-armed by a new prompt submission, the deferred twin (observed live on omp v19.6.1 — it arrives after the submit and can precede the new prompt's ack) does not settle the brand-new stretch; the new stretch settles only on its own prompt's terminal outcome, and a caller is never told a prompt settled that omp has not started. The cross-submit ordering is pinned by a new CV scenario red at the pre-fix state; all existing CV scenarios and the full gate hold.",
+      "dependsOn": ["P11"],
+      "ownedPaths": ["OmpRpc/Converse.lean", "OmpRpc/Engine.lean", "tests/converse/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p13-settle-repair",
+      "evidence": [
+        "tests/converse/run.sh: a cross-submit scenario — settled observed, then a re-arming submit, then the deferred session_settled twin arriving (before the new prompt's ack) — does not close the new stretch, where the same ordering at the pre-fix revision reports the false settle (deterministic red, built from the wire capture the P12 demo escalation preserved)",
+        "tests/converse/run.sh: the new stretch still settles on its own prompt's terminal outcome, and teardown before that settle remains the typed refusal",
+        "no regression: CV1–CV26 and the full gate green after the fix"
+      ],
+      "commit": "fix: keep the deferred settlement twin from closing a re-armed stretch"
     },
     {
       "id": "P9",
