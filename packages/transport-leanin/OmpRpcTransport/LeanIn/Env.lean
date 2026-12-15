@@ -25,11 +25,11 @@ contract that its `env` is an overlay the caller merges.
 
 ## Refusal
 
-If `/proc/self/environ` cannot be read, or an entry carries no `=`: the spawn is refused
-with a typed `EnvError` (`unreadable` or `malformedEntry`), surfaced through the hooks
-as the detail string `SessionError.spawnFailed` carries. Never spawn with a partial
-environment: a child launched without its inherited `PATH` is a silent misconfiguration,
-and refusal is observable and diagnosable.
+If `/proc/self/environ` cannot be read, or an entry carries no `=` or is not valid UTF-8:
+the spawn is refused with a typed `EnvError` (`unreadable` or `malformedEntry`), surfaced
+through the hooks as the detail string `SessionError.spawnFailed` carries. Never spawn
+with a partial environment: a child launched without its inherited `PATH` is a silent
+misconfiguration, and refusal is observable and diagnosable.
 -/
 
 /-- A typed refusal to assemble a child environment. -/
@@ -37,7 +37,7 @@ inductive EnvError where
   /-- The parent environment could not be read; carries the underlying detail. -/
   | unreadable (detail : String)
   /-- A parent-environment entry has no `=` separator or is not valid UTF-8; carries
-  the entry. -/
+  the entry's text when it is valid UTF-8, otherwise a placeholder with its byte count. -/
   | malformedEntry (entry : String)
   deriving BEq, DecidableEq, Repr, Inhabited
 

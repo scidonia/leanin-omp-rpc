@@ -57,9 +57,9 @@ the next read reports `eof` (the lenient policy). An armed `readLine (some budge
 **whole** line-assembly computation — every chunk read until one line is assembled, the EOF
 drain included — in one `LeanIn.Runtime.withTimeout` on the live clock with that budget, so
 the deadline covers the entire read rather than restarting per chunk. The race outcomes map
-as `none` → `SessionRead.timedOut`, `some (some result)` → that result (`line`, `eof`, or a
-read failure detail). An error during line assembly is returned as the detail string carried
-by `SessionError.readFailed`.
+as `none` → `SessionRead.timedOut`, and a completed result → that result (`line`, `eof`, or
+a read failure detail). An error during line assembly is returned as the detail string
+carried by `SessionError.readFailed`.
 
 ## Close and termination
 

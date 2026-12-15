@@ -1,10 +1,11 @@
 # LeanIn transport behavior checks
 
 The behavior checks under `tests/transport/` drive the public surface of
-`packages/transport-leanin`: TX1–TX4 (no fixtures) drive the public pure surfaces of
+`packages/transport-leanin`: TX1–TX4 (no fixtures) drive the public surfaces of
 `OmpRpcTransport.LeanIn.Env` (environment merge, `/proc/self/environ` parsing, and
 child-environment assembly) and `OmpRpcTransport.LeanIn.LineBuffer` (JSONL line assembly
-over chunk reads) with inline Lean byte literals; TX5–TX8 drive
+over chunk reads) — TX1–TX3 are pure assertions over inline Lean byte literals and TX4
+reads the real parent environment; TX5–TX8 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
 executable and its three hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `SessionHooks` surface against the live `omp --mode rpc` binary
 with no fixtures and no model call. `tests/transport/run.sh` builds the library, check
@@ -27,9 +28,9 @@ boundary, given, when, and observable outcome.
   against the final bytes.
 - **Mock shape:** no child process, network, model, or clock. Scenarios TX1–TX3 are
   pure assertions over the package's own public functions with inline Lean byte
-  literals — TX1–TX4 need no fixture files (no `tests/transport/fixtures/` yet). TX4's only
-  IO is the check reading `/proc/self/environ` (`IO.FS.readBinFile`) to compute its
-  expectation, plus diagnostic printing.
+  literals — TX1–TX4 need no fixture files. TX4's only IO is the check reading
+  `/proc/self/environ` (`IO.FS.readBinFile`) to compute its expectation, plus diagnostic
+  printing.
 - **Relational assertions:** exact `BEq` equality on the returned `List`/`Array`/
   `Except` values (constructor-level rendering for diagnostics only). Where TX4's
   expectation reuses `parseEnviron`/`merge`, that is not circular for the scenario's
@@ -43,10 +44,11 @@ boundary, given, when, and observable outcome.
   `tests/transport/transport-contract.md`; runner `tests/transport/run.sh`; package
   files `tests/transport/lakefile.lean`, `tests/transport/lean-toolchain`, generated
   `tests/transport/lake-manifest.json`.
-- **Focused command (runs TX1–TX4 in one suite):** `nix develop "path:$PWD" -c
+- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
   tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch. It
-  builds the root library (`lake --dir ../.. build`), builds `transport_check`, and
-  runs it; there is no fake child yet.
+  builds the root library (`lake --dir ../.. build`), `transport_check`, and `fake_child`,
+  resolves `omp`, and runs `transport_check` with the fake-child path and the `omp` path;
+  the TX1–TX4 scenarios spawn no child.
 - **Scope fences:** the `EnvError.unreadable` IO-failure route is typed surface but
   unpinned — unobservable on a healthy Linux process without injecting a reader, and
   the reachable refusal (malformed entries) is pinned by TX2; `readParent` standalone is
@@ -185,10 +187,11 @@ scenario's own section states its actor, boundary, given, when, and observable o
   - ready: `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`
   - negotiate response: `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
   - settled prompt result: `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
-- **Focused command (runs TX1–TX8 in one suite):** `nix develop "path:$PWD" -c
-  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch.
-  `transport_check` resolves fixtures relative to `fixtures/` as the session-area check
-  does, and takes the fake-child binary path as its first argument.
+- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
+  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch or named
+  setup failure. `transport_check` resolves fixtures relative to `fixtures/` as the
+  session-area check does, and takes the fake-child binary path as its first argument and
+  the `omp` path as its second.
 - **Scope fences:** the exact armed-budget value is not externally observable through
   the public surface (Session.run's budget binding is pinned by SE4 at the driver
   level; the transport's budget-to-deadline mapping is pinned by TX7's timeout against
@@ -304,9 +307,10 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `command -v omp`; its absence is a loud named setup failure
   (`FAIL setup: … 'omp' is not on PATH`, exit 2), never a silent skip — an unobservable
   check is reported. No network, no model call (bound by the outgoing-write assertion
-  below). Armed deadlines use the real live clock with budget 10000 per read (D8). An
-  outer `timeout 120` wraps the check as a belt-and-braces guard on top of the armed
-  reads. **No fixture files:** the live child's frames are never captured into the
+  below). The drain reads are armed with the real live clock and budget 10000 per read
+  (D8); the handshake skip-loop reads are unarmed. An outer `timeout 120` wraps the
+  check as a belt-and-braces guard on top of the armed reads. **No fixture files:** the
+  live child's frames are never captured into the
   repository (AGENTS.md sanitization rule; the transcript prints decoded constructors
   only, and the probe's identifiers never land in the repo).
 - **Relational assertions:** every expected frame binds by decoded `Frame` structure
