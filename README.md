@@ -48,6 +48,28 @@ failure:
 nix develop "path:$PWD" -c tests/gate/run.sh
 ```
 
+## Example
+
+`demo/TwoQuestions.lean` drives one live multi-prompt session end to end through the
+library and the LeanIn transport: one child, one long-lived session, two prompts in
+sequence, each answer printed as it arrives, then a clean drain and a typed exit. Running
+it drives a real model, so it is not part of the checks; only its build is.
+
+```sh
+cd demo
+nix develop "path:$PWD/.." -c lake build
+nix develop "path:$PWD/.." -c ./.lake/build/bin/two_questions
+```
+
+The run prints the two questions and their answers and exits 0:
+
+```text
+Q1: What is the capital of France? Answer in one short sentence.
+A1: The capital of France is Paris.
+Q2: What sound does a cow make? Answer in one short sentence.
+A2: A cow says "moo."
+```
+
 ## License
 
 Apache License 2.0. Copyright 2026 Scidonia Limited. See [LICENSE](LICENSE) and
