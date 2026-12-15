@@ -1,12 +1,15 @@
 # LeanIn transport behavior checks
 
-The behavior checks under `tests/transport/` drive the public pure surfaces of
-`packages/transport-leanin`: `OmpRpcTransport.LeanIn.Env` (environment merge,
-`/proc/self/environ` parsing, and child-environment assembly) and
-`OmpRpcTransport.LeanIn.LineBuffer` (JSONL line assembly over chunk reads). They are
-deterministic, call no network, model, clock, or child process, and use inline Lean byte
-literals — no fixture files exist yet. `tests/transport/run.sh` builds the library and
-check executable and exits nonzero on any mismatch.
+The behavior checks under `tests/transport/` drive the public surface of
+`packages/transport-leanin`: TX1–TX4 (no fixtures) drive the public pure surfaces of
+`OmpRpcTransport.LeanIn.Env` (environment merge, `/proc/self/environ` parsing, and
+child-environment assembly) and `OmpRpcTransport.LeanIn.LineBuffer` (JSONL line assembly
+over chunk reads) with inline Lean byte literals; TX5–TX8 drive
+`OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
+executable and its three hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `SessionHooks` surface against the live `omp --mode rpc` binary
+with no fixtures and no model call. `tests/transport/run.sh` builds the library, check
+executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
+setup failure.
 
 ## Decision record
 
@@ -24,7 +27,7 @@ boundary, given, when, and observable outcome.
   against the final bytes.
 - **Mock shape:** no child process, network, model, or clock. Scenarios TX1–TX3 are
   pure assertions over the package's own public functions with inline Lean byte
-  literals — S2 needs no fixture files (no `tests/transport/fixtures/` yet). TX4's only
+  literals — TX1–TX4 need no fixture files (no `tests/transport/fixtures/` yet). TX4's only
   IO is the check reading `/proc/self/environ` (`IO.FS.readBinFile`) to compute its
   expectation, plus diagnostic printing.
 - **Relational assertions:** exact `BEq` equality on the returned `List`/`Array`/
@@ -131,9 +134,9 @@ boundary, given, when, and observable outcome.
   composes are pinned independently by TX1/TX2. The `unreadable` refusal route is
   fenced (see shared fields).
 
-## S3 decision record (TX5–TX8)
+## Child-hooks decision record (TX5–TX8)
 
-Slice S3 covers `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) over the
+The TX5–TX8 scenarios cover `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) over the
 `fake_child` executable and its hand-written fixtures. Fields shared by TX5–TX8; each
 scenario's own section states its actor, boundary, given, when, and observable outcome.
 
@@ -171,7 +174,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Repository paths:** subject
   `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
   `tests/transport/TransportCheck.lean` (extended); scenario record
-  `tests/transport/transport-contract.md` (S3 sections appended); runner
+  `tests/transport/transport-contract.md` (the TX5–TX8 record sections appended); runner
   `tests/transport/run.sh` (extended: builds `fake_child`, passes its built path as
   `transport_check`'s first argument); package file `tests/transport/lakefile.lean`
   (adds `lean_exe fake_child`); fixtures
@@ -254,7 +257,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the record is a public entry point, and driving hooks directly is
-  the same boundary action the live-handshake check (S4) uses.
+  the same boundary action the live-handshake check (TX9) uses.
 - **Boundary:** the public `SessionHooks` record over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_drain.jsonl` (ready, negotiate response id
@@ -281,9 +284,9 @@ scenario's own section states its actor, boundary, given, when, and observable o
   delivery (observable as the child's exit ending the stream), and the hook-level
   write-failure and not-spawned refusal routes.
 
-## S4 decision record (TX9)
+## Live-omp decision record (TX9)
 
-Slice S4 covers the live `omp --mode rpc` handshake driven through the public
+The TX9 scenarios cover the live `omp --mode rpc` handshake driven through the public
 `SessionHooks` surface of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
 scenario's own section states its actor, boundary, given, when, and observable outcome.
 
@@ -315,9 +318,9 @@ scenario's own section states its actor, boundary, given, when, and observable o
   (AGENTS.md: the check names what it constructs) — rendered argv and the (empty) env
   delta are printed before the handshake.
 - **Repository paths:** subject `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`
-  (unchanged in S4 — the scenario exercises the same public hook surface); check source
+  (unchanged when TX9 was added — the scenario exercises the same public hook surface); check source
   `tests/transport/TransportCheck.lean` (TX9 added; TX1–TX8 untouched); scenario record
-  `tests/transport/transport-contract.md` (S4 section appended); runner
+  `tests/transport/transport-contract.md` (the TX9 record section appended); runner
   `tests/transport/run.sh` (locates `omp`, passes its resolved path as
   `transport_check`'s second argument, wraps the run in `timeout 120`).
 - **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
@@ -329,7 +332,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   CONTENTS are unpinned (the typed `sessionState` data shape is bound, its fields are
   not); budget generosity is by construction (determinism comes from the child's
   observable behavior — a response already on the wire, or a provably silent stream —
-  not from clock tightness); the exact armed-budget value stays fenced per the S3
+  not from clock tightness); the exact armed-budget value stays fenced per the TX5–TX8
   record.
 
 ### TX9 — live omp handshake without a model call

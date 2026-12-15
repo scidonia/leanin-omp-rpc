@@ -510,10 +510,6 @@ private def drainStr (result : Except String (Nat × List String)) : String :=
   | .ok (skipped, labels) =>
       s!"ok(eof reached, skipped={skipped}, skippedKinds={reprStr labels})"
 
-private def isPromptFrame : Frame → Bool
-  | .prompt .. => true
-  | _ => false
-
 private def isReadyFrame : Frame → Bool
   | .ready .. => true
   | _ => false
@@ -759,8 +755,8 @@ private def runTX9 (ompPath : String) : IO Nat := do
               | .error _ => false
             let garbageOk :=
               match decodeWrittenOutgoing garbageBytes with
-              | .ok frame => !isPromptFrame frame && false
               | .error _ => true
+              | .ok _ => false
             checkBool
               "outgoing writes are exactly negotiate_protocol id 1, get_state id 2, and garbage (no prompt frame)"
               (negotiateOk && getStateOk && garbageOk)
