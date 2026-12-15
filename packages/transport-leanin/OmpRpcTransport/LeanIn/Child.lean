@@ -7,11 +7,13 @@ import LeanIn.Net.Pipe
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Time
 import LeanIn.Sched.Executor
+import LeanIn.Task.Select
+import LeanIn.Task.Sync
 
 /-!
 # LeanIn child transport
 
-The concrete `SessionHooks` over a child process launched through `LeanIn.Net.Process.spawn`,
+The concrete `SessionHooks` over a child process launched through `LeanIn.Net.Process.withSpawn`,
 and the top-level runner that drives `OmpRpc.Session.run` over those hooks inside one LeanIn
 program.
 
@@ -26,18 +28,33 @@ program.
   the LeanIn executor (`LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1`), and runs the
   `Session.run` program to completion with `LeanIn.Runtime.run`. Typed `SessionError` results
   and hook detail strings travel as values; an exceptional `IO.Error` on the program's outer
-  channel reaps the child with `terminate` inside the same program before the loop releases,
-  surfaces the reap failure if reaping fails, and otherwise rethrows the original error.
+  channel terminates the child through `terminate` inside the same program before the loop
+  releases, surfaces the reap failure if reaping fails, and otherwise rethrows the original
+  error.
 
 ## Child open
 
 The spawn hook renders `SpawnOptions` with `OmpRpc.Spawn.render`, assembles the complete child
 environment with `OmpRpcTransport.LeanIn.Env.childEnv` (a typed refusal if the parent
-environment is unreadable or malformed), and calls `LeanIn.Net.Process.spawn` with
+environment is unreadable or malformed), and calls `LeanIn.Net.Process.withSpawn` with
 `argv[0]` as the executable, `argv[1..]` as the arguments, the inherited working directory
-(the empty string), and the merged environment as `env := some ...`. A render refusal, an
-environment refusal, and a LeanIn `SpawnError` each become the detail string carried by
-`SessionError.spawnFailed`; the child is never started with a partial environment.
+(the empty string), and the merged environment as `env := some ...`. The bracket runs as a
+concurrent task: its body stores the delivered `Process` in the hook state, releases the
+delivery semaphore, and parks on the finish semaphore; the spawn hook stores the bracket task
+handle and races delivery against the bracket's settlement with `LeanIn.Task.select!`. A
+delivery win means the child is launched and usable. A settlement win in that race window can
+only be a launch failure (the body completes only after `terminate` releases the finish
+semaphore): the failure becomes the detail string `SessionError.spawnFailed` carries through
+`processSpawnErrorDetail`, and the delivery semaphore is released once so the parked losing
+delivery branch completes. A render refusal, an environment refusal, and a LeanIn
+`SpawnError` each become a detail string carried by `SessionError.spawnFailed`; the child is
+never started with a partial environment.
+
+No fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and stderr ends are
+always `some` (managed pipes); `none` in `LeanIn.Net.Process`'s accessors denotes a
+caller-owned inherited descriptor, which this transport never produces. The hooks nevertheless
+handle `none` totally: `write` and `readLine` refuse with a typed detail string naming the
+missing managed end, and `closeStdin` is a silent no-op.
 
 ## Independent read and write paths
 
@@ -65,13 +82,22 @@ carried by `SessionError.readFailed`.
 ## Close and termination
 
 `closeStdin` closes the child's stdin connection through `ConnectedStream.close`, which
-delivers EOF to the child. `terminate` is the reap routine: it sends SIGKILL through
-`Process.kill`, awaits termination through `Process.wait`, and then clears the child handle,
-in that order, so the handle is cleared during every reap attempt and a repeated terminate is
-a no-op. Failures surface on the `EAsync IO.Error` channel: a `wait` failure is thrown as a
-typed error (termination unconfirmed); a `kill` failure is surfaced only when the `wait` did
-not resolve, with the kill detail carried beside the wait failure; a kill refusal beside a
-resolved wait (the already-reaped ESRCH) is not surfaced, since termination is confirmed.
+delivers EOF to the child (a `none` stdin end is a no-op). The child's lifecycle is owned by
+the `LeanIn.Net.Process.withSpawn` bracket: on every exit path of its body — a normal return
+after the finish signal, a body channel error, and task cancellation — the bracket kills the
+child with signal 9 and awaits its reap before it settles, tolerating the already-terminated
+ESRCH refusal beside a terminated child and delivering a launch failure as the typed
+`SpawnError` value. `terminate` clears the child handle, releases the finish semaphore, awaits
+the bracket's settlement, and surfaces a teardown failure on the `EAsync IO.Error` channel;
+otherwise it returns silently (normal settlement, launch-failure settlement, and an
+already-reaped child all keep the silent completion). Repeating `terminate` is a no-op: the
+second release is an extra permit and awaiting a settled bracket handle is immediate. A
+`terminate` before any spawn is a no-op. The P9-era caller-side reap routine — the kill →
+wait → clear sequence and its typed surfacing rules — is subsumed by the bracket; what
+remains caller-owned is render and environment assembly, the launch-failure race and its
+detail mapping, the finish signal and settlement await, teardown-failure surfacing, and the
+`Option Conn` invariant above.
+
 `runSession` runs `terminate` when the session program fails on its outer `IO.Error` channel,
 before the LeanIn loop releases, surfacing the reap failure if reaping fails and otherwise
 rethrowing the original error.
@@ -108,11 +134,21 @@ private def processSpawnErrorDetail : LeanIn.Net.Process.SpawnError → String
   | .spawnFailed status name => s!"child spawn failed: libuv status {status} for '{name}'"
   | .refused message => s!"child spawn refused: {message}"
 
-/-- The mutable state shared by one session's hooks: the child handle, the line buffer, lines
-already assembled but not yet returned, and whether stdout reached EOF. -/
+/-- The value a spawn bracket settles with: its outer `IO.Error` channel around the typed
+launch-failure result. -/
+private abbrev BracketOutcome :=
+  Except IO.Error (Except LeanIn.Net.Process.SpawnError Unit)
+
+/-- The mutable state shared by one session's hooks: the child handle, the scoped-spawn
+bracket task and its finish semaphore, the line buffer, lines already assembled but not yet
+returned, and whether stdout reached EOF. -/
 private structure ChildState where
   /-- The spawned child, once the spawn hook succeeded. -/
   process : Option LeanIn.Net.Process.Process := none
+  /-- The scoped-spawn bracket running the child, once the spawn hook started it. -/
+  bracket : Option (LeanIn.Task.Task BracketOutcome) := none
+  /-- Released by `terminate` so the bracket body returns and the bracket tears the child down. -/
+  finish : Option LeanIn.Task.Sync.Semaphore := none
   /-- Retained bytes after the last complete `\n`-terminated line. -/
   buffer : LineBuffer := LineBuffer.empty
   /-- Complete lines assembled but not yet delivered by `readLine`. -/
@@ -123,8 +159,10 @@ private structure ChildState where
 /-- The read size of one stdout chunk. -/
 private def readChunkSize : UInt64 := 4096
 
-/-- The spawn hook: render the options, assemble the complete child environment, and launch
-the child through LeanIn's subprocess API. Failures become the hook's detail string. -/
+/-- The spawn hook: render the options, assemble the complete child environment, start the
+scoped-spawn bracket as a concurrent task, and race child delivery against bracket
+settlement. A launch failure maps to the hook's detail string and frees the parked delivery
+branch. -/
 private def openChild (options : SpawnOptions) (state : IO.Ref ChildState) :
     LeanIn.Task.EAsync IO.Error (Except String Unit) := do
   match render options with
@@ -137,14 +175,30 @@ private def openChild (options : SpawnOptions) (state : IO.Ref ChildState) :
           match envResult with
           | .error err => pure (.error (envErrorDetail err))
           | .ok env => do
-              let spawned ← captureError
-                (LeanIn.Net.Process.spawn file args.toArray "" (some env))
-              match spawned with
-              | .ok process => do
-                  let st ← ioAct state.get
-                  ioAct (state.set { st with process := some process })
-                  pure (.ok ())
-              | .error err => pure (.error (processSpawnErrorDetail err))
+              let delivery ← ioAct (LeanIn.Task.Sync.Semaphore.new 0)
+              let finish ← ioAct (LeanIn.Task.Sync.Semaphore.new 0)
+              let bracketTask ← LeanIn.Task.EAsync.ofAsync
+                (LeanIn.Task.Async.spawn
+                  (LeanIn.Net.Process.withSpawn file args.toArray "" (some env)
+                    (body := fun process => do
+                      let st ← ioAct state.get
+                      ioAct (state.set { st with process := some process })
+                      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+                      ioAct (delivery.release push)
+                      LeanIn.Task.EAsync.ofAsync finish.acquire)))
+              let st ← ioAct state.get
+              ioAct (state.set { st with bracket := some bracketTask, finish := some finish })
+              let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+              select!
+              | _ ← delivery.acquire => pure (.ok ())
+              | settled ← LeanIn.Task.Async.await bracketTask => do
+                  let detail :=
+                    match settled with
+                    | .ok (.error err) => processSpawnErrorDetail err
+                    | .ok (.ok ()) => "child spawn bracket settled before delivery"
+                    | .error ioErr => s!"child spawn bracket failed before delivery: {ioErr}"
+                  ioAct (delivery.release push)
+                  pure (.error detail)
 
 /-- Write the whole buffer to `conn` through the connected-stream adapter, advancing by the
 count each completed write accepted. A zero accept, an over-reported accept, exhausting the
@@ -229,26 +283,26 @@ private def withTimeoutExcept {α : Type} (clock : LeanIn.Runtime.Clock) (ms : N
         | some (.error ioErr) => k (.error ioErr) ctx'
         | none => k (.ok none) ctx') ctx⟩
 
-/-- Reap the child once: send SIGKILL, await termination, then clear the child handle. A
-missing child handle is a no-op. A wait failure is surfaced as a typed error; a kill failure
-is surfaced only beside a wait failure, carrying its detail beside the wait detail; a kill
-refusal beside a resolved wait is not surfaced. -/
-private def reapChild (state : IO.Ref ChildState) : LeanIn.Task.EAsync IO.Error Unit := do
+/-- Terminate the child through its scoped-spawn bracket: clear the child handle, release the
+finish semaphore so the bracket body returns, and await the bracket settlement (which kills
+and reaps the child before it settles). A teardown failure is surfaced on the outer
+`IO.Error` channel; normal, launch-failure, and already-reaped settlements stay silent. A
+missing bracket is a no-op, and a repeated terminate is a no-op. -/
+private def terminateChild (state : IO.Ref ChildState) : LeanIn.Task.EAsync IO.Error Unit := do
   let st ← ioAct state.get
-  match st.process with
+  match st.bracket with
   | none => pure ()
-  | some process => do
-      let killResult ← captureError (LeanIn.Net.Process.kill process)
-      let waitResult ← captureError (LeanIn.Net.Process.wait process)
+  | some bracketTask => do
       ioAct (state.set { st with process := none })
-      match waitResult with
-      | .ok _ => pure ()
-      | .error waitErr =>
-          match killResult with
-          | .ok _ => throw waitErr
-          | .error killErr =>
-              throw (IO.userError
-                s!"child reap failed: kill failed: {killErr}; wait failed: {waitErr}")
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      match st.finish with
+      | some finish => ioAct (finish.release push)
+      | none => pure ()
+      let settled ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await bracketTask)
+      match settled with
+      | .ok (.ok ()) => pure ()
+      | .ok (.error _) => pure ()
+      | .error ioErr => throw ioErr
 
 /-- Build the `SessionHooks` over a child launched from `options`. Each hook call acts on the
 child state owned by this hook record; the record is meant to be driven by one session
@@ -267,27 +321,37 @@ def makeHooks (options : SpawnOptions) :
         match st.process with
         | none => pure (.error "child is not spawned")
         | some process =>
-            writeAll stream (LeanIn.Net.Process.stdin process) bytes 0 1024
+            match LeanIn.Net.Process.stdin process with
+            | some conn => writeAll stream conn bytes 0 1024
+            | none =>
+                pure (.error
+                  "child stdin is not available (inherited descriptor without a managed pipe end)")
     , readLine := fun budget => do
         let st ← ioAct state.get
         match st.process with
         | none => pure (.error "child is not spawned")
         | some process =>
-            let stdout := LeanIn.Net.Process.stdout process
-            let assembly := assembleLine state stream stdout
-            match budget with
-            | none => assembly
-            | some ms =>
-                match ← withTimeoutExcept clock ms assembly with
-                | none => pure (.ok .timedOut)
-                | some result => pure result
+            match LeanIn.Net.Process.stdout process with
+            | some stdout =>
+                let assembly := assembleLine state stream stdout
+                match budget with
+                | none => assembly
+                | some ms =>
+                    match ← withTimeoutExcept clock ms assembly with
+                    | none => pure (.ok .timedOut)
+                    | some result => pure result
+            | none =>
+                pure (.error
+                  "child stdout is not available (inherited descriptor without a managed pipe end)")
     , closeStdin := do
         let st ← ioAct state.get
         match st.process with
         | none => pure ()
         | some process =>
-            stream.close (LeanIn.Net.Process.stdin process)
-    , terminate := reapChild state
+            match LeanIn.Net.Process.stdin process with
+            | some conn => stream.close conn
+            | none => pure ()
+    , terminate := terminateChild state
     }
 
 /-- Run one prompt session against a child spawned from `options`: build the hooks, create
@@ -301,13 +365,20 @@ def runSession (options : SpawnOptions) (config : SessionConfig) :
     IO (Except SessionError SessionSummary) := do
   let hooks ← makeHooks options
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
+  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
     match ← captureError (Session.run hooks config) with
     | .ok result => pure result
     | .error ioErr =>
         match ← captureError hooks.terminate with
         | .ok () => throw ioErr
         | .error reapErr => throw reapErr
+  let terminateFinalizer : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => hooks.terminate.step (fun r ctx' =>
+      match r with
+      | .ok () => k () ctx'
+      | .error ioErr => throw ioErr) ctx⟩
+  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) :=
+    LeanIn.Task.Async.«finally» sessionProg terminateFinalizer
   match ← LeanIn.Runtime.run executor prog with
   | .ok result => pure result
   | .error ioErr => throw ioErr

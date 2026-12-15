@@ -206,14 +206,15 @@ scenario's own section states its actor, boundary, given, when, and observable o
   scope decision. The `SessionError.writeFailed` mapping inside `Session.run` is pinned
   at the `runSession` level by TX11, which drives a deterministic mid-session write
   failure through the public surface; TX8 keeps pinning the hook-level error route (the
-  session area's own fence stays the session area's). The reap's surfaced-error routes —
-  a `wait` failure, and a `kill` failure beside an unresolved wait — are not deterministically
-  injectable through the public surface: `ProcessWaits.register` never refuses (a wait resolves
-  from the retained terminal state or parks), and the only injectable kill failure is the
-  already-reaped ESRCH, which the terminate contract keeps silent beside a resolved wait. Those
-  routes are pinned by the documented module contract in
-  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`'s Close and termination section
-  plus review verification of the surfacing branches, not by an executable scenario.
+  session area's own fence stays the session area's). Kill-and-await and its
+  already-terminated ESRCH tolerance are owned by LeanIn's scoped spawn bracket, not by
+  the transport (see "Scoped spawn bracket subsumption"); the remaining teardown
+  surface — a bracket settlement that carries an outer `IO.Error` — is not
+  deterministically injectable through the public surface and is pinned by the
+  documented module contract in
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`'s Close and termination
+  section plus review verification of the surfacing branch, not by an executable
+  scenario.
 
 ### TX5 — full lifecycle against the fake child
 
@@ -512,3 +513,30 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `tests/transport/run.sh`.
 - **Focused command:** `nix develop "path:$PWD" -c tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
+
+## Scoped spawn bracket subsumption
+
+The child lifecycle is owned by leanin's scoped spawn bracket
+(`LeanIn.Net.Process.withSpawn`), not by caller-side reaping.
+
+- **Subsumed by the bracket:** the caller-side `reapChild` kill → wait → clear sequence
+  (`Process.kill` with signal 9, `Process.wait`, and clearing the child handle) and its
+  typed surfacing rules — a `wait` failure surfaced as a typed error; a `kill` failure
+  surfaced only beside a wait failure, carrying its detail beside the wait detail; and a
+  kill refusal beside a resolved wait (the already-reaped ESRCH) kept silent. The bracket
+  kills with signal 9 and awaits the reap on every exit path of its body (normal return,
+  body channel error, task cancellation), tolerates the already-terminated ESRCH refusal
+  beside a terminated child, and delivers a launch failure as the typed `SpawnError`
+  value.
+- **Remains caller-owned:** render and environment assembly (`Spawn.render`, `childEnv`)
+  and their typed refusal details; the launch-failure race between child delivery and
+  bracket settlement with its detail mapping (`processSpawnErrorDetail`), including
+  releasing the parked losing delivery branch; the finish signal that lets the bracket
+  body complete and the await of the bracket's settlement before `terminate` returns;
+  teardown-failure surfacing on the outer channel (propagated through `runSession`'s
+  epilogue ahead of the original `IO.Error`); and the `Option Conn` invariant and
+  handling — no fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and
+  stderr ends are always `some` managed pipes, and a `none` inherited-descriptor end is
+  refused by `write` and `readLine` with a typed detail and ignored by `closeStdin`.
+
+Bracket-task lifetime. The bracket runs as a detached spawned computation: LeanIn's Async.spawn gives it an independent cancellation token, and cancelling a parent never stops a spawned child — the detached carrier is inherent to the pinned hook surface, which interleaves the bracket across two separate hook calls (spawn, terminate). runSession guards the session program with Async.finally whose finalizer is terminate: on every exit path of the session program — normal completion, typed error, outer IO.Error, and task cancellation, whose settlement protocol runs the finalizer before the cancelled task's cell settles — the finish semaphore is released and the bracket settlement awaited, so LeanIn's bracket performs the kill-and-await; the finalizer only signals it and repeats idempotently on the paths that already terminated. The remaining shapes outside the guarantee are the ones LeanIn itself documents as outside it for a directly-run bracket too: Runtime.Scope.cancelNow and a VM abort dispatch no finalizer anywhere, and a raw IO-lift step-throw in the session program is outside the EAsync discipline — there the executor's loop-release guard refusing release while a live owned child remains is the loud backstop. Direct hook drivers keep the documented caller obligation: terminate runs after every post-spawn exit.
