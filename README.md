@@ -50,24 +50,28 @@ nix develop "path:$PWD" -c tests/gate/run.sh
 
 ## Example
 
-`demo/TwoQuestions.lean` drives one live multi-prompt session end to end through the
-library and the LeanIn transport: one child, one long-lived session, two prompts in
-sequence, each answer printed as it arrives, then a clean drain and a typed exit. Running
-it drives a real model, so it is not part of the checks; only its build is.
+`demo/SessionDemo.lean` drives one live multi-prompt session end to end through the
+library and the LeanIn transport: one child, one long-lived session, prompts in sequence,
+each answer printed as it arrives, then a clean drain and a typed exit. The optional
+argument selects the model (`--model`); without it, omp's configured default answers.
+Running it drives a real model, so it is not part of the checks; only its build is.
 
 ```sh
 cd demo
 nix develop "path:$PWD/.." -c lake build
-nix develop "path:$PWD/.." -c ./.lake/build/bin/two_questions
+nix develop "path:$PWD/.." -c ./.lake/build/bin/session_demo
 ```
 
-The run prints the two questions and their answers and exits 0:
+The run prints the questions and their answers and exits 0; the third only works because
+the session carried the first two:
 
 ```text
 Q1: What is the capital of France? Answer in one short sentence.
 A1: The capital of France is Paris.
 Q2: What sound does a cow make? Answer in one short sentence.
-A2: A cow says "moo."
+A2: A cow moos.
+Q3: What do the previous two questions have in common? Answer in one short sentence.
+A3: Both are simple factual questions unrelated to the repository.
 ```
 
 ## License

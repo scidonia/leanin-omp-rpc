@@ -98,7 +98,11 @@ private def questionOne : String :=
 private def questionTwo : String :=
   "What sound does a cow make? Answer in one short sentence."
 
-/-- One child, one session: handshake, two prompts in sequence, clean drain and teardown. -/
+private def questionThree : String :=
+  "What do the previous two questions have in common? Answer in one short sentence."
+
+/-- One child, one session: handshake, three prompts in sequence (the third only answerable
+because the session carried the first two), clean drain and teardown. -/
 private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
     LeanIn.Task.EAsync IO.Error UInt32 := do
   match ← Converse.handshake hooks with
@@ -110,9 +114,12 @@ private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
           match ← ask hooks 2 questionTwo state1 with
           | .error err => typedFailure hooks "question 2" err
           | .ok state2 =>
-              match ← Converse.teardown hooks 10000 state2 with
-              | .error err => typedFailure hooks "teardown" err
-              | .ok _ => pure 0
+              match ← ask hooks 3 questionThree state2 with
+              | .error err => typedFailure hooks "question 3" err
+              | .ok state3 =>
+                  match ← Converse.teardown hooks 10000 state3 with
+                  | .error err => typedFailure hooks "teardown" err
+                  | .ok _ => pure 0
 
 /-- Build the hooks over default spawn options (program `omp`, new session, default model),
 run the drive program on a single-worker executor, and exit 0 on success or nonzero with a
