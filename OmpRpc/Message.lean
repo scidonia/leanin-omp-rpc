@@ -229,6 +229,18 @@ structure AssistantMessage where
   completedAt : Option Float
   deriving BEq, Inhabited
 
+/-- Compare a `message_end` frame's delivered assistant message with the assembly of its
+streamed deltas, excluding the end-only metadata omp stamps only at completion.
+Observed basis (live `omp --mode rpc` capture, 2026-12-15): `completedAt` is present in
+the end frame's message and absent from every `message_start` and `text_delta`/`text_end`
+partial, so the reassembly of a faithful stream never carries it; it is excluded from both
+sides. No sibling field is excluded: the capture's remaining metadata (content, api,
+provider, model, usage, stopReason, timestamp, duration, ttft) is byte-identical between
+assembly and end frame, and the error fields (`errorMessage`, `errorStatus`, `errorId`)
+are absent on both sides of the capture — unobserved, therefore excluded by nothing. -/
+def AssistantMessage.matchesStream (delivered streamed : AssistantMessage) : Bool :=
+  { delivered with completedAt := none } == { streamed with completedAt := none }
+
 /-- A tool-result transcript message (`messageDefs2`). The wire discriminant is
 `role: "toolResult"`; `details` is schema `unknown` and stays raw. -/
 structure ToolResultMessage where

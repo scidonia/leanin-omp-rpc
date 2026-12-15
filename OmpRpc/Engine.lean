@@ -32,9 +32,11 @@ produce no transition. Streaming message frames reduce through the pure
 `AssistantMessageAccumulator` from `OmpRpc.Message`: `message_start` records an
 assistant message, `message_update` applies its typed `AssistantMessageEvent` keyed by
 optional `messageId`, and `message_end` emits `messageDelivered` carrying the frame's
-delivered message and drops the in-flight assembly. When the end frame's message is not
-exactly the assembled assistant message, the engine appends a `messageMismatch`
-observation naming the messageId and the assembly; the end frame stays authoritative and
+delivered message and drops the in-flight assembly. When the end frame's message differs
+from the assembled assistant message beyond the end-only completion metadata omp stamps
+only at completion (`completedAt`, excluded from both sides by
+`AssistantMessage.matchesStream`), the engine appends a `messageMismatch` observation
+naming the messageId and the unmasked assembly; the end frame stays authoritative and
 the mismatch is never a refusal. Message frames are never refused. Other frames that
 carry no observable transition leave the state unchanged.
 
@@ -146,9 +148,11 @@ inductive EngineOutcome where
   /-- A `message_end` frame delivered its message while an in-flight assembly existed
   for its `messageId`. `message` is the frame's delivered message. -/
   | messageDelivered (messageId : Option String) (message : AgentMessage)
-  /-- A `message_end` frame's delivered message was not exactly the in-flight assembly
-  accumulated for its `messageId`; `assembled` is that assembly. This is an observation,
-  not a refusal: the end frame remains authoritative. -/
+  /-- A `message_end` frame's delivered message differed from the in-flight assembly
+  accumulated for its `messageId` beyond the end-only completion metadata omp stamps only
+  at completion (`completedAt`, excluded from both sides); `assembled` is that in-flight
+  assembly unmasked. This is an observation, not a refusal: the end frame remains
+  authoritative. -/
   | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
   deriving BEq, Inhabited
 
@@ -378,7 +382,7 @@ private def handleFrame (state : EngineState) (frame : Frame) :
           let delivered := EngineOutcome.messageDelivered messageId message
           let same :=
             match message with
-            | .assistant deliveredAssistant => deliveredAssistant == assembled
+            | .assistant deliveredAssistant => deliveredAssistant.matchesStream assembled
             | _ => false
           let outcomes :=
             if same then
@@ -409,7 +413,8 @@ after negotiation as `duplicateReady`. A `message_start` records an assistant me
 `EngineState.messageAssembly`, a `message_update` applies its assistant message event
 keyed by optional `messageId`, and a `message_end` with an in-flight assembly emits
 `messageDelivered` carrying the delivered message, appends `messageMismatch` naming the
-assembly when the frame's message is not exactly that assembled assistant message, and
+unmasked assembly when the frame's message differs from that assembled assistant message
+beyond the end-only completion metadata (`completedAt`, excluded from both sides), and
 drops the assembly; the end frame remains authoritative and the mismatch is an
 observation, not a refusal. A `message_update` without a prior start seeds from its event
 snapshot; a `message_end` without an in-flight assembly produces no outcome. Other frames
