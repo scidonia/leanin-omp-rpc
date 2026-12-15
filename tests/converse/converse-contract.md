@@ -1,15 +1,18 @@
 # Converse behavior checks
 
-The behavior checks under `tests/converse/` drive the public pure `Converse.submit` and
-`Converse.step` entry points of `OmpRpc.Converse` over deterministic scripted frames and
-hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
-process, and use no callbacks — observations are the typed event lists the entry points
-return. `tests/converse/run.sh` builds the library and check executable and exits
-nonzero on any mismatch.
+The behavior checks under `tests/converse/` drive the public entry points of
+`OmpRpc.Converse` — the pure `Converse.submit` and `Converse.step` core, and the
+hook-driven `Converse.handshake`, `Converse.send`, and `Converse.pump` driver — over
+deterministic scripted frames and hand-written sanitized JSONL fixtures. They call no
+network, model, clock, or real child process, and use no callbacks — observations are
+the typed event lists and recorded hook-action logs the entry points return.
+`tests/converse/run.sh` builds the library and check executable and exits nonzero on any
+mismatch.
 
-This file is the L1 decision record (planner-owned). The scenarios CV1–CV10 and fixtures
-below are the contract surface it approves; the red/green observation against the base
-is the contract-runner's report, recorded on the run, not here.
+This file is the planner-owned decision record (L1: the pure submission/correlation
+core; L2: the driver over injected hooks). The scenarios CV1–CV16 and fixtures below are
+the contract surface it approves; the red/green observation against the base is the
+contract-runner's report, recorded on the run, not here.
 
 ## Decision record (shared by CV1–CV10; each scenario's section states its given, when, then, and why)
 
@@ -47,7 +50,7 @@ is the contract-runner's report, recorded on the run, not here.
   near-miss (same id, wrong command; same command, wrong id) fails.
 - **Repository paths:** subject `OmpRpc/Converse.lean` and the one `OmpRpc.lean` facade
   line; check source `tests/converse/ConverseCheck.lean`; scenario record
-  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (15
+  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (23
   hand-written sanitized JSONL files); runner `tests/converse/run.sh`; package files
   `tests/converse/lakefile.lean`, `tests/converse/lean-toolchain`,
   `tests/converse/lake-manifest.json`.
@@ -63,10 +66,59 @@ is the contract-runner's report, recorded on the run, not here.
   `prompt_result` correlates. `negotiate_protocol` is excluded from `ConverseRequest`:
   the handshake owns it as an engine reply. `abort_retry` is in the surface under the
   full-tier-1 mandate (planner scope decision, logged).
-- **Scope fences:** teardown, the hook-driven intake walk, the stretch lifecycle, and
-  `ConverseError.spawnFailed`/`writeFailed`/`readFailed` are typed surface but unpinned
-  here — later slices (L2, L3) pin them at their own boundaries. Engine internals stay
-  pinned by EN1–EN18 and M5–M6, the session driver by SE1–SE5; nothing here re-pins them.
+- **Scope fences (updated when L2 landed):** the hook-driven intake walk, the stretch
+  lifecycle, and `ConverseError.spawnFailed`/`writeFailed`/`readFailed` are pinned by
+  CV11–CV16 below. Teardown, the closeStdin/terminate hooks, and
+  `ConverseError.teardownWithOpenStretch` remain typed surface but unpinned here — L3
+  pins them at its own boundary. A follow-up's own run after settle (whether omp opens a
+  new settlement stretch for it) is a fence: CV13 pins the follow-up completing exactly
+  once after the in-flight prompt and nothing more. Engine internals stay pinned by
+  EN1–EN18 and M5–M6, the session driver by SE1–SE5; nothing here re-pins them.
+
+## L2 decision record (driver over injected hooks; shared by CV11–CV16)
+
+- **Source:** user's initial message
+  (/home/maren/.omp/agent/retro-journal/2026-12-15-sc-omp-rpc-lean-dag-0-1-0-1309-p11.request.md#user:1)
+  "settlement stretches stay open across steering activity" — and, for CV12/CV13's
+  wire-side assertions, "a steer submitted while a prompt is in flight keeps the
+  settlement stretch open and reaches the model; a follow-up submitted before settle
+  completes exactly once after the in-flight prompt" (same record's evidence bar).
+- **Reachability: `new surface` for each of CV11–CV16.** Base observation at revision
+  `716fe35` (the L2 slice's pre-item-start revision, the L1 commit; extracted with
+  `git archive 716fe35 | tar -x -C <fresh temporary directory outside the repository>`):
+  the driver boundary is absent under any name — a detector scanning that tree for
+  `Converse.handshake`, `Converse.send`, `Converse.pump`, `ConversePump`,
+  `parseErrors` on `ConverseState`, and any code writing `stretchOpen := true` or
+  resetting `engine.settled` finds no match. Equivalent-exposure checks, named: (1)
+  `Session.run` at that revision offers a hook-driven lifecycle with typed
+  spawn/write/read failures and parse-error accumulation (SE3), but it is the
+  one-prompt-per-child driver — no send/pump decomposition, no caller-driven command
+  surface, no stretch bookkeeping — so it is not the same boundary under another name;
+  (2) `ConverseState.stretchOpen` exists at `716fe35` as an L1 field but no code ever
+  sets it true or reads it for settlement semantics, and the pure `settled` passthrough
+  is single-shot sticky — no stretch boundary exists. Affirmative control for the
+  detector: it finds `Session.run`, `SessionHooks`, `Engine.step`, `Converse.submit`,
+  and `Converse.step` at that revision (the L1 surface). No cut is constructed: the
+  contract runs green against the current tree bytes.
+- **Mock shape (extends the L1 mock):** the scripted pure monad (`ScriptM`) over a
+  queue of scripted hook results and a recorded action log; an exhausted script is a
+  loud setup failure. The log records spawn, every write with its exact bytes, and
+  every read with its armed budget (always `none` in CV11–CV16). The closeStdin and
+  terminate hooks are unscripted stubs — unpinned until L3. No real child, network,
+  model, clock, or callback.
+- **Relational assertions (extends the L1 forms):** the action log asserts exact order
+  and exact write bytes — `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` — so
+  "replies written immediately" and "the steer reaches the wire while the prompt is in
+  flight" bind the operand frame to its log position; per-stage state assertions
+  (`stretchOpen`, `engine.settled`, registry, pending tables) bind the settlement
+  bookkeeping to the stage that caused it; exactly-once asserts by counted predicates
+  (`settledCount`, `completedCount`, `promptCompletedCount`) across the accumulated
+  queue.
+- **Repository paths:** subject `OmpRpc/Converse.lean` (the driver section); check
+  source, record, fixtures, runner, and package files as the L1 record lists; 8 new
+  fixtures.
+- **Focused command (runs CV1–CV16 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
 
 ## Fixtures (exact bytes)
 
@@ -96,6 +148,21 @@ is the contract-runner's report, recorded on the run, not here.
 - `response_noid_steer.jsonl`: `{"type":"response","command":"steer","success":true}`
 - `ready_v2_capability.jsonl`:
   `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`
+
+- `response_negotiate_protocol_1.jsonl`:
+  `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
+- `response_prompt_ack_2.jsonl`:
+  `{"id":"2","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `response_steer_3.jsonl`: `{"id":"3","type":"response","command":"steer","success":true}`
+- `response_follow_up_3.jsonl`:
+  `{"id":"3","type":"response","command":"follow_up","success":true}`
+- `prompt_result_settled_2.jsonl`:
+  `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- `prompt_result_settled_3.jsonl`:
+  `{"id":"3","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- `response_abort_and_prompt_3.jsonl`:
+  `{"id":"3","type":"response","command":"abort_and_prompt","success":true}`
+- `malformed.jsonl`: `not json` (invalid JSON text, sanitized)
 
 The area owns its own copies of every fixture it uses (self-contained check areas per
 AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-area twin.
@@ -271,3 +338,127 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** engine replies pass through to the caller verbatim, an engine refusal
   surfaces as the typed `engineFailed` error, and a submission made after a refusal
   still correlates and completes exactly once.
+
+### CV11 — Handshake walks once over the hooks
+
+- **Actor:** a converse caller driving `Converse.handshake` from `converse_check` over
+  the scripted `SessionHooks` monad.
+- **Boundary:** `Converse.handshake` on the public driver surface; the recorded
+  hook-action log and the returned state are the external boundary the scenario
+  observes.
+- **Given:** script: spawn ok; read none → `ready_v2_capability`; write ok; read none →
+  `response_negotiate_protocol_1`.
+- **When:** `Converse.handshake scriptHooks`.
+- **Then:** `.ok state` where `engine.negotiated` is true, `pendingCommands` is empty
+  (the negotiate reply correlated and was consumed), `nextId == 2` (the first caller id
+  is minted after the handshake), `submissions` is empty, `stretchOpen` is false,
+  `events` is exactly `[.completed "1" "negotiate_protocol" <decoded frame>]`,
+  `parseErrors` is empty; the action log is exactly spawn; readLine none; write
+  `String.toUTF8 (encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 })
+  ++ "\n")`; readLine none.
+- **Why:** the handshake walks once, writes the engine's reply immediately, correlates
+  its own command, opens no stretch, and registers no caller submission; the exhausted
+  script fails loudly if the loop walked a second time.
+
+### CV12 — Steer while a prompt is in flight keeps the settlement stretch open
+
+- **Actor / boundary:** as CV11, driving `Converse.send` and `Converse.pump` after the
+  handshake.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.steer` while the prompt is in flight (id 3); pump → `response_steer_3`; pump →
+  `prompt_result_settled_2`.
+- **When:** the scripted sequence above.
+- **Then:** the prompt submission opens the stretch (`stretchOpen` true, `settled`
+  false); the prompt ack completes the prompt command and the stretch stays open; the
+  steer submission keeps the stretch open and registers awaiting correlation; the steer
+  response completes exactly once and the stretch still is open with `settledCount 0`;
+  the settlement pump produces exactly
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes the
+  stretch; `settledCount == 1` for the stretch; the steer's `completedCount == 1`; the
+  queue keeps the full emission order; the action log shows the steer write reaching the
+  wire between the pumps (the pinned "reaches the model" half).
+- **Why:** settlement stretches stay open across steering activity: the steer neither
+  closes nor re-arms the stretch, and the stretch's settle closes it exactly once with
+  the prompt completion.
+
+### CV13 — Follow-up before settle completes exactly once after the prompt
+
+- **Actor / boundary:** as CV12.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.follow_up` before settle (id 3); pump → `prompt_result_settled_2`; pump →
+  `response_follow_up_3`.
+- **When:** the scripted sequence above.
+- **Then:** the follow-up submission keeps the stretch open and registers awaiting
+  correlation; the settled prompt_result produces exactly
+  `[.promptCompleted "2" (.result true .completed none), .settled]` while the follow-up
+  has not completed (control: `completedCount "3" == 0` at that stage); the follow-up
+  response then completes exactly once (`completedCount "3" == 1` overall); the session
+  settled once across the follow-up activity (`settledCount == 1`, stretch closed); the
+  queue keeps prompt-before-follow-up order; the action log binds the follow-up write to
+  its position.
+- **Why:** the pinned interaction — a follow-up submitted before settle neither steals
+  nor pre-empts the prompt's completion; it completes exactly once after it. Whether omp
+  opens a new settlement stretch for the follow-up's own run is a fence, not pinned
+  here.
+
+### CV14 — Each stretch settles exactly once across two stretches
+
+- **Actor / boundary:** as CV12.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  pump → `prompt_result_settled_2`; send `.abort_and_prompt` (id 3); pump →
+  `response_abort_and_prompt_3`; pump → `prompt_result_settled_3`.
+- **When:** the scripted sequence above.
+- **Then:** the first stretch settles once with
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes with
+  `engine.settled` true; the `abort_and_prompt` submission reopens the stretch and
+  re-arms the engine's settlement (`stretchOpen` true, `settled` false,
+  `pendingPrompts == [("2", .completed), ("3", .awaitingResult)]`); its response
+  completes its command; the second stretch still is open before its settle with
+  `settledCount` still 1; the second settlement produces exactly
+  `[.promptCompleted "3" (.result true .completed none), .settled]`; at the end
+  `settledCount == 2` across both stretches, each `promptCompleted` once, the
+  `abort_and_prompt` completed once, and the final state has the stretch closed with
+  `engine.settled` true.
+- **Why:** each stretch's settle is observed exactly once — the re-arm through the
+  engine's public `settled` field makes a second settlement observable instead of
+  swallowed by the engine's single-shot stickiness.
+
+### CV15 — Parse-error recovery is typed and non-fatal
+
+- **Actor / boundary:** as CV11, driving the handshake and pumps with malformed lines.
+- **Given:** script: spawn ok; read none → `malformed`; read none →
+  `ready_v2_capability`; write ok; read none → `response_negotiate_protocol_1`; write
+  ok; read none → `malformed`; read none → `response_prompt_ack_2`; read none →
+  `prompt_result_settled_2`; with `.prompt` (id 2) sent after the handshake.
+- **When:** the scripted sequence above.
+- **Then:** the handshake accumulates one malformed parse error and still negotiates
+  (`nextId == 2`); the malformed pump line returns `.parseError` and accumulates a
+  second; the event queue is unchanged by parse errors; the engine and stretch
+  bookkeeping are untouched by them; the next lines complete the prompt and settle the
+  stretch exactly once; the action log shows no write for the malformed lines.
+- **Why:** a recoverable single-line decode failure is typed, accumulated, and
+  non-fatal — the driver's intake continues and the session completes normally.
+
+### CV16 — Hook failures, EOF, and engine refusals surface typed
+
+- **Actor / boundary:** as CV11, over eight small scripts, each exhausting at its
+  failing hook.
+- **Given:** eight scripts: spawn error "exec failed"; handshake write error "broken
+  pipe" after the ready read; pump read error "read broke"; pump unarmed `timedOut`;
+  pump EOF; pump of a second `ready_v2_capability` line from a post-ready state; send
+  write error "pipe closed"; pump reply-write error "reply write failed" after the
+  negotiate write.
+- **When:** each script run against its entry point.
+- **Then:** spawn failure is exactly `.error (.spawnFailed "exec failed")` with action
+  log `[spawn]` — no other hook runs; the handshake write failure is exactly
+  `.error (.writeFailed "broken pipe")` after the negotiate write; the pump read
+  failure is exactly `.error (.readFailed "read broke")`; the unarmed timeout is
+  exactly `.error (.readFailed <unarmed-read detail>)`; pump EOF is
+  `.ok (.eof, <state unchanged>)`; the duplicate ready through the pump is exactly
+  `.error (.engineFailed .duplicateReady)` with log `[readLine none]` and no write; the
+  send write failure is exactly `.error (.writeFailed "pipe closed")` with log
+  `[write get_state bytes]`; the pump reply-write failure is exactly
+  `.error (.writeFailed "reply write failed")` after the negotiate write.
+- **Why:** every hook and engine refusal surfaces as the typed `ConverseError` naming
+  the failing path, EOF is a caller-decided terminal with state unchanged, and the
+  action log pins that a refused step performs no further hooks.

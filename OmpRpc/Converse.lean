@@ -1,4 +1,5 @@
 import OmpRpc.Engine
+import OmpRpc.Session
 import OmpRpc.Value
 import OmpRpc.Wire
 
@@ -25,9 +26,21 @@ A duplicate terminator for an id already finished surfaces as a stale-completion
 never a second completion. Uncorrelated frames pass through as an observation. Engine
 yield, settled, and message-streaming outcomes pass through as typed queued events.
 
-The engine's settled flag is sticky for a single prompt lifecycle; the driver will own
-settlement stretches per stretch in its own bookkeeping. The pure core ships no
-connector, no workflow, and no driving policy.
+The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
+settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
+`abort_and_prompt`) opens a stretch and re-arms the engine's settlement observation
+through the public `EngineState.settled` field; the engine's settled event closes the
+stretch once, and steering activity submitted while the stretch is open neither closes
+nor re-arms it.
+
+Over injected `SessionHooks` the monadic driver spawns the child and walks the
+ready/negotiate handshake once (`Converse.handshake`), submits caller commands
+non-blockingly (`Converse.send`), and admits one incoming line per caller-driven
+`Converse.pump` call. Every incoming line is decoded under the state's advertised frame
+limit and stepped through `Converse.step`; engine replies are written immediately as one
+encoded JSONL line including its trailing newline, recoverable decode failures
+accumulate in `ConverseState.parseErrors`, and engine refusals surface typed. The library
+ships no connector, no workflow, and no driving policy.
 -/
 
 /-- Lifecycle of one submission in the driver-side completion registry. -/
@@ -211,6 +224,8 @@ structure ConverseState where
   stretchOpen : Bool := false
   /-- Whether teardown has completed and further submission is refused. -/
   tornDown : Bool := false
+  /-- Typed recoverable decode failures observed during intake, in order. -/
+  parseErrors : List WireError := []
   deriving BEq, Inhabited
 
 /-- A fresh converse state wrapping a fresh engine state with an empty registry, an
@@ -225,6 +240,18 @@ structure ConverseStep where
   replies : List Frame
   /-- The converse state after the intake, with the events appended to its queue. -/
   state : ConverseState
+  deriving BEq, Inhabited
+
+/-- One result of a caller-driven `Converse.pump` intake read. -/
+inductive ConversePump where
+  /-- One line was decoded, stepped, and its engine replies written; the typed events
+  and replies this step produced. -/
+  | line (events : List ConverseEvent) (replies : List Frame)
+  /-- One line failed to decode; the error was appended to `parseErrors` and intake
+  continues. -/
+  | parseError (error : WireError)
+  /-- The stream reached end of file. -/
+  | eof
   deriving BEq, Inhabited
 
 namespace Converse
@@ -309,6 +336,18 @@ private def registerSubmission (state : ConverseState) (id command : String) :
   { state with
     submissions := state.submissions ++ [(id, { command := command })] }
 
+/-- Open a settlement stretch if none is open, re-arming the engine's sticky settlement
+observation through its public `settled` field so the new stretch's settle is observed
+too. Steering activity never calls this, so an open stretch is neither closed nor
+re-armed by a steer or follow-up. -/
+private def openStretch (state : ConverseState) : ConverseState :=
+  if state.stretchOpen then
+    state
+  else
+    { state with
+      stretchOpen := true
+      engine := { state.engine with settled := false } }
+
 /-- Submit one tier-1 command: render its frame with an engine-assigned correlation id,
 register its correlation, and return the frame and next state without waiting.
 
@@ -328,8 +367,8 @@ def submit (state : ConverseState) (request : ConverseRequest) :
         match Engine.submit state.engine (.prompt params) with
         | .error error => .error (.engineFailed error)
         | .ok (frame, engine) =>
-            let state' := registerSubmission
-              { state with engine := engine } id "prompt"
+            let state' := openStretch (registerSubmission
+              { state with engine := engine } id "prompt")
             .ok (frame, state')
     | .bash params =>
         let id := toString state.engine.nextId
@@ -352,7 +391,8 @@ def submit (state : ConverseState) (request : ConverseRequest) :
           pendingCommands := state.engine.pendingCommands ++ [(id, command)]
           pendingPrompts := pendingPrompts }
         let state' := registerSubmission { state with engine := engine } id command
-        .ok (frame, state')
+        let state'' := if command == "abort_and_prompt" then openStretch state' else state'
+        .ok (frame, state'')
 
 /-- Look up a submission record by correlation id. -/
 private def findSubmission (id : String) (entries : List (String × SubmissionRecord)) :
@@ -427,7 +467,9 @@ private def foldOutcome (state : ConverseState) (inFrame : Frame)
           | none => (state, [.uncorrelatedFrame frame])
       | none => (state, [.uncorrelatedFrame frame])
   | .yielded => (state, [.yielded])
-  | .settled => (state, [.settled])
+  | .settled =>
+      let state' := if state.stretchOpen then { state with stretchOpen := false } else state
+      (state', [.settled])
   | .messageDelivered messageId message =>
       (state, [.messageDelivered messageId message])
   | .messageMismatch messageId assembled =>
@@ -457,5 +499,91 @@ def step (state : ConverseState) (frame : Frame) :
         engine := engineStep.state
         events := state'.events ++ events }
       .ok { events := events, replies := engineStep.replies, state := nextState }
+
+private def unarmedTimeoutDetail : String :=
+  "read hook returned timedOut for an unarmed read"
+
+/-- Write encoded frames one at a time, one complete JSONL line including its trailing
+newline per hook write, stopping at the first failure. -/
+private def writeFrames [Monad m] (hooks : SessionHooks m) :
+    List Frame → m (Except ConverseError Unit)
+  | [] => pure (.ok ())
+  | frame :: rest => do
+      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
+      | .error detail => pure (.error (.writeFailed detail))
+      | .ok () => writeFrames hooks rest
+
+/-- Walk the ready/negotiate handshake one unarmed read at a time until the engine has
+negotiated and the negotiate reply is correlated (no pending command left); each engine
+reply is written immediately. -/
+private partial def handshakeLoop [Monad m] (hooks : SessionHooks m)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  if state.engine.negotiated && state.engine.pendingCommands.isEmpty then
+    pure (.ok state)
+  else
+    match ← hooks.readLine none with
+    | .error detail => pure (.error (.readFailed detail))
+    | .ok .eof => pure (.error (.readFailed "end of stream before handshake completed"))
+    | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            handshakeLoop hooks
+              { state with parseErrors := state.parseErrors ++ [error] }
+        | .ok frame =>
+            match step state frame with
+            | .error error => pure (.error error)
+            | .ok stepped =>
+                match ← writeFrames hooks stepped.replies with
+                | .error error => pure (.error error)
+                | .ok () => handshakeLoop hooks stepped.state
+
+/-- Start the child and walk the ready/negotiate handshake once over the injected
+hooks. A spawn failure surfaces as `ConverseError.spawnFailed` without running any other
+hook; hook failures surface as `writeFailed`/`readFailed`; engine refusals surface as
+`engineFailed`. Recoverable decode failures accumulate in `parseErrors` while the
+handshake continues. -/
+partial def handshake [Monad m] (hooks : SessionHooks m) :
+    m (Except ConverseError ConverseState) := do
+  match ← hooks.spawn with
+  | .error detail => pure (.error (.spawnFailed detail))
+  | .ok () => handshakeLoop hooks ConverseState.new
+
+/-- Submit one caller command non-blockingly over the hooks: render and register it
+through `Converse.submit`, write its encoded JSONL line including the trailing newline,
+and return immediately without reading a response. -/
+def send [Monad m] (hooks : SessionHooks m) (state : ConverseState)
+    (request : ConverseRequest) : m (Except ConverseError ConverseState) := do
+  match submit state request with
+  | .error error => pure (.error error)
+  | .ok (frame, next) =>
+      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
+      | .error detail => pure (.error (.writeFailed detail))
+      | .ok () => pure (.ok next)
+
+/-- Admit one incoming line over the hooks: an unarmed read, decoded under the state's
+advertised frame limit and stepped through `Converse.step`, with every engine reply
+written immediately. A single-line decode failure is recoverable and accumulates in
+`parseErrors`; an engine refusal surfaces typed as `ConverseError.engineFailed`; EOF
+returns `.eof` so the caller decides whether the loop ends. -/
+def pump [Monad m] (hooks : SessionHooks m) (state : ConverseState) :
+    m (Except ConverseError (ConversePump × ConverseState)) := do
+  match ← hooks.readLine none with
+  | .error detail => pure (.error (.readFailed detail))
+  | .ok .eof => pure (.ok (.eof, state))
+  | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+  | .ok (.line bytes) =>
+      match decodeFrame state.engine.maxFrameBytes bytes with
+      | .error error =>
+          pure (.ok (.parseError error,
+            { state with parseErrors := state.parseErrors ++ [error] }))
+      | .ok frame =>
+          match step state frame with
+          | .error error => pure (.error error)
+          | .ok stepped =>
+              match ← writeFrames hooks stepped.replies with
+              | .error error => pure (.error error)
+              | .ok () =>
+                  pure (.ok (.line stepped.events stepped.replies, stepped.state))
 
 end Converse
