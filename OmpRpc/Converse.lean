@@ -28,10 +28,14 @@ yield, settled, and message-streaming outcomes pass through as typed queued even
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
-`abort_and_prompt`) opens a stretch and re-arms the engine's settlement observation
-through the public `EngineState.settled` field; the engine's settled event closes the
-stretch once, and steering activity submitted while the stretch is open neither closes
-nor re-arms it.
+`abort_and_prompt`) opens a stretch, re-arms the engine's settlement observation
+through the public `EngineState.settled` field, and records its id in
+`stretchOpeners`; a second opener under an open stretch is additional settleable work,
+not a re-arm. The engine's settled event closes the stretch once and clears the
+openers, and steering activity submitted while the stretch is open neither closes nor
+re-arms it. A rejected opener removes its id from `stretchOpeners` without a separate
+event, and the stretch closes when the last outstanding opener's failure leaves none;
+failures of non-opening commands leave the stretch untouched.
 
 Over injected `SessionHooks` the monadic driver spawns the child and walks the
 ready/negotiate handshake once (`Converse.handshake`), submits caller commands
@@ -233,6 +237,9 @@ structure ConverseState where
   events : List ConverseEvent := []
   /-- Whether a settlement stretch is currently open. -/
   stretchOpen : Bool := false
+  /-- The correlation ids of stretch-opening submissions (`prompt`, `abort_and_prompt`)
+  still outstanding in the current stretch: the work that can still produce settlement. -/
+  stretchOpeners : List String := []
   /-- Whether teardown has completed and further submission is refused. -/
   tornDown : Bool := false
   /-- Typed recoverable decode failures observed during intake, in order. -/
@@ -349,15 +356,20 @@ private def registerSubmission (state : ConverseState) (id command : String) :
 
 /-- Open a settlement stretch if none is open, re-arming the engine's sticky settlement
 observation through its public `settled` field so the new stretch's settle is observed
-too. Steering activity never calls this, so an open stretch is neither closed nor
-re-armed by a steer or follow-up. -/
-private def openStretch (state : ConverseState) : ConverseState :=
-  if state.stretchOpen then
-    state
-  else
-    { state with
-      stretchOpen := true
-      engine := { state.engine with settled := false } }
+too, then record `id` as an outstanding stretch opener. A second opener under an already
+open stretch is additional settleable work, not a re-arm: the stretch stays open, the
+engine's settled flag is untouched, and the id is appended. Steering activity never
+calls this, so an open stretch is neither closed nor re-armed by a steer or follow-up. -/
+private def openStretch (state : ConverseState) (id : String) : ConverseState :=
+  let base :=
+    if state.stretchOpen then
+      state
+    else
+      { state with
+        stretchOpen := true
+        engine := { state.engine with settled := false }
+        stretchOpeners := [] }
+  { base with stretchOpeners := base.stretchOpeners ++ [id] }
 
 /-- Submit one tier-1 command: render its frame with an engine-assigned correlation id,
 register its correlation, and return the frame and next state without waiting.
@@ -379,7 +391,7 @@ def submit (state : ConverseState) (request : ConverseRequest) :
         | .error error => .error (.engineFailed error)
         | .ok (frame, engine) =>
             let state' := openStretch (registerSubmission
-              { state with engine := engine } id "prompt")
+              { state with engine := engine } id "prompt") id
             .ok (frame, state')
     | .bash params =>
         let id := toString state.engine.nextId
@@ -402,7 +414,8 @@ def submit (state : ConverseState) (request : ConverseRequest) :
           pendingCommands := state.engine.pendingCommands ++ [(id, command)]
           pendingPrompts := pendingPrompts }
         let state' := registerSubmission { state with engine := engine } id command
-        let state'' := if command == "abort_and_prompt" then openStretch state' else state'
+        let state'' :=
+          if command == "abort_and_prompt" then openStretch state' id else state'
         .ok (frame, state'')
 
 /-- Look up a submission record by correlation id. -/
@@ -451,7 +464,9 @@ private def foldOutcome (state : ConverseState) (inFrame : Frame)
               let state' :=
                 { state with submissions := markFinished id state.submissions }
               let emitted :=
-                if record.command == "prompt" && responseFailed response then
+                if (record.command == "prompt"
+                    || record.command == "abort_and_prompt")
+                    && responseFailed response then
                   []
                 else
                   responseEvents id record.command response
@@ -463,7 +478,13 @@ private def foldOutcome (state : ConverseState) (inFrame : Frame)
   | .promptCompleted id completion =>
       (state, [.promptCompleted id completion])
   | .promptNotAccepted id error code =>
-      (state, [.promptNotAccepted id error code])
+      let remaining := state.stretchOpeners.filter (fun opener => opener != id)
+      let state' :=
+        if state.stretchOpen && remaining.isEmpty then
+          { state with stretchOpen := false, stretchOpeners := remaining }
+        else
+          { state with stretchOpeners := remaining }
+      (state', [.promptNotAccepted id error code])
   | .stalePromptCompletion id _completion =>
       let command :=
         match findSubmission id state.submissions with
@@ -479,7 +500,11 @@ private def foldOutcome (state : ConverseState) (inFrame : Frame)
       | none => (state, [.uncorrelatedFrame frame])
   | .yielded => (state, [.yielded])
   | .settled =>
-      let state' := if state.stretchOpen then { state with stretchOpen := false } else state
+      let state' :=
+        if state.stretchOpen then
+          { state with stretchOpen := false, stretchOpeners := [] }
+        else
+          state
       (state', [.settled])
   | .messageDelivered messageId message =>
       (state, [.messageDelivered messageId message])

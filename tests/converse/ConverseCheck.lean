@@ -1722,6 +1722,229 @@ private def runCV20 : IO Nat := do
         checkEq "terminate once on write failure" (terminateCount stB.log) 1 toString,
         checkEq "terminate once on engine failure" (terminateCount stC.log) 1 toString ])
 
+private def runCV21 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptFailureBytes ← readBytes "response_prompt_failure_2.jsonl"
+  let promptP := messageParams "hello"
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptFailureBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let prefixLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame) ]
+  let finalLog : List ScriptAction :=
+    prefixLog ++
+      [ .readLine none,
+        .closeStdin,
+        .readLine (some budget),
+        .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        let before ← get
+        let midResult ← Converse.teardown scriptHooks budget s1
+        let after ← get
+        let midRefused :=
+          match midResult with
+          | .error (.teardownWithOpenStretch) => true
+          | _ => false
+        withOk "pump prompt failure succeeds" (Converse.pump scriptHooks s1)
+          fun (out, s2) =>
+          withOk "teardown after rejected prompt succeeds"
+            (Converse.teardown scriptHooks budget s2) fun torn => do
+            let current ← get
+            let postSubmitRefused :=
+              match Converse.submit torn .get_state with
+              | .error (.submissionAfterTeardown) => true
+              | _ => false
+            pure
+              [ checkBool "mid teardown with open stretch refuses typed"
+                  midRefused (converseResultStr midResult),
+                checkEq "mid refusal performs no hook calls"
+                  after.log before.log actionsStr,
+                checkEq "mid refusal closeStdin count"
+                  (closeStdinCount after.log) 0 toString,
+                checkEq "mid refusal terminate count"
+                  (terminateCount after.log) 0 toString,
+                checkEq "prompt failure surfaces promptNotAccepted only"
+                  out
+                  (.line
+                    [.promptNotAccepted "2" (some "rejected") (some "context_full")]
+                    [])
+                  pumpStr,
+                checkBool "rejected sole prompt closes the stretch"
+                  (!s2.stretchOpen && s2.stretchOpeners == []
+                    && !s2.engine.settled)
+                  s!"stretchOpen={s2.stretchOpen} openers={reprStr s2.stretchOpeners} settled={s2.engine.settled}",
+                checkBool "teardown succeeds after prompt failure"
+                  (torn.tornDown && !torn.stretchOpen)
+                  s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                checkEq "queued events keep prompt failure after negotiation"
+                  torn.events
+                  [ .completed "1" "negotiate_protocol" negotiateResp,
+                    .promptNotAccepted "2" (some "rejected") (some "context_full") ]
+                  eventsStr,
+                checkEq "action log" current.log finalLog actionsStr,
+                checkEq "closeStdin called once"
+                  (closeStdinCount current.log) 1 toString,
+                checkEq "terminate called once"
+                  (terminateCount current.log) 1 toString,
+                checkBool "post-teardown submit refused typed" postSubmitRefused
+                  "expected error(submissionAfterTeardown)" ]
+  let (assertions, st) := runScript program script
+  report "CV21" st.setupError assertions
+
+private def runCV22 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptFailure2Bytes ← readBytes "response_prompt_failure_2.jsonl"
+  let promptFailure3Bytes ← readBytes "response_prompt_failure_3.jsonl"
+  let steerFailure4Bytes ← readBytes "response_steer_4.jsonl"
+  let promptA := messageParams "first"
+  let promptB := messageParams "second"
+  let steerP : SteerParams := { message := "go", images := none }
+  let promptAFrame : Frame := .prompt (some "2") promptA
+  let promptBFrame : Frame := .prompt (some "3") promptB
+  let steerFrame : Frame := .steer (some "4") steerP
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line promptFailure3Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line steerFailure4Bytes)),
+      .read (.ok (.line promptFailure2Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptAFrame),
+      .write (writeBytes promptBFrame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt A succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptA)) fun s1 =>
+        withOk "send prompt B succeeds"
+          (Converse.send scriptHooks s1 (.prompt promptB)) fun s2 =>
+          withOk "pump prompt B failure succeeds" (Converse.pump scriptHooks s2)
+            fun (out3, s3) => do
+            let beforeFirst ← get
+            let firstTeardown ← Converse.teardown scriptHooks budget s3
+            let afterFirst ← get
+            let firstRefused :=
+              match firstTeardown with
+              | .error (.teardownWithOpenStretch) => true
+              | _ => false
+            withOk "send steer succeeds"
+              (Converse.send scriptHooks s3 (.steer steerP)) fun s4 =>
+              withOk "pump steer failure succeeds" (Converse.pump scriptHooks s4)
+                fun (out5, s5) => do
+                let beforeSecond ← get
+                let secondTeardown ← Converse.teardown scriptHooks budget s5
+                let afterSecond ← get
+                let secondRefused :=
+                  match secondTeardown with
+                  | .error (.teardownWithOpenStretch) => true
+                  | _ => false
+                withOk "pump prompt A failure succeeds"
+                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  withOk "teardown after last opener failure succeeds"
+                    (Converse.teardown scriptHooks budget s6) fun torn => do
+                    let current ← get
+                    pure
+                      [ checkBool "two prompts under one stretch: open, unsettled, both openers"
+                          (s2.stretchOpen && !s2.engine.settled
+                            && s2.stretchOpeners == ["2", "3"])
+                          s!"stretchOpen={s2.stretchOpen} settled={s2.engine.settled} openers={reprStr s2.stretchOpeners}",
+                        checkEq "prompt B failure surfaces promptNotAccepted only"
+                          out3
+                          (.line
+                            [.promptNotAccepted "3" (some "rejected")
+                              (some "context_full")] [])
+                          pumpStr,
+                        checkBool "B failure leaves stretch open with A outstanding"
+                          (s3.stretchOpen && s3.stretchOpeners == ["2"])
+                          s!"stretchOpen={s3.stretchOpen} openers={reprStr s3.stretchOpeners}",
+                        checkBool "teardown refuses while A is outstanding"
+                          firstRefused (converseResultStr firstTeardown),
+                        checkEq "first refusal performs no hook calls"
+                          afterFirst.log beforeFirst.log actionsStr,
+                        checkBool "steer leaves stretch untouched"
+                          (s4.stretchOpen && s4.stretchOpeners == ["2"])
+                          s!"stretchOpen={s4.stretchOpen} openers={reprStr s4.stretchOpeners}",
+                        checkEq "steer failure surfaces failed for its own command"
+                          out5
+                          (.line
+                            [.failed "steer" "4" (some "busy") (some "session_busy")]
+                            [])
+                          pumpStr,
+                        checkBool "non-opener failure leaves stretch open"
+                          (s5.stretchOpen && s5.stretchOpeners == ["2"])
+                          s!"stretchOpen={s5.stretchOpen} openers={reprStr s5.stretchOpeners}",
+                        checkBool "teardown refuses after non-opener failure"
+                          secondRefused (converseResultStr secondTeardown),
+                        checkEq "second refusal performs no hook calls"
+                          afterSecond.log beforeSecond.log actionsStr,
+                        checkEq "prompt A failure surfaces promptNotAccepted only"
+                          out6
+                          (.line
+                            [.promptNotAccepted "2" (some "rejected")
+                              (some "context_full")] [])
+                          pumpStr,
+                        checkBool "last opener failure closes the stretch"
+                          (!s6.stretchOpen && s6.stretchOpeners == [])
+                          s!"stretchOpen={s6.stretchOpen} openers={reprStr s6.stretchOpeners}",
+                        checkBool "teardown succeeds after last opener failure"
+                          (torn.tornDown && !torn.stretchOpen)
+                          s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                        checkEq "queued events keep failure order"
+                          torn.events
+                          [ .completed "1" "negotiate_protocol" negotiateResp,
+                            .promptNotAccepted "3" (some "rejected")
+                              (some "context_full"),
+                            .failed "steer" "4" (some "busy") (some "session_busy"),
+                            .promptNotAccepted "2" (some "rejected")
+                              (some "context_full") ]
+                          eventsStr,
+                        checkEq "action log" current.log expectedLog actionsStr,
+                        checkEq "closeStdin called once"
+                          (closeStdinCount current.log) 1 toString,
+                        checkEq "terminate called once"
+                          (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV22" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← runCV1)
@@ -1744,6 +1967,8 @@ private def run : IO UInt32 := do
   failures := failures + (← runCV18)
   failures := failures + (← runCV19)
   failures := failures + (← runCV20)
+  failures := failures + (← runCV21)
+  failures := failures + (← runCV22)
   if failures == 0 then
     IO.println "converse checks: all passed"
     pure 0
