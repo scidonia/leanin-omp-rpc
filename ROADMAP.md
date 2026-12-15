@@ -52,6 +52,7 @@ a child process.
 | P7 | LeanIn transport package | P3, P5, P6 |
 | P8 | 0.1.0 documentation | P7 |
 | P9 | Transport child reaping | P7 |
+| P10 | Mismatch observation fidelity | P9 |
 
 Most of the chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -406,6 +407,23 @@ no further than the values it builds arguments from.
         "every AGENTS.md-recorded check command runs green from the gate"
       ],
       "commit": "docs: record the 0.1.0 surface and checks"
+    },
+    {
+      "id": "P10",
+      "title": "Mismatch observation fidelity",
+      "outcome": "The engine's messageMismatch observation reflects what omp actually emits: the comparison between the reassembled message and the message_end frame's delivered message excludes the metadata fields omp stamps only at completion (completedAt, and any sibling field audited to be end-only), so a reassembly faithful to the streamed deltas no longer reports a mismatch on every completed stream, while a genuine divergence between the stream and the end frame still fires.",
+      "dependsOn": ["P9"],
+      "ownedPaths": ["OmpRpc/Engine.lean", "OmpRpc/Message.lean", "tests/engine/", "tests/message/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p10-mismatch",
+      "evidence": [
+        "tests/engine/run.sh: a captured-shape scenario — deltas faithful to the stream, the end frame carrying an end-only completedAt — produces messageDelivered without a messageMismatch outcome, where the same shape at the pre-item revision produces the mismatch (deterministic red, no race involved)",
+        "tests/engine/run.sh: a genuine divergence control — the end frame's content differing from the assembled stream — still fires messageMismatch",
+        "the field audit that classifies completedAt as end-only is stated in the record with the observed basis (message_start and text_delta/text_end partials never carry it), not asserted",
+        "the full gate green after the fix"
+      ],
+      "commit": "fix: compare reassembly against what omp streams, not what it stamps"
     },
     {
       "id": "P9",
