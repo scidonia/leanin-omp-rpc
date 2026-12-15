@@ -52,8 +52,9 @@ nix develop "path:$PWD" -c tests/gate/run.sh
 `demo/SessionDemo.lean` drives one live multi-prompt session end to end through the
 library and the LeanIn transport: one child, one long-lived session, prompts in sequence,
 each answer printed as it arrives, then a clean drain and a typed exit. The optional
-argument selects the model (`--model`); without it, omp's configured default answers.
-Running it drives a real model, so it is not part of the checks; only its build is.
+argument is the model pattern, passed to omp as its `--model` value; without it, omp's
+configured default answers. Running it drives a real model, so it is not part of the
+checks; only its build is.
 
 ```sh
 cd demo
