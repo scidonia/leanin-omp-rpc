@@ -503,6 +503,12 @@ private def validAssistantJson : String :=
   "\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0," ++
   "\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":0}"
 
+private def divergentObservations (outcomes : List EngineOutcome) : List EngineOutcome :=
+  outcomes.filter (fun outcome =>
+    match outcome with
+    | .messageDelivered .. => false
+    | _ => true)
+
 private def runEngineReduction (failures : Nat) : IO Nat := do
   let lines ← readLines "stream.jsonl"
   let mut failures := failures
@@ -561,6 +567,10 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
          | some assembled, .assistant m => assembled == m
          | _, _ => false)
         "delivered message differs from pure accumulator assembly"
+      failures ← check failures
+        "engine conforming stream emits no outcome beyond messageDelivered"
+        (divergentObservations emitted == [])
+        s!"found {(divergentObservations emitted).length} non-delivered outcome(s)"
   | _, _ =>
       failures ← check failures "engine emits one messageDelivered outcome" false
         s!"outcomes count {emitted.length}"
@@ -587,6 +597,66 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
         s!"refused: {reprStr err}"
   pure failures
 
+private def runDivergentReassembly (failures : Nat) : IO Nat := do
+  let lines ← readLines "stream_divergent.jsonl"
+  let mut failures := failures
+  let mut state := EngineState.new
+  let mut emitted : List EngineOutcome := []
+  let mut consumed := 0
+  let mut repliesAllEmpty := true
+  let mut assembly := AssistantMessageAccumulator.new
+  let mut endFrame : Option (Option String × AgentMessage) := none
+  for line in lines do
+    match decodeFrame defaultMaxFrameBytes (String.toUTF8 line) with
+    | .error err =>
+        failures ← check failures "divergent stream frame decodes" false
+          s!"refused: {reprStr err}"
+    | .ok frame =>
+        match frame with
+        | .message_update _ event messageId =>
+            assembly := assembly.apply messageId event
+        | .message_end message messageId =>
+            endFrame := some (messageId, message)
+        | _ => pure ()
+        match Engine.step state frame with
+        | .error err =>
+            failures ← check failures "divergent stream step succeeds" false
+              s!"engine refused: {reprStr err}"
+        | .ok step =>
+            consumed := consumed + 1
+            state := step.state
+            emitted := emitted ++ step.outcomes
+            if step.replies != [] then
+              repliesAllEmpty := false
+  failures ← check failures "divergent stream consumed all frames"
+    (consumed == lines.length) s!"consumed {consumed} of {lines.length}"
+  failures ← check failures "divergent stream emits no replies" repliesAllEmpty
+    "a message frame produced a reply"
+  failures ← check failures "divergent stream leaves fresh state"
+    (state == EngineState.new) "engine state differs from EngineState.new"
+  match endFrame with
+  | none =>
+      failures ← check failures "divergent stream delivers a message_end frame" false
+        "no message_end frame decoded"
+  | some (frameMessageId, frameMessage) =>
+      match assembly.assemble? frameMessageId with
+      | none =>
+          failures ← check failures "divergent stream assembles message_update events" false
+            s!"no assembly for {reprStr frameMessageId}"
+      | some assembled =>
+          failures ← check failures
+            "divergent stream assembly is the expected hello world message"
+            (assembled == expectedStreamFinal)
+            s!"assembled {reprStr assembled} != expected {reprStr expectedStreamFinal}"
+          let expectedOutcomes : List EngineOutcome :=
+            [.messageDelivered frameMessageId frameMessage,
+              .messageMismatch frameMessageId assembled]
+          failures ← check failures
+            "engine emits messageDelivered then messageMismatch with frame and assembly operands"
+            (emitted == expectedOutcomes)
+            s!"got {emitted.length} outcome(s), not the exact messageDelivered/messageMismatch pair"
+  pure failures
+
 private def run : IO UInt32 := do
   let mut failures := 0
 
@@ -605,6 +675,9 @@ private def run : IO UInt32 := do
 
   -- Scenario 5: engine reduction across the scripted fragmented stream.
   failures ← runEngineReduction failures
+
+  -- Scenario 6: reassembly divergence is observed, not silent.
+  failures ← runDivergentReassembly failures
 
   -- Scenario 4: strict discriminator refusals with affirmative controls.
   let unknownRole :=

@@ -32,8 +32,11 @@ produce no transition. Streaming message frames reduce through the pure
 `AssistantMessageAccumulator` from `OmpRpc.Message`: `message_start` records an
 assistant message, `message_update` applies its typed `AssistantMessageEvent` keyed by
 optional `messageId`, and `message_end` emits `messageDelivered` carrying the frame's
-delivered message and drops the in-flight assembly. Message frames are never refused.
-Other frames that carry no observable transition leave the state unchanged.
+delivered message and drops the in-flight assembly. When the end frame's message is not
+exactly the assembled assistant message, the engine appends a `messageMismatch`
+observation naming the messageId and the assembly; the end frame stays authoritative and
+the mismatch is never a refusal. Message frames are never refused. Other frames that
+carry no observable transition leave the state unchanged.
 
 Protocol negotiation is decided once from the `ready` frame's advertised versions: the
 offered list is `supportedProtocolVersions` when present, else `[protocolVersion]` when
@@ -143,6 +146,10 @@ inductive EngineOutcome where
   /-- A `message_end` frame delivered its message while an in-flight assembly existed
   for its `messageId`. `message` is the frame's delivered message. -/
   | messageDelivered (messageId : Option String) (message : AgentMessage)
+  /-- A `message_end` frame's delivered message was not exactly the in-flight assembly
+  accumulated for its `messageId`; `assembled` is that assembly. This is an observation,
+  not a refusal: the end frame remains authoritative. -/
+  | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
   deriving BEq, Inhabited
 
 /-- What one `Engine.step` observed, what it wants sent, and the next state. -/
@@ -367,8 +374,18 @@ private def handleFrame (state : EngineState) (frame : Frame) :
   | .message_end message messageId =>
       match state.messageAssembly.assemble? messageId with
       | none => .ok { outcomes := [], replies := [], state := state }
-      | some _ =>
-          .ok { outcomes := [.messageDelivered messageId message], replies := []
+      | some assembled =>
+          let delivered := EngineOutcome.messageDelivered messageId message
+          let same :=
+            match message with
+            | .assistant deliveredAssistant => deliveredAssistant == assembled
+            | _ => false
+          let outcomes :=
+            if same then
+              [delivered]
+            else
+              [delivered, .messageMismatch messageId assembled]
+          .ok { outcomes := outcomes, replies := []
                 state := { state with
                   messageAssembly := state.messageAssembly.forget messageId } }
   | _ => .ok { outcomes := [], replies := [], state := state }
@@ -391,10 +408,12 @@ frame offering no version 2 is refused as `protocolUnsupported`, and a repeat `r
 after negotiation as `duplicateReady`. A `message_start` records an assistant message in
 `EngineState.messageAssembly`, a `message_update` applies its assistant message event
 keyed by optional `messageId`, and a `message_end` with an in-flight assembly emits
-`messageDelivered` carrying the delivered message and drops that assembly. A
-`message_update` without a prior start seeds from its event snapshot; a `message_end`
-without an in-flight assembly produces no outcome. Other frames leave the state
-unchanged and produce no outcome. -/
+`messageDelivered` carrying the delivered message, appends `messageMismatch` naming the
+assembly when the frame's message is not exactly that assembled assistant message, and
+drops the assembly; the end frame remains authoritative and the mismatch is an
+observation, not a refusal. A `message_update` without a prior start seeds from its event
+snapshot; a `message_end` without an in-flight assembly produces no outcome. Other frames
+leave the state unchanged and produce no outcome. -/
 partial def step (state : EngineState) (frame : Frame) :
     Except EngineError EngineStep :=
   match pushChunk state.assembler frame with

@@ -138,7 +138,45 @@ builds the library and check executable and exits nonzero on any mismatch.
   by their `messageId`; the orphan `message_end` produces no outcomes and no replies
   and leaves the state equal to `EngineState.new`; the orphan `message_update` produces
   no outcomes and no replies, and its seeded assembly is present under `none`.
+  On this conforming stream no outcome other than `EngineOutcome.messageDelivered` is
+  emitted — in particular no reassembly-mismatch observation; `fixtures/stream_divergent.jsonl`
+  (M6) is the same-run affirmative control for that non-delivered outcome detector.
 - **Why:** The engine reduces a fragmented `message_start`/`message_update`/
   `message_end` stream to one delivered message, drops the in-flight assembly at
   `message_end`, and handles orphan end and update frames without emitting spurious
   outcomes or leaving state behind.
+
+### M6 — Reassembly divergence is observed, not silent
+
+- **Actor:** The session engine consuming a scripted message frame stream whose delta
+  accumulation diverges from the end frame.
+- **Boundary:** `Engine.step` over the decoded frames of
+  `fixtures/stream_divergent.jsonl`, starting from `EngineState.new`.
+- **Given:** `fixtures/stream_divergent.jsonl`, 13 frames identical to
+  `fixtures/stream.jsonl` except that the final `message_end` frame's assistant message
+  carries text `goodbye world` with signature `sig-text` where the deltas accumulate
+  `hello world`; messageId `msg-1`, every delta and partial, and all other frames are
+  unchanged.
+- **When:** Each line of `fixtures/stream_divergent.jsonl` is decoded with
+  `decodeFrame defaultMaxFrameBytes` and passed in order to `Engine.step` from
+  `EngineState.new`, collecting each step's outcomes, replies and the engine state.
+- **Then:** Every stream frame decodes and every `Engine.step` succeeds, consuming all
+  13 frames; no stream step emits a reply; after the stream the state equals
+  `EngineState.new`. The collected outcomes are exactly
+  `[EngineOutcome.messageDelivered frameMessageId frameMessage, EngineOutcome.messageMismatch frameMessageId assembled]`,
+  where `frameMessageId` and `frameMessage` are the `message_end` frame's own
+  `messageId` and message (the authoritative `goodbye world` assistant message), and
+  `assembled` is the pure `AssistantMessageAccumulator` assembly of the stream's
+  `message_update` events keyed by their `messageId`. That assembled value equals the
+  expected `hello world` assistant message (text `hello world` with signature
+  `sig-text`, thinking `reason` with signature `sig-thinking`, item id `item-1` and
+  narration `true`, and tool call `call1` named `bash` with JSON arguments
+  `{"command":"ls"}`, with usage input `10`, output `20`, cache read `0`, cache write
+  `0`, total tokens `30`, cost input `0.25`, output `0.5`, cache read `0.0`, cache
+  write `0.0` and total `0.75`, stop reason `toolUse`, and timestamp `10`), asserted as
+  its own check; the mismatch outcome's assembled value equals that assembly and its
+  `messageId` equals the frame's. No step is refused, no reply is emitted, and the
+  state returns to fresh.
+- **Why:** A stream whose delta accumulation diverges from the end frame is observed at
+  the engine boundary rather than silently delivering the frame payload and discarding
+  the assembly.

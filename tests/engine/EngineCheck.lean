@@ -64,6 +64,8 @@ private def outcomeStr : EngineOutcome → String
   | .settled => "settled"
   | .messageDelivered messageId message =>
       s!"messageDelivered({reprStr messageId},{encodeFrame (.message_end message messageId)})"
+  | .messageMismatch messageId assembled =>
+      s!"messageMismatch({reprStr messageId},{encodeFrame (.message_end (.assistant assembled) messageId)})"
 
 private def outcomesStr (outcomes : List EngineOutcome) : String :=
   outcomes.foldl (fun acc o => acc ++ outcomeStr o ++ "; ") ""

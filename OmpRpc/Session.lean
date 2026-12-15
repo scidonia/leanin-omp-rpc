@@ -14,9 +14,9 @@ submission, intake until settlement, stdin close, drain to EOF, and terminate. E
 incoming line is decoded with `decodeFrame` under the engine state's advertised frame
 limit and fed to `Engine.step`; every engine reply is written immediately after the step
 that produced it, as one encoded JSONL line including its trailing newline. Every engine
-outcome — including message streaming outcomes such as `messageDelivered` — is appended
-to `SessionSummary.outcomes` in order and surfaced untouched; the driver applies no
-filtering or rewriting to outcomes.
+outcome — including message streaming outcomes such as `messageDelivered` and
+`messageMismatch` — is appended to `SessionSummary.outcomes` in order and surfaced
+untouched; the driver applies no filtering or rewriting to outcomes.
 
 Framing: each hook write receives one encoded frame's bytes including the trailing
 newline; each read line returns one JSONL line's bytes without its newline. The ready and
