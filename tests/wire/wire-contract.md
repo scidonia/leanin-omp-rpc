@@ -13,8 +13,11 @@ mismatch.
   line back to a `Frame`.
 - **Given:** A value for every tier-1 frame constructor — ready, response (every
   `ResponseData` shape), prompt_result, agent lifecycle events, every census command
-  request, `rpc_chunk`, and the unknown-frame envelope — plus v1-shaped and v2-shaped
-  ready values and a `set_event_filter` request/response pair.
+  request, `rpc_chunk`, and the unknown-frame envelope — plus the tier-2 message frames
+  (`message_start`, `message_update`, `message_end`), the `get_messages` and
+  `get_messages_page` command requests and their response data (`getMessages` and
+  `messagesPage`), v1-shaped and v2-shaped ready values, and a `set_event_filter`
+  request/response pair.
 - **When:** Each frame is encoded, its bytes are decoded under the default limit, and the
   decoded value is encoded again. Wire fixtures are decoded, re-encoded, and compared to
   their source JSON.
