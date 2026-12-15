@@ -512,3 +512,28 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `tests/transport/run.sh`.
 - **Focused command:** `nix develop "path:$PWD" -c tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
+
+## Scoped spawn bracket subsumption
+
+The child lifecycle is owned by leanin's scoped spawn bracket
+(`LeanIn.Net.Process.withSpawn`), not by caller-side reaping.
+
+- **Subsumed by the bracket:** the caller-side `reapChild` kill → wait → clear sequence
+  (`Process.kill` with signal 9, `Process.wait`, and clearing the child handle) and its
+  typed surfacing rules — a `wait` failure surfaced as a typed error; a `kill` failure
+  surfaced only beside a wait failure, carrying its detail beside the wait detail; and a
+  kill refusal beside a resolved wait (the already-reaped ESRCH) kept silent. The bracket
+  kills with signal 9 and awaits the reap on every exit path of its body (normal return,
+  body channel error, task cancellation), tolerates the already-terminated ESRCH refusal
+  beside a terminated child, and delivers a launch failure as the typed `SpawnError`
+  value.
+- **Remains caller-owned:** render and environment assembly (`Spawn.render`, `childEnv`)
+  and their typed refusal details; the launch-failure race between child delivery and
+  bracket settlement with its detail mapping (`processSpawnErrorDetail`), including
+  releasing the parked losing delivery branch; the finish signal that lets the bracket
+  body complete and the await of the bracket's settlement before `terminate` returns;
+  teardown-failure surfacing on the outer channel (propagated through `runSession`'s
+  epilogue ahead of the original `IO.Error`); and the `Option Conn` invariant and
+  handling — no fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and
+  stderr ends are always `some` managed pipes, and a `none` inherited-descriptor end is
+  refused by `write` and `readLine` with a typed detail and ignored by `closeStdin`.
