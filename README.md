@@ -19,13 +19,32 @@ clock, not what the library sends or accepts.
 
 ## Status
 
-The repository currently holds the package skeleton. The protocol model, the transport
-package, and their checks arrive with the 0.1.0 work.
+The 0.1.0 surface is complete. The root package ships the `OmpRpc` library: the root
+module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Message`
+(tier-2 conversation content), `OmpRpc.Wire` (the JSONL frame codec), `OmpRpc.Chunk`
+(v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model), `OmpRpc.Engine` (the
+pure session engine), and `OmpRpc.Session` (the session lifecycle driver). The concrete
+transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.14.0`.
 
 ## Build
 
 ```sh
 nix develop "path:$PWD" -c lake build
+```
+
+## Checks
+
+Behavior is checked by seven areas under `tests/` — `wire`, `chunk`, `spawn`, `engine`,
+`session`, `message`, and `transport` — each self-contained, with its own `run.sh` and a
+behavior contract at `tests/<area>/<area>-contract.md` that names the actor and the
+boundary every check drives. The `transport` area checks the concrete package against a
+fake child and includes a live `omp --mode rpc` handshake with no model call. The gate
+builds the library and runs every area in one command, exiting nonzero on the first
+failure:
+
+```sh
+nix develop "path:$PWD" -c tests/gate/run.sh
 ```
 
 ## License
