@@ -5,7 +5,7 @@ The behavior checks under `tests/transport/` drive the public surface of
 `OmpRpcTransport.LeanIn.Env` (environment merge, `/proc/self/environ` parsing, and
 child-environment assembly) and `OmpRpcTransport.LeanIn.LineBuffer` (JSONL line assembly
 over chunk reads) — TX1–TX3 are pure assertions over inline Lean byte literals and TX4
-reads the real parent environment; TX5–TX8 drive
+reads the real parent environment; TX5–TX8 and TX10 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
 executable and its three hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `SessionHooks` surface against the live `omp --mode rpc` binary
 with no fixtures and no model call. `tests/transport/run.sh` builds the library, check
@@ -44,7 +44,7 @@ boundary, given, when, and observable outcome.
   `tests/transport/transport-contract.md`; runner `tests/transport/run.sh`; package
   files `tests/transport/lakefile.lean`, `tests/transport/lean-toolchain`, generated
   `tests/transport/lake-manifest.json`.
-- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
+- **Focused command (runs TX1–TX10 in one suite):** `nix develop "path:$PWD" -c
   tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch. It
   builds the root library (`lake --dir ../.. build`), `transport_check`, and `fake_child`,
   resolves `omp`, and runs `transport_check` with the fake-child path and the `omp` path;
@@ -187,7 +187,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   - ready: `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`
   - negotiate response: `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
   - settled prompt result: `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
-- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
+- **Focused command (runs TX1–TX10 in one suite):** `nix develop "path:$PWD" -c
   tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch or named
   setup failure. `transport_check` resolves fixtures relative to `fixtures/` as the
   session-area check does, and takes the fake-child binary path as its first argument and
@@ -279,13 +279,27 @@ scenario's own section states its actor, boundary, given, when, and observable o
      drain read assembles a line;
   7. `hooks.readLine (some 5000)` → `.ok .eof`;
   8. `hooks.write (utf8 "late\n")` → `.error detail` with nonempty detail — a write to
-     the closed stdin surfaces the hook-level failure route.
+     the closed stdin surfaces the hook-level failure route;
+  9. `hooks.terminate` → captured result `.ok ()` — completes without error after the
+     child's self-exit (the ESRCH-beside-resolved-wait route stays silent); a spurious
+     throw fails this assertion rather than escaping the sequence.
+  The sequence run is wrapped so a loop-release guard refusal is recorded as TX8's own
+  assertion failure rather than an uncaught crash.
   One additional refusal case with a FRESH hooks record in the same scenario:
   `hooks.write` before any spawn → `.error "child is not spawned"` and
   `hooks.readLine none` before any spawn → `.error`.
+- **Reachability (added step 9): `red`.** Base observation at `71e0760a`: the pre-fix
+  harness shape without the terminate step leaves the loop owning the child at release,
+  and the guard refusal `Io: the loop still owns live child process <pid>` fired at
+  about 5% per cycle (1/20 then 0/20, journal J001). The item's own red reconstruction measured a much higher rate at the same base: in the isolated snapshot the no-reap stress fired the guard refusal on 20 of 20 cycles in every one of 9 runs (180/180), and the no-terminate sequence fired on the campaign's 9th run; both rates are quoted, the attribution (caller-side skipped reap) is confirmed by both, and the variance is recorded rather than reconciled. Expected failure: the guard refusal
+  observed as TX8's own recorded assertion failure through the sequence try/catch.
+  Bounded-repeat protocol: up to 90 runs of the no-terminate sequence (miss probability
+  `0.95^90 ≈ 1%`) until the scenario's own recorded assertion fires, with every run's
+  outcome and count recorded; no cut is constructed and no timeout is used as a red.
 - **Why:** pins armed-read success, the post-close drain assembly, closeStdin's EOF
-  delivery (observable as the child's exit ending the stream), and the hook-level
-  write-failure and not-spawned refusal routes.
+  delivery (observable as the child's exit ending the stream), the hook-level
+  write-failure and not-spawned refusal routes, and silent terminate completion after
+  the child's self-exit.
 
 ## Live-omp decision record (TX9)
 
@@ -327,7 +341,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `tests/transport/transport-contract.md` (the TX9 record section appended); runner
   `tests/transport/run.sh` (locates `omp`, passes its resolved path as
   `transport_check`'s second argument, wraps the run in `timeout 120`).
-- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
+- **Focused command (runs TX1–TX10 in one suite):** `nix develop "path:$PWD" -c
   tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch, exit 2
   on a named setup failure (missing `omp`, missing binary-path arguments).
 - **Scope fences:** the child's exit status is not observable through the public hook
@@ -379,3 +393,51 @@ scenario's own section states its actor, boundary, given, when, and observable o
   protocol v2, `get_state`, typed parse-failure recovery, stdin-close drain to EOF —
   with independent read and write paths over the child's stdio and clean shutdown, and
   provably no model call.
+
+### TX10 — 20-cycle teardown stress with terminate
+
+- **Actor:** a check caller driving the public `makeHooks` hook record from
+  `transport_check` in a bounded stress loop.
+- **Boundary:** the public `SessionHooks` record over the fake child; per-hook
+  `Except`/`SessionRead` results, the captured `terminate` result, and the completion
+  of each driven program are the observable.
+- **Given:** fixture `fake_drain.jsonl` and `extraArgs := [<fixture path>,
+  "--drain-eof"]`; per cycle a FRESH hooks record; N = 20 consecutive cycles in one
+  program.
+- **When:** each cycle drives `hooks.spawn` → `.ok ()`; `hooks.readLine none` →
+  `.ok (.line <ready frame>)`; `hooks.write (utf8 "trigger\n")` → `.ok ()`;
+  `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response frame>)`;
+  `hooks.closeStdin` → `()`; `hooks.readLine (some 5000)` → `.ok (.line <prompt-result
+  frame>)`; `hooks.readLine (some 5000)` → `.ok .eof`; `hooks.terminate` → captured
+  `.ok ()`.
+- **Then:** all 20 cycles complete with those typed results — expected frames bound by
+  decoding the fixture lines with `decodeFrame` and actual line bytes decoded with
+  `decodeFrame`, compared as decoded `Frame` values; `terminate`'s captured result is
+  `.ok ()` (the self-exited child's reap stays silent); the driver catches per-cycle
+  `IO` exceptions and records each as a recorded assertion failure, so a loop-release
+  guard refusal fires TX10's own assertion rather than crashing the check.
+- **Why:** proves repeated teardown cycles over the public hook record never leave a
+  live owned child at loop release and that terminate after the child's self-exit
+  completes silently.
+- **Reachability: `red`.** Base observation at `71e0760a`: the pre-fix harness shape
+  without the terminate step leaves the loop owning the child at release; the stress
+  without reap fired the guard refusal `Io: the loop still owns live child process
+  <pid>` 1/20 cycles in one run and 0/20 in another (about 5% per cycle, journal J001),
+  and every with-terminate shape was 0/60 or better. The item's own red reconstruction measured a much higher rate at the same base: the no-reap stress fired the guard refusal on 20 of 20 cycles in every one of 9 snapshot runs (180/180 cycles); both rates are quoted, the attribution (caller-side skipped reap) is confirmed by both, and the variance is recorded rather than reconciled. Expected failure: the guard
+  refusal observed as TX10's own recorded assertion failure through the per-cycle
+  catch.
+- **Bounded-repeat protocol:** up to 6 runs of the 20-cycle stress (120 cycles; miss
+  probability `0.95^120 ≈ 0.2%`) until the scenario's own recorded assertion fires;
+  every run's outcome and count is recorded. No cut is constructed and no timeout is
+  used as a red; if the cap is exhausted without a firing, the conductor's J001 base
+  measurements plus the three consecutive post-fix suite passes are the recorded
+  evidence.
+- **Mock shape:** the existing `fake_child` with its existing `--drain-eof` flag and
+  `fake_drain.jsonl`; no new fixture, no clock beyond the armed read budgets, no
+  network, no model call.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
+  `tests/transport/TransportCheck.lean`; record `tests/transport/transport-contract.md`;
+  runner `tests/transport/run.sh`.
+- **Focused command:** `nix develop "path:$PWD" -c tests/transport/run.sh` from the
+  worktree root; exits nonzero on any mismatch.

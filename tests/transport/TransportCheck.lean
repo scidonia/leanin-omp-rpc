@@ -6,10 +6,10 @@ the real parent environment, JSONL line assembly), the `Child` hooks and top-lev
 over the fake child process, direct hook driving (armed reads, post-close drain, write
 refusals), and the live `omp --mode rpc --no-session` handshake driven through those hooks
 without a model call. Every scenario drives a public entry point and exits nonzero on any
-mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the
-`fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
-armed deadlines for the drain scenarios, TX9 spawns the real `omp` binary on PATH without a
-prompt frame, and TX4 reads `/proc/self/environ`. -/
+mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
+armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teardown cycle
+20 times against the same fixture and fake child, TX9 spawns the real `omp` binary on PATH
+without a prompt frame, and TX4 reads `/proc/self/environ`. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -263,6 +263,33 @@ private def checkUnitError (label expected : String) (actual : Except String Uni
         ok := e == expected
         detail := s!"actual=error({reprStr e}) expected=error({reprStr expected})" }
 
+/-- Capture an async computation's `IO.Error`-channel failure as a value, so a throw from a
+hook is returned as a typed result instead of aborting the sequence. -/
+private def captureEAsyncError {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def checkIoUnitOk (label : String) (actual : Except IO.Error Unit) : Assertion :=
+  match actual with
+  | .ok () => { label := label, ok := true, detail := "actual=ok(())" }
+  | .error err =>
+      { label := label, ok := false, detail := s!"actual=error({err})" }
+
+private def checkReadLineFrameEq (label : String) (actual : Except String SessionRead)
+    (expected : Frame) : Assertion :=
+  match actual with
+  | .ok (.line bytes) =>
+      match decodeFrame defaultMaxFrameBytes bytes with
+      | .ok frame =>
+          checkBool label (frame == expected)
+            s!"actual={encodeFrame frame} expected={encodeFrame expected}"
+      | .error err =>
+          checkBool label false
+            s!"actual=line(decode error {reprStr err}) expected={encodeFrame expected}"
+  | other =>
+      checkBool label false
+        s!"actual={readResultStr other} expected=line({encodeFrame expected})"
+
 private def runTX5 (fakeChild : String) : IO Nat := do
   let lines ← readFixtureLines "fake_lifecycle.jsonl"
   match lines with
@@ -345,6 +372,7 @@ private structure HookRunResults where
   readDrainResult : Except String SessionRead
   readDrainEof : Except String SessionRead
   writeLate : Except String Unit
+  terminate : Except IO.Error Unit
 
 private def hookSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
     LeanIn.Task.EAsync IO.Error HookRunResults := do
@@ -356,6 +384,7 @@ private def hookSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
   let readDrainResult ← hooks.readLine (some 5000)
   let readDrainEof ← hooks.readLine (some 5000)
   let writeLate ← hooks.write (utf8 "late\n")
+  let terminate ← captureEAsyncError hooks.terminate
   pure
     { spawn := spawn
       readReady := readReady
@@ -363,7 +392,8 @@ private def hookSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
       readNegotiate := readNegotiate
       readDrainResult := readDrainResult
       readDrainEof := readDrainEof
-      writeLate := writeLate }
+      writeLate := writeLate
+      terminate := terminate }
 
 private structure RefusalResults where
   writeBeforeSpawn : Except String Unit
@@ -393,11 +423,15 @@ private def runTX8 (fakeChild : String) : IO Nat := do
         { program := fakeChild,
           extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
       let hooks ← makeHooks options
-      let sequence ← runHooksAsync (hookSequence hooks)
+      let sequence ←
+        try
+          runHooksAsync (hookSequence hooks)
+        catch e =>
+          pure (.error e)
       let mainAssertions : List Assertion :=
         match sequence with
-        | .error _ =>
-            [ checkBool "hook sequence completed" false "outer IO error" ]
+        | .error err =>
+            [ checkBool "hook sequence completed" false s!"outer IO error: {err}" ]
         | .ok r =>
             [ checkUnitOk "spawn succeeds" r.spawn,
               checkReadEq "readLine none returns immediate ready line" r.readReady
@@ -414,7 +448,9 @@ private def runTX8 (fakeChild : String) : IO Nat := do
                     (detail != "") s!"detail={reprStr detail}"
               | .ok () =>
                   checkBool "write after close fails with nonempty detail" false
-                    "write succeeded" ]
+                    "write succeeded",
+              checkIoUnitOk "terminate completes without error after child self-exit"
+                r.terminate ]
       let freshHooks ← makeHooks options
       let refusal ← runHooksAsync (refusalSequence freshHooks)
       let refusalAssertions : List Assertion :=
@@ -433,6 +469,80 @@ private def runTX8 (fakeChild : String) : IO Nat := do
       report "TX8" (mainAssertions ++ refusalAssertions)
   | _ =>
       report "TX8"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private structure TeardownCycleResults where
+  spawn : Except String Unit
+  readReady : Except String SessionRead
+  writeTrigger : Except String Unit
+  readNegotiate : Except String SessionRead
+  readDrainResult : Except String SessionRead
+  readDrainEof : Except String SessionRead
+  terminate : Except IO.Error Unit
+
+private def teardownCycle (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+    LeanIn.Task.EAsync IO.Error TeardownCycleResults := do
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readDrainResult ← hooks.readLine (some 5000)
+  let readDrainEof ← hooks.readLine (some 5000)
+  let terminate ← captureEAsyncError hooks.terminate
+  pure
+    { spawn := spawn
+      readReady := readReady
+      writeTrigger := writeTrigger
+      readNegotiate := readNegotiate
+      readDrainResult := readDrainResult
+      readDrainEof := readDrainEof
+      terminate := terminate }
+
+private def runTX10 (fakeChild : String) : IO Nat := do
+  let lines ← readFixtureLines "fake_drain.jsonl"
+  match lines with
+  | readyLine :: negotiateLine :: promptLine :: [] =>
+      let readyFrame ← decodeFixtureFrame "fake_drain ready frame" readyLine
+      let negotiateFrame ← decodeFixtureFrame "fake_drain negotiate response" negotiateLine
+      let promptFrame ← decodeFixtureFrame "fake_drain prompt result" promptLine
+      let options : SpawnOptions :=
+        { program := fakeChild,
+          extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
+      let mut cycleAssertions : List Assertion := []
+      for cycle in List.range 20 do
+        let cycleResult ←
+          try
+            let hooks ← makeHooks options
+            runHooksAsync (teardownCycle hooks)
+          catch e =>
+            pure (.error e)
+        let assertions : List Assertion :=
+          match cycleResult with
+          | .error err =>
+              [ checkBool s!"cycle {cycle}: completed without IO exception" false
+                  s!"outer IO error: {err}" ]
+          | .ok r =>
+              [ checkUnitOk s!"cycle {cycle}: spawn succeeds" r.spawn,
+                checkReadLineFrameEq
+                  s!"cycle {cycle}: readLine none returns ready frame"
+                  r.readReady readyFrame,
+                checkUnitOk s!"cycle {cycle}: write trigger succeeds" r.writeTrigger,
+                checkReadLineFrameEq
+                  s!"cycle {cycle}: armed readLine returns negotiate response frame"
+                  r.readNegotiate negotiateFrame,
+                checkReadLineFrameEq
+                  s!"cycle {cycle}: post-close drain read returns prompt result frame"
+                  r.readDrainResult promptFrame,
+                checkReadEq s!"cycle {cycle}: post-close drain reaches eof"
+                  r.readDrainEof (.ok .eof),
+                checkIoUnitOk s!"cycle {cycle}: terminate completes without error"
+                  r.terminate ]
+        cycleAssertions := cycleAssertions ++ assertions
+      report "TX10" cycleAssertions
+  | _ =>
+      report "TX10"
         [ checkBool "fixture has three frame lines" false
             s!"line count {lines.length}" ]
 
@@ -796,6 +906,7 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
       failures := failures + (← runTX6)
       failures := failures + (← runTX7 fakeChild)
       failures := failures + (← runTX8 fakeChild)
+      failures := failures + (← runTX10 fakeChild)
       failures := failures + (← runTX9 ompPath)
       if failures == 0 then
         IO.println "transport checks: all passed"

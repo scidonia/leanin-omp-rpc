@@ -26,7 +26,8 @@ program.
   the LeanIn executor (`LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1`), and runs the
   `Session.run` program to completion with `LeanIn.Runtime.run`. Typed `SessionError` results
   and hook detail strings travel as values; an exceptional `IO.Error` on the program's outer
-  channel is rethrown.
+  channel reaps the child with `terminate` inside the same program before the loop releases,
+  surfaces the reap failure if reaping fails, and otherwise rethrows the original error.
 
 ## Child open
 
@@ -64,9 +65,16 @@ carried by `SessionError.readFailed`.
 ## Close and termination
 
 `closeStdin` closes the child's stdin connection through `ConnectedStream.close`, which
-delivers EOF to the child. `terminate` sends SIGKILL best-effort and reaps the child with
-`Process.wait`; it never throws through the hook, and clears the child handle so a repeated
-terminate is a no-op.
+delivers EOF to the child. `terminate` is the reap routine: it sends SIGKILL through
+`Process.kill`, awaits termination through `Process.wait`, and then clears the child handle,
+in that order, so the handle is cleared during every reap attempt and a repeated terminate is
+a no-op. Failures surface on the `EAsync IO.Error` channel: a `wait` failure is thrown as a
+typed error (termination unconfirmed); a `kill` failure is surfaced only when the `wait` did
+not resolve, with the kill detail carried beside the wait failure; a kill refusal beside a
+resolved wait (the already-reaped ESRCH) is not surfaced, since termination is confirmed.
+`runSession` runs `terminate` when the session program fails on its outer `IO.Error` channel,
+before the LeanIn loop releases, surfacing the reap failure if reaping fails and otherwise
+rethrowing the original error.
 -/
 
 /-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. -/
@@ -221,6 +229,27 @@ private def withTimeoutExcept {α : Type} (clock : LeanIn.Runtime.Clock) (ms : N
         | some (.error ioErr) => k (.error ioErr) ctx'
         | none => k (.ok none) ctx') ctx⟩
 
+/-- Reap the child once: send SIGKILL, await termination, then clear the child handle. A
+missing child handle is a no-op. A wait failure is surfaced as a typed error; a kill failure
+is surfaced only beside a wait failure, carrying its detail beside the wait detail; a kill
+refusal beside a resolved wait is not surfaced. -/
+private def reapChild (state : IO.Ref ChildState) : LeanIn.Task.EAsync IO.Error Unit := do
+  let st ← ioAct state.get
+  match st.process with
+  | none => pure ()
+  | some process => do
+      let killResult ← captureError (LeanIn.Net.Process.kill process)
+      let waitResult ← captureError (LeanIn.Net.Process.wait process)
+      ioAct (state.set { st with process := none })
+      match waitResult with
+      | .ok _ => pure ()
+      | .error waitErr =>
+          match killResult with
+          | .ok _ => throw waitErr
+          | .error killErr =>
+              throw (IO.userError
+                s!"child reap failed: kill failed: {killErr}; wait failed: {waitErr}")
+
 /-- Build the `SessionHooks` over a child launched from `options`. Each hook call acts on the
 child state owned by this hook record; the record is meant to be driven by one session
 program on a LeanIn executor. -/
@@ -258,26 +287,27 @@ def makeHooks (options : SpawnOptions) :
         | none => pure ()
         | some process =>
             stream.close (LeanIn.Net.Process.stdin process)
-    , terminate := do
-        let st ← ioAct state.get
-        match st.process with
-        | none => pure ()
-        | some process => do
-            let _ ← captureError (LeanIn.Net.Process.kill process)
-            let _ ← captureError (LeanIn.Net.Process.wait process)
-            ioAct (state.set { st with process := none })
+    , terminate := reapChild state
     }
 
 /-- Run one prompt session against a child spawned from `options`: build the hooks, create
 the single-worker LeanIn executor, and drive `Session.run` to completion with
 `LeanIn.Runtime.run`. The program's typed result is returned as
-`Except SessionError SessionSummary`; an exceptional outer `IO.Error` is rethrown. -/
+`Except SessionError SessionSummary`. If the session program fails on its outer `IO.Error`
+channel, the child is reaped with `terminate` inside the same program before the loop
+releases; a reap failure is surfaced instead, and otherwise the original `IO.Error` is
+rethrown at the `IO` boundary. -/
 def runSession (options : SpawnOptions) (config : SessionConfig) :
     IO (Except SessionError SessionSummary) := do
   let hooks ← makeHooks options
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) :=
-    Session.run hooks config
+  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
+    match ← captureError (Session.run hooks config) with
+    | .ok result => pure result
+    | .error ioErr =>
+        match ← captureError hooks.terminate with
+        | .ok () => throw ioErr
+        | .error reapErr => throw reapErr
   match ← LeanIn.Runtime.run executor prog with
   | .ok result => pure result
   | .error ioErr => throw ioErr
