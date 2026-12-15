@@ -106,7 +106,7 @@ mismatch.
 
 - **Actor:** A protocol client receiving a well-formed frame whose type is outside tier 1.
 - **Boundary:** `decodeFrame` and `encodeFrame`.
-- **Given:** `fixtures/unknown_frame.jsonl`, a `message_update` frame.
+- **Given:** `fixtures/unknown_frame.jsonl`, a `future_frame` frame outside both tier 1 and tier 2.
 - **When:** Its bytes are decoded, then the decoded value is encoded.
 - **Then:** It decodes to `Frame.unknown_frame` carrying the exact raw JSON object (never
   an error), and encoding that envelope preserves the raw JSON.

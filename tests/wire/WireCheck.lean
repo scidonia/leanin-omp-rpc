@@ -143,6 +143,238 @@ private def sampleAudioContent : AudioContent :=
     sourcePath := some "clip.wav"
   }
 
+private def sampleTextContent : TextContent :=
+  { text := "hello", textSignature := some "text-sig" }
+
+private def sampleThinkingContent : ThinkingContent :=
+  {
+    thinking := "reasoning",
+    thinkingSignature := some "thinking-sig",
+    itemId := some "item-1",
+    narration := some true
+  }
+
+private def sampleRedactedThinkingContent : RedactedThinkingContent :=
+  { data := "cmVkYWN0ZWQ=" }
+
+private def sampleToolCall : ToolCall :=
+  {
+    id := "call1",
+    name := "bash",
+    arguments := Lean.Json.mkObj [("command", Lean.Json.str "echo hi")],
+    thoughtSignature := some "tool-sig",
+    intent := some "run a command",
+    rawBlock := some "raw-block",
+    customWireName := some "Bash",
+    providerMetadata := some (Lean.Json.mkObj [("meta", Lean.Json.str "v")])
+  }
+
+private def sampleFallbackContent : FallbackContent :=
+  {
+    «from» := Lean.Json.mkObj [("provider", Lean.Json.str "p1")],
+    to := Lean.Json.mkObj [("provider", Lean.Json.str "p2")]
+  }
+
+private def sampleAnthropicServerToolContent : AnthropicServerToolContent :=
+  { block := Lean.Json.mkObj [("name", Lean.Json.str "web_search")] }
+
+private def sampleUsageCost : UsageCost :=
+  { input := 0.25, output := 0.5, cacheRead := 0.125, cacheWrite := 0.0625, total := 0.9375 }
+
+private def sampleUsage : Usage :=
+  {
+    input := 10,
+    output := 20,
+    cacheRead := 1,
+    cacheWrite := 2,
+    totalTokens := 33,
+    contextTokens := some 64,
+    premiumRequests := some 1.0,
+    reasoningTokens := some 5,
+    orchestration := some (Lean.Json.mkObj [("step", jInt 1)]),
+    cttl := some (Lean.Json.mkObj [("ttl", jInt 2)]),
+    server := some (Lean.Json.mkObj [("region", Lean.Json.str "eu")]),
+    credits := some (Lean.Json.mkObj [("nano", jInt 100)]),
+    aiu := some (Lean.Json.mkObj [("nano", jInt 200)]),
+    aiuMissing := some false,
+    tokensMissing := some false,
+    cost := sampleUsageCost
+  }
+
+private def sampleAssistantMessage : AssistantMessage :=
+  {
+    content := [
+      .text sampleTextContent,
+      .thinking sampleThinkingContent,
+      .redactedThinking sampleRedactedThinkingContent,
+      .fallback sampleFallbackContent,
+      .anthropicServerTool sampleAnthropicServerToolContent,
+      .image sampleImageContent,
+      .toolCall sampleToolCall
+    ],
+    api := "anthropic-messages",
+    provider := "p1",
+    model := "m1",
+    responseId := some "resp1",
+    upstreamProvider := some "upstream-p",
+    upstreamModel := some "upstream-m",
+    usage := sampleUsage,
+    stopReason := .toolUse,
+    errorMessage := some "none",
+    errorStatus := some 200,
+    errorId := some 42.0,
+    providerPayload := some (Lean.Json.mkObj [("raw", Lean.Json.bool true)]),
+    timestamp := 100.0,
+    duration := some 1.25,
+    ttft := some 0.5,
+    completedAt := some 102.0
+  }
+
+private def sampleUserMessageText : UserMessage :=
+  {
+    content := .text "ping",
+    parentIrc := none,
+    synthetic := none,
+    steering := none,
+    liveSteered := none,
+    historyRewriteAt := none,
+    attribution := none,
+    providerPayload := none,
+    timestamp := 1.0
+  }
+
+private def sampleUserMessageBlocks : UserMessage :=
+  {
+    content := .blocks [.text sampleTextContent, .image sampleImageContent,
+      .audio sampleAudioContent],
+    parentIrc := some { «from» := "parent-1", body := "please continue" },
+    synthetic := some false,
+    steering := some true,
+    liveSteered := some false,
+    historyRewriteAt := some 55.5,
+    attribution := some .user,
+    providerPayload := some (Lean.Json.mkObj [("kind", Lean.Json.str "user")]),
+    timestamp := 2.5
+  }
+
+private def sampleDeveloperMessage : DeveloperMessage :=
+  {
+    content := .text "system note",
+    attribution := some .agent,
+    synthetic := some false,
+    userInitiated := some true,
+    providerPayload := some (Lean.Json.mkObj [("kind", Lean.Json.str "dev")]),
+    timestamp := 3.0
+  }
+
+private def sampleToolResultMessage : ToolResultMessage :=
+  {
+    toolCallId := "call1",
+    toolName := "bash",
+    content := [.text sampleTextContent, .image sampleImageContent,
+      .audio sampleAudioContent],
+    details := some (Lean.Json.mkObj [("exit", jInt 0)]),
+    isError := false,
+    attribution := some .user,
+    prunedAt := some 4.5,
+    useless := some false,
+    noop := some false,
+    timestamp := 5.0
+  }
+
+private def sampleBashExecutionMessage : BashExecutionMessage :=
+  {
+    command := "echo hi",
+    output := "hi",
+    exitCode := some 0,
+    cancelled := false,
+    truncated := false,
+    images := some [sampleImageContent],
+    «meta» := some (Lean.Json.mkObj [("dir", Lean.Json.str "work")]),
+    timestamp := 6.0,
+    excludeFromContext := some false
+  }
+
+private def samplePythonExecutionMessage : PythonExecutionMessage :=
+  {
+    code := "print('hi')",
+    output := "hi",
+    exitCode := some 0,
+    cancelled := false,
+    truncated := false,
+    «meta» := some (Lean.Json.mkObj [("kernel", Lean.Json.str "py")]),
+    timestamp := 7.0,
+    excludeFromContext := some true
+  }
+
+private def sampleCustomMessage : CustomMessage :=
+  {
+    customType := "note",
+    content := .text "custom",
+    display := true,
+    details := some (Lean.Json.mkObj [("source", Lean.Json.str "ui")]),
+    attribution := some .agent,
+    timestamp := 8.0,
+    excludeFromContext := some true
+  }
+
+private def sampleHookMessage : HookMessage :=
+  {
+    customType := "hook",
+    content := .blocks [.text sampleTextContent],
+    display := false,
+    details := some (Lean.Json.mkObj [("hook", Lean.Json.str "pre")]),
+    attribution := none,
+    timestamp := 9.0
+  }
+
+private def sampleBranchSummaryMessage : BranchSummaryMessage :=
+  { summary := "branch summary", fromId := "entry-1", timestamp := 10.0 }
+
+private def sampleCompactionSummaryMessage : CompactionSummaryMessage :=
+  {
+    summary := "compaction summary",
+    shortSummary := some "short",
+    tokensBefore := 100,
+    tokensAfter := some 20,
+    method := some "auto",
+    providerPayload := some (Lean.Json.mkObj [("raw", jInt 1)]),
+    timestamp := 11.0
+  }
+
+private def sampleFileMentionItem : FileMentionItem :=
+  {
+    path := "src/main.lean",
+    content := "def main := 1",
+    lineCount := some 1,
+    byteSize := some 17,
+    skippedReason := none,
+    image := none
+  }
+
+private def sampleSkippedFileMentionItem : FileMentionItem :=
+  {
+    path := "blob.bin",
+    content := "",
+    lineCount := none,
+    byteSize := none,
+    skippedReason := some .binary,
+    image := some sampleImageContent
+  }
+
+private def sampleFileMentionMessage : FileMentionMessage :=
+  {
+    files := [sampleFileMentionItem, sampleSkippedFileMentionItem],
+    timestamp := 12.0
+  }
+
+private def sampleMessagesPage : MessagesPage :=
+  {
+    messages := [.user sampleUserMessageBlocks],
+    totalMessages := 2,
+    nextCursor := some "cursor-2"
+  }
+
 private def sampleTodoItem : TodoItem :=
   { content := "write check", status := .inProgress, details := some "all fields", notes := some ["one", "two"] }
 
@@ -410,7 +642,9 @@ private def sampleCensus : List Frame :=
     readyAbsent,
     .response (some "e1") "negotiate_protocol" false .noData (some "bad") (some "code1"),
     .response (some "r0") "steer" true .noData none none,
-    responseFrame "r1" "get_messages" (.raw (Lean.Json.mkObj [("messages", Lean.Json.arr #[])] )),
+    responseFrame "r1" "get_messages"
+      (.getMessages [.user sampleUserMessageText, .assistant sampleAssistantMessage,
+        .toolResult sampleToolResultMessage]),
     responseFrame "r2" "negotiate_protocol" (.negotiateProtocol 2),
     responseFrame "r3" "prompt" (.promptAck { agentInvoked := some false }),
     responseFrame "r4" "remove_queued_message"
@@ -457,21 +691,65 @@ private def sampleCensus : List Frame :=
     responseFrame "r35" "get_session_stats" (.sessionStats sampleSessionStats),
     responseFrame "r36" "bash" (.bashResult sampleBashResult),
     responseFrame "r37" "get_subagents" (.subagents [sampleSubagentSnapshot]),
+    responseFrame "r38" "get_messages_page" (.messagesPage sampleMessagesPage),
+    responseFrame "r39" "get_messages_page"
+      (.messagesPage { messages := [], totalMessages := 0, nextCursor := none }),
     .prompt_result (some "p1") true .completed none true,
     .prompt_result (some "p2") true .error (some samplePromptError) true,
     .prompt_result none true .aborted none true,
     .agent_start (some ["call1"]),
     .agent_start none,
     .agent_end
-      (Lean.Json.arr #[Lean.Json.mkObj [("role", Lean.Json.str "assistant")]])
+      [
+        .user sampleUserMessageText,
+        .developer sampleDeveloperMessage,
+        .assistant sampleAssistantMessage,
+        .toolResult sampleToolResultMessage,
+        .bashExecution sampleBashExecutionMessage,
+        .pythonExecution samplePythonExecutionMessage,
+        .custom sampleCustomMessage,
+        .hookMessage sampleHookMessage,
+        .branchSummary sampleBranchSummaryMessage,
+        .compactionSummary sampleCompactionSummaryMessage,
+        .fileMention sampleFileMentionMessage
+      ]
       (some 1) (some true) (some true) (some false)
       (some (Lean.Json.mkObj [("ms", jInt 5)]))
       (some (Lean.Json.mkObj [("covered", Lean.Json.bool true)])),
-    .agent_end (Lean.Json.arr #[]) none none none none none none,
+    .agent_end [] none none none none none none,
     .turn_start,
-    .turn_end
-      (Lean.Json.mkObj [("role", Lean.Json.str "assistant")])
-      (Lean.Json.arr #[]),
+    .turn_end (.user sampleUserMessageText) [sampleToolResultMessage],
+    .turn_end (.assistant sampleAssistantMessage) [],
+    .message_start (.assistant sampleAssistantMessage) (some "msg-1"),
+    .message_start (.assistant sampleAssistantMessage) none,
+    .message_update (.assistant sampleAssistantMessage)
+      (.start sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.textStart 0 sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.textDelta 0 "hel" sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.textEnd 0 "hello" sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.thinkingStart 1 sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.thinkingDelta 1 "rea" sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.thinkingEnd 1 "reason" sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.imageEnd 2 sampleImageContent sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.toolCallStart 3 sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.toolCallDelta 3 "{\"command\":" sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.toolCallEnd 3 sampleToolCall sampleAssistantMessage) (some "msg-1"),
+    .message_update (.assistant sampleAssistantMessage)
+      (.done .stop sampleAssistantMessage) none,
+    .message_update (.assistant sampleAssistantMessage)
+      (.error .aborted sampleAssistantMessage) (some "msg-1"),
+    .message_end (.assistant sampleAssistantMessage) (some "msg-1"),
+    .message_end (.user sampleUserMessageText) none,
     .session_settled,
     .negotiate_protocol (some "c1") { protocolVersion := 2 },
     .prompt (some "c2")
@@ -531,6 +809,10 @@ private def sampleCensus : List Frame :=
     .get_model_picker (some "c47") { query := some "m", limit := some 25 },
     .get_available_commands (some "c48"),
     .get_session_stats (some "c49"),
+    .get_messages (some "c50"),
+    .get_messages none,
+    .get_messages_page (some "c51") { cursor := some "cursor-1", limit := some 25 },
+    .get_messages_page (some "c52") { cursor := none, limit := none },
     .rpc_chunk
       (Lean.Json.mkObj
         [("type", Lean.Json.str "rpc_chunk"), ("chunkId", Lean.Json.str "c1"),
@@ -538,8 +820,7 @@ private def sampleCensus : List Frame :=
          ("data", Lean.Json.str "e30=")]),
     .unknown_frame
       (Lean.Json.mkObj
-        [("type", Lean.Json.str "message_update"),
-         ("message", Lean.Json.mkObj [("role", Lean.Json.str "assistant")])])
+        [("type", Lean.Json.str "future_frame"), ("note", Lean.Json.str "kept raw")])
   ]
 
 private def nearMissFrames : List Frame :=

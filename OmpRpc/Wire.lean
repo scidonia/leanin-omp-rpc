@@ -3,7 +3,9 @@ import OmpRpc.Value
 /-!
 # Wire codec
 
-The JSONL wire codec for the omp session RPC protocol's tier 1. `decodeFrame` is the
+The JSONL wire codec for the omp session RPC protocol, covering tier-1 frames and the
+tier-2 conversation message surface: content blocks, message roles, streaming assistant
+message events, and the `get_messages`/`get_messages_page` payloads. `decodeFrame` is the
 checked entry point from one frame's bytes to a typed `Frame` or a typed `WireError`;
 `encodeFrame` renders a `Frame` as one compact JSON line without its trailing newline.
 
@@ -17,7 +19,9 @@ accepted as absent on decode; fields with an absent-as default are supplied thei
 on decode and omitted when equal to it on encode. Required nullable fields (ModelInfo's
 numeric limits, GoalResult's members, set_event_filter's `events`, and the nullable
 `cycle_model`/`cycle_thinking_level` results) encode as JSON `null` rather than being
-omitted.
+omitted. Within a known frame, an unknown message `role`, content-block `type`, or
+assistant message event `type` is refused as a shape error rather than treated as an
+unknown frame.
 -/
 
 /-- Default maximum frame size in bytes (1 MiB), used when a `ready` frame omits
@@ -646,6 +650,873 @@ private def decodeAudioContent (ctx : String) (j : Lean.Json) : Except String Au
   let durationSeconds ← optField ctx o "durationSeconds" decFloat
   let sourcePath ← optField ctx o "sourcePath" decStr
   pure { data, mimeType, format, sampleRate, durationSeconds, sourcePath }
+
+/-! ## Conversation message content -/
+
+private def encodeAttribution : Attribution → Lean.Json
+  | .user => jsonStr "user"
+  | .agent => jsonStr "agent"
+
+private def decodeAttribution (ctx : String) : Lean.Json → Except String Attribution
+  | .str "user" => .ok .user
+  | .str "agent" => .ok .agent
+  | j => jsonError ctx j "Attribution"
+
+private def encodeStopReason : StopReason → Lean.Json
+  | .stop => jsonStr "stop"
+  | .length => jsonStr "length"
+  | .toolUse => jsonStr "toolUse"
+  | .error => jsonStr "error"
+  | .aborted => jsonStr "aborted"
+
+private def decodeStopReason (ctx : String) : Lean.Json → Except String StopReason
+  | .str "stop" => .ok .stop
+  | .str "length" => .ok .length
+  | .str "toolUse" => .ok .toolUse
+  | .str "error" => .ok .error
+  | .str "aborted" => .ok .aborted
+  | j => jsonError ctx j "StopReason"
+
+private def encodeFileMentionSkippedReason : FileMentionSkippedReason → Lean.Json
+  | .tooLarge => jsonStr "tooLarge"
+  | .binary => jsonStr "binary"
+
+private def decodeFileMentionSkippedReason (ctx : String) :
+    Lean.Json → Except String FileMentionSkippedReason
+  | .str "tooLarge" => .ok .tooLarge
+  | .str "binary" => .ok .binary
+  | j => jsonError ctx j "FileMentionSkippedReason"
+
+private def encodeAssistantDoneReason : AssistantDoneReason → Lean.Json
+  | .stop => jsonStr "stop"
+  | .length => jsonStr "length"
+  | .toolUse => jsonStr "toolUse"
+
+private def decodeAssistantDoneReason (ctx : String) :
+    Lean.Json → Except String AssistantDoneReason
+  | .str "stop" => .ok .stop
+  | .str "length" => .ok .length
+  | .str "toolUse" => .ok .toolUse
+  | j => jsonError ctx j "AssistantDoneReason"
+
+private def encodeAssistantErrorReason : AssistantErrorReason → Lean.Json
+  | .aborted => jsonStr "aborted"
+  | .error => jsonStr "error"
+
+private def decodeAssistantErrorReason (ctx : String) :
+    Lean.Json → Except String AssistantErrorReason
+  | .str "aborted" => .ok .aborted
+  | .str "error" => .ok .error
+  | j => jsonError ctx j "AssistantErrorReason"
+
+private def encodeTextContent (x : TextContent) : Lean.Json :=
+  jsonObj [
+    [("type", jsonStr "text"), ("text", jsonStr x.text)],
+    optEntry "textSignature" (x.textSignature.map jsonStr)
+  ]
+
+private def decodeTextContent (ctx : String) (j : Lean.Json) : Except String TextContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "text" then
+    throw s!"{ctx}.type: expected \"text\", got {typ}"
+  let text ← reqField ctx o "text" decStr
+  let textSignature ← optField ctx o "textSignature" decStr
+  pure { text, textSignature }
+
+private def encodeThinkingContent (x : ThinkingContent) : Lean.Json :=
+  jsonObj [
+    [("type", jsonStr "thinking"), ("thinking", jsonStr x.thinking)],
+    optEntry "thinkingSignature" (x.thinkingSignature.map jsonStr),
+    optEntry "itemId" (x.itemId.map jsonStr),
+    optEntry "narration" (x.narration.map jsonBool)
+  ]
+
+private def decodeThinkingContent (ctx : String) (j : Lean.Json) :
+    Except String ThinkingContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "thinking" then
+    throw s!"{ctx}.type: expected \"thinking\", got {typ}"
+  let thinking ← reqField ctx o "thinking" decStr
+  let thinkingSignature ← optField ctx o "thinkingSignature" decStr
+  let itemId ← optField ctx o "itemId" decStr
+  let narration ← optField ctx o "narration" decBool
+  pure { thinking, thinkingSignature, itemId, narration }
+
+private def encodeRedactedThinkingContent (x : RedactedThinkingContent) : Lean.Json :=
+  jsonObj [[("type", jsonStr "redactedThinking"), ("data", jsonStr x.data)]]
+
+private def decodeRedactedThinkingContent (ctx : String) (j : Lean.Json) :
+    Except String RedactedThinkingContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "redactedThinking" then
+    throw s!"{ctx}.type: expected \"redactedThinking\", got {typ}"
+  let data ← reqField ctx o "data" decStr
+  pure { data }
+
+private def encodeToolCall (x : ToolCall) : Lean.Json :=
+  jsonObj [
+    [
+      ("type", jsonStr "toolCall"),
+      ("id", jsonStr x.id),
+      ("name", jsonStr x.name),
+      ("arguments", x.arguments)
+    ],
+    optEntry "thoughtSignature" (x.thoughtSignature.map jsonStr),
+    optEntry "intent" (x.intent.map jsonStr),
+    optEntry "rawBlock" (x.rawBlock.map jsonStr),
+    optEntry "customWireName" (x.customWireName.map jsonStr),
+    optEntry "providerMetadata" x.providerMetadata
+  ]
+
+private def decodeToolCall (ctx : String) (j : Lean.Json) : Except String ToolCall := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "toolCall" then
+    throw s!"{ctx}.type: expected \"toolCall\", got {typ}"
+  let id ← reqField ctx o "id" decStr
+  let name ← reqField ctx o "name" decStr
+  let arguments ← reqField ctx o "arguments" decJson
+  let thoughtSignature ← optField ctx o "thoughtSignature" decStr
+  let intent ← optField ctx o "intent" decStr
+  let rawBlock ← optField ctx o "rawBlock" decStr
+  let customWireName ← optField ctx o "customWireName" decStr
+  let providerMetadata ← optField ctx o "providerMetadata" decJson
+  pure
+    { id, name, arguments, thoughtSignature, intent, rawBlock, customWireName,
+      providerMetadata }
+
+private def encodeFallbackContent (x : FallbackContent) : Lean.Json :=
+  jsonObj [[("type", jsonStr "fallback"), ("from", x.«from»), ("to", x.to)]]
+
+private def decodeFallbackContent (ctx : String) (j : Lean.Json) :
+    Except String FallbackContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "fallback" then
+    throw s!"{ctx}.type: expected \"fallback\", got {typ}"
+  let sender ← reqField ctx o "from" decJson
+  let target ← reqField ctx o "to" decJson
+  pure { «from» := sender, to := target }
+
+private def encodeAnthropicServerToolContent (x : AnthropicServerToolContent) : Lean.Json :=
+  jsonObj [[("type", jsonStr "anthropicServerTool"), ("block", x.block)]]
+
+private def decodeAnthropicServerToolContent (ctx : String) (j : Lean.Json) :
+    Except String AnthropicServerToolContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  if typ != "anthropicServerTool" then
+    throw s!"{ctx}.type: expected \"anthropicServerTool\", got {typ}"
+  let block ← reqField ctx o "block" decJson
+  pure { block }
+
+private def encodeUserContent : UserContent → Lean.Json
+  | .text c => encodeTextContent c
+  | .image c => encodeImageContent c
+  | .audio c => encodeAudioContent c
+
+private def decodeUserContent (ctx : String) (j : Lean.Json) : Except String UserContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  match typ with
+  | "text" => .text <$> decodeTextContent ctx j
+  | "image" => .image <$> decodeImageContent ctx j
+  | "audio" => .audio <$> decodeAudioContent ctx j
+  | _ => throw s!"{ctx}.type: unknown content block type '{typ}'"
+
+private def encodeMessageContent : MessageContent → Lean.Json
+  | .text s => jsonStr s
+  | .blocks blocks => jsonList encodeUserContent blocks
+
+private def decodeMessageContent (ctx : String) (j : Lean.Json) :
+    Except String MessageContent :=
+  match j with
+  | .str s => .ok (.text s)
+  | .arr _ => .blocks <$> decList decodeUserContent ctx j
+  | _ => jsonError ctx j "string or UserContent[]"
+
+private def encodeAssistantContent : AssistantContent → Lean.Json
+  | .text c => encodeTextContent c
+  | .thinking c => encodeThinkingContent c
+  | .redactedThinking c => encodeRedactedThinkingContent c
+  | .fallback c => encodeFallbackContent c
+  | .anthropicServerTool c => encodeAnthropicServerToolContent c
+  | .image c => encodeImageContent c
+  | .toolCall c => encodeToolCall c
+
+private def decodeAssistantContent (ctx : String) (j : Lean.Json) :
+    Except String AssistantContent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  match typ with
+  | "text" => .text <$> decodeTextContent ctx j
+  | "thinking" => .thinking <$> decodeThinkingContent ctx j
+  | "redactedThinking" => .redactedThinking <$> decodeRedactedThinkingContent ctx j
+  | "fallback" => .fallback <$> decodeFallbackContent ctx j
+  | "anthropicServerTool" =>
+      .anthropicServerTool <$> decodeAnthropicServerToolContent ctx j
+  | "image" => .image <$> decodeImageContent ctx j
+  | "toolCall" => .toolCall <$> decodeToolCall ctx j
+  | _ => throw s!"{ctx}.type: unknown content block type '{typ}'"
+
+private def encodeUsageCost (x : UsageCost) : Lean.Json :=
+  jsonObj [
+    [
+      ("input", jsonFloat x.input),
+      ("output", jsonFloat x.output),
+      ("cacheRead", jsonFloat x.cacheRead),
+      ("cacheWrite", jsonFloat x.cacheWrite),
+      ("total", jsonFloat x.total)
+    ]
+  ]
+
+private def decodeUsageCost (ctx : String) (j : Lean.Json) : Except String UsageCost := do
+  let o ← decodeObj ctx j
+  let input ← reqField ctx o "input" decFloat
+  let output ← reqField ctx o "output" decFloat
+  let cacheRead ← reqField ctx o "cacheRead" decFloat
+  let cacheWrite ← reqField ctx o "cacheWrite" decFloat
+  let total ← reqField ctx o "total" decFloat
+  pure { input, output, cacheRead, cacheWrite, total }
+
+private def encodeUsage (x : Usage) : Lean.Json :=
+  jsonObj [
+    [
+      ("input", jsonInt x.input),
+      ("output", jsonInt x.output),
+      ("cacheRead", jsonInt x.cacheRead),
+      ("cacheWrite", jsonInt x.cacheWrite),
+      ("totalTokens", jsonInt x.totalTokens)
+    ],
+    optEntry "contextTokens" (x.contextTokens.map jsonInt),
+    optEntry "premiumRequests" (x.premiumRequests.map jsonFloat),
+    optEntry "reasoningTokens" (x.reasoningTokens.map jsonInt),
+    optEntry "orchestration" x.orchestration,
+    optEntry "cttl" x.cttl,
+    optEntry "server" x.server,
+    optEntry "credits" x.credits,
+    optEntry "aiu" x.aiu,
+    optEntry "aiuMissing" (x.aiuMissing.map jsonBool),
+    optEntry "tokensMissing" (x.tokensMissing.map jsonBool),
+    [("cost", encodeUsageCost x.cost)]
+  ]
+
+private def decodeUsage (ctx : String) (j : Lean.Json) : Except String Usage := do
+  let o ← decodeObj ctx j
+  let input ← reqField ctx o "input" decInt
+  let output ← reqField ctx o "output" decInt
+  let cacheRead ← reqField ctx o "cacheRead" decInt
+  let cacheWrite ← reqField ctx o "cacheWrite" decInt
+  let totalTokens ← reqField ctx o "totalTokens" decInt
+  let contextTokens ← optField ctx o "contextTokens" decInt
+  let premiumRequests ← optField ctx o "premiumRequests" decFloat
+  let reasoningTokens ← optField ctx o "reasoningTokens" decInt
+  let orchestration ← optField ctx o "orchestration" decJson
+  let cttl ← optField ctx o "cttl" decJson
+  let server ← optField ctx o "server" decJson
+  let credits ← optField ctx o "credits" decJson
+  let aiu ← optField ctx o "aiu" decJson
+  let aiuMissing ← optField ctx o "aiuMissing" decBool
+  let tokensMissing ← optField ctx o "tokensMissing" decBool
+  let cost ← reqField ctx o "cost" decodeUsageCost
+  pure
+    { input, output, cacheRead, cacheWrite, totalTokens, contextTokens, premiumRequests,
+      reasoningTokens, orchestration, cttl, server, credits, aiu, aiuMissing,
+      tokensMissing, cost }
+
+private def encodeParentIrc (x : ParentIrc) : Lean.Json :=
+  jsonObj [[("from", jsonStr x.«from»), ("body", jsonStr x.body)]]
+
+private def decodeParentIrc (ctx : String) (j : Lean.Json) : Except String ParentIrc := do
+  let o ← decodeObj ctx j
+  let sender ← reqField ctx o "from" decStr
+  let body ← reqField ctx o "body" decStr
+  pure { «from» := sender, body }
+
+private def encodeUserMessage (x : UserMessage) : Lean.Json :=
+  jsonObj [
+    [("role", jsonStr "user"), ("content", encodeMessageContent x.content)],
+    optEntry "parentIrc" (x.parentIrc.map encodeParentIrc),
+    optEntry "synthetic" (x.synthetic.map jsonBool),
+    optEntry "steering" (x.steering.map jsonBool),
+    optEntry "liveSteered" (x.liveSteered.map jsonBool),
+    optEntry "historyRewriteAt" (x.historyRewriteAt.map jsonFloat),
+    optEntry "attribution" (x.attribution.map encodeAttribution),
+    optEntry "providerPayload" x.providerPayload,
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeUserMessage (ctx : String) (j : Lean.Json) : Except String UserMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "user" then
+    throw s!"{ctx}.role: expected \"user\", got {role}"
+  let content ← reqField ctx o "content" decodeMessageContent
+  let parentIrc ← optField ctx o "parentIrc" decodeParentIrc
+  let synthetic ← optField ctx o "synthetic" decBool
+  let steering ← optField ctx o "steering" decBool
+  let liveSteered ← optField ctx o "liveSteered" decBool
+  let historyRewriteAt ← optField ctx o "historyRewriteAt" decFloat
+  let attribution ← optField ctx o "attribution" decodeAttribution
+  let providerPayload ← optField ctx o "providerPayload" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure
+    { content, parentIrc, synthetic, steering, liveSteered, historyRewriteAt,
+      attribution, providerPayload, timestamp }
+
+private def encodeDeveloperMessage (x : DeveloperMessage) : Lean.Json :=
+  jsonObj [
+    [("role", jsonStr "developer"), ("content", encodeMessageContent x.content)],
+    optEntry "attribution" (x.attribution.map encodeAttribution),
+    optEntry "synthetic" (x.synthetic.map jsonBool),
+    optEntry "userInitiated" (x.userInitiated.map jsonBool),
+    optEntry "providerPayload" x.providerPayload,
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeDeveloperMessage (ctx : String) (j : Lean.Json) :
+    Except String DeveloperMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "developer" then
+    throw s!"{ctx}.role: expected \"developer\", got {role}"
+  let content ← reqField ctx o "content" decodeMessageContent
+  let attribution ← optField ctx o "attribution" decodeAttribution
+  let synthetic ← optField ctx o "synthetic" decBool
+  let userInitiated ← optField ctx o "userInitiated" decBool
+  let providerPayload ← optField ctx o "providerPayload" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure
+    { content, attribution, synthetic, userInitiated, providerPayload, timestamp }
+
+private def encodeAssistantMessage (x : AssistantMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "assistant"),
+      ("content", jsonList encodeAssistantContent x.content),
+      ("api", jsonStr x.api),
+      ("provider", jsonStr x.provider),
+      ("model", jsonStr x.model)
+    ],
+    optEntry "responseId" (x.responseId.map jsonStr),
+    optEntry "upstreamProvider" (x.upstreamProvider.map jsonStr),
+    optEntry "upstreamModel" (x.upstreamModel.map jsonStr),
+    [
+      ("usage", encodeUsage x.usage),
+      ("stopReason", encodeStopReason x.stopReason)
+    ],
+    optEntry "errorMessage" (x.errorMessage.map jsonStr),
+    optEntry "errorStatus" (x.errorStatus.map jsonInt),
+    optEntry "errorId" (x.errorId.map jsonFloat),
+    optEntry "providerPayload" x.providerPayload,
+    [("timestamp", jsonFloat x.timestamp)],
+    optEntry "duration" (x.duration.map jsonFloat),
+    optEntry "ttft" (x.ttft.map jsonFloat),
+    optEntry "completedAt" (x.completedAt.map jsonFloat)
+  ]
+
+private def decodeAssistantMessage (ctx : String) (j : Lean.Json) :
+    Except String AssistantMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "assistant" then
+    throw s!"{ctx}.role: expected \"assistant\", got {role}"
+  let content ← reqField ctx o "content" (decList decodeAssistantContent)
+  let api ← reqField ctx o "api" decStr
+  let provider ← reqField ctx o "provider" decStr
+  let model ← reqField ctx o "model" decStr
+  let responseId ← optField ctx o "responseId" decStr
+  let upstreamProvider ← optField ctx o "upstreamProvider" decStr
+  let upstreamModel ← optField ctx o "upstreamModel" decStr
+  let usage ← reqField ctx o "usage" decodeUsage
+  let stopReason ← reqField ctx o "stopReason" decodeStopReason
+  let errorMessage ← optField ctx o "errorMessage" decStr
+  let errorStatus ← optField ctx o "errorStatus" decInt
+  let errorId ← optField ctx o "errorId" decFloat
+  let providerPayload ← optField ctx o "providerPayload" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  let duration ← optField ctx o "duration" decFloat
+  let ttft ← optField ctx o "ttft" decFloat
+  let completedAt ← optField ctx o "completedAt" decFloat
+  pure
+    { content, api, provider, model, responseId, upstreamProvider, upstreamModel, usage,
+      stopReason, errorMessage, errorStatus, errorId, providerPayload, timestamp,
+      duration, ttft, completedAt }
+
+private def encodeToolResultMessage (x : ToolResultMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "toolResult"),
+      ("toolCallId", jsonStr x.toolCallId),
+      ("toolName", jsonStr x.toolName),
+      ("content", jsonList encodeUserContent x.content),
+      ("isError", jsonBool x.isError)
+    ],
+    optEntry "details" x.details,
+    optEntry "attribution" (x.attribution.map encodeAttribution),
+    optEntry "prunedAt" (x.prunedAt.map jsonFloat),
+    optEntry "useless" (x.useless.map jsonBool),
+    optEntry "noop" (x.noop.map jsonBool),
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeToolResultMessage (ctx : String) (j : Lean.Json) :
+    Except String ToolResultMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "toolResult" then
+    throw s!"{ctx}.role: expected \"toolResult\", got {role}"
+  let toolCallId ← reqField ctx o "toolCallId" decStr
+  let toolName ← reqField ctx o "toolName" decStr
+  let content ← reqField ctx o "content" (decList decodeUserContent)
+  let details ← optField ctx o "details" decJson
+  let isError ← reqField ctx o "isError" decBool
+  let attribution ← optField ctx o "attribution" decodeAttribution
+  let prunedAt ← optField ctx o "prunedAt" decFloat
+  let useless ← optField ctx o "useless" decBool
+  let noop ← optField ctx o "noop" decBool
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure
+    { toolCallId, toolName, content, details, isError, attribution, prunedAt, useless,
+      noop, timestamp }
+
+private def encodeBashExecutionMessage (x : BashExecutionMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "bashExecution"),
+      ("command", jsonStr x.command),
+      ("output", jsonStr x.output)
+    ],
+    optEntry "exitCode" (x.exitCode.map jsonInt),
+    [("cancelled", jsonBool x.cancelled), ("truncated", jsonBool x.truncated)],
+    optEntry "images" (x.images.map (jsonList encodeImageContent)),
+    optEntry "meta" x.«meta»,
+    [("timestamp", jsonFloat x.timestamp)],
+    optEntry "excludeFromContext" (x.excludeFromContext.map jsonBool)
+  ]
+
+private def decodeBashExecutionMessage (ctx : String) (j : Lean.Json) :
+    Except String BashExecutionMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "bashExecution" then
+    throw s!"{ctx}.role: expected \"bashExecution\", got {role}"
+  let command ← reqField ctx o "command" decStr
+  let output ← reqField ctx o "output" decStr
+  let exitCode ← optField ctx o "exitCode" decInt
+  let cancelled ← reqField ctx o "cancelled" decBool
+  let truncated ← reqField ctx o "truncated" decBool
+  let images ← optField ctx o "images" (decList decodeImageContent)
+  let metaVal ← optField ctx o "meta" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  let excludeFromContext ← optField ctx o "excludeFromContext" decBool
+  pure
+    { command, output, exitCode, cancelled, truncated, images, «meta» := metaVal,
+      timestamp, excludeFromContext }
+
+private def encodePythonExecutionMessage (x : PythonExecutionMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "pythonExecution"),
+      ("code", jsonStr x.code),
+      ("output", jsonStr x.output)
+    ],
+    optEntry "exitCode" (x.exitCode.map jsonInt),
+    [("cancelled", jsonBool x.cancelled), ("truncated", jsonBool x.truncated)],
+    optEntry "meta" x.«meta»,
+    [("timestamp", jsonFloat x.timestamp)],
+    optEntry "excludeFromContext" (x.excludeFromContext.map jsonBool)
+  ]
+
+private def decodePythonExecutionMessage (ctx : String) (j : Lean.Json) :
+    Except String PythonExecutionMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "pythonExecution" then
+    throw s!"{ctx}.role: expected \"pythonExecution\", got {role}"
+  let code ← reqField ctx o "code" decStr
+  let output ← reqField ctx o "output" decStr
+  let exitCode ← optField ctx o "exitCode" decInt
+  let cancelled ← reqField ctx o "cancelled" decBool
+  let truncated ← reqField ctx o "truncated" decBool
+  let metaVal ← optField ctx o "meta" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  let excludeFromContext ← optField ctx o "excludeFromContext" decBool
+  pure
+    { code, output, exitCode, cancelled, truncated, «meta» := metaVal, timestamp,
+      excludeFromContext }
+
+private def encodeCustomMessage (x : CustomMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "custom"),
+      ("customType", jsonStr x.customType),
+      ("content", encodeMessageContent x.content),
+      ("display", jsonBool x.display)
+    ],
+    optEntry "details" x.details,
+    optEntry "attribution" (x.attribution.map encodeAttribution),
+    [("timestamp", jsonFloat x.timestamp)],
+    optEntry "excludeFromContext" (x.excludeFromContext.map jsonBool)
+  ]
+
+private def decodeCustomMessage (ctx : String) (j : Lean.Json) :
+    Except String CustomMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "custom" then
+    throw s!"{ctx}.role: expected \"custom\", got {role}"
+  let customType ← reqField ctx o "customType" decStr
+  let content ← reqField ctx o "content" decodeMessageContent
+  let display ← reqField ctx o "display" decBool
+  let details ← optField ctx o "details" decJson
+  let attribution ← optField ctx o "attribution" decodeAttribution
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  let excludeFromContext ← optField ctx o "excludeFromContext" decBool
+  pure
+    { customType, content, display, details, attribution, timestamp,
+      excludeFromContext }
+
+private def encodeHookMessage (x : HookMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "hookMessage"),
+      ("customType", jsonStr x.customType),
+      ("content", encodeMessageContent x.content),
+      ("display", jsonBool x.display)
+    ],
+    optEntry "details" x.details,
+    optEntry "attribution" (x.attribution.map encodeAttribution),
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeHookMessage (ctx : String) (j : Lean.Json) :
+    Except String HookMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "hookMessage" then
+    throw s!"{ctx}.role: expected \"hookMessage\", got {role}"
+  let customType ← reqField ctx o "customType" decStr
+  let content ← reqField ctx o "content" decodeMessageContent
+  let display ← reqField ctx o "display" decBool
+  let details ← optField ctx o "details" decJson
+  let attribution ← optField ctx o "attribution" decodeAttribution
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure { customType, content, display, details, attribution, timestamp }
+
+private def encodeBranchSummaryMessage (x : BranchSummaryMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "branchSummary"),
+      ("summary", jsonStr x.summary),
+      ("fromId", jsonStr x.fromId),
+      ("timestamp", jsonFloat x.timestamp)
+    ]
+  ]
+
+private def decodeBranchSummaryMessage (ctx : String) (j : Lean.Json) :
+    Except String BranchSummaryMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "branchSummary" then
+    throw s!"{ctx}.role: expected \"branchSummary\", got {role}"
+  let summary ← reqField ctx o "summary" decStr
+  let fromId ← reqField ctx o "fromId" decStr
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure { summary, fromId, timestamp }
+
+private def encodeCompactionSummaryMessage (x : CompactionSummaryMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "compactionSummary"),
+      ("summary", jsonStr x.summary)
+    ],
+    optEntry "shortSummary" (x.shortSummary.map jsonStr),
+    [("tokensBefore", jsonInt x.tokensBefore)],
+    optEntry "tokensAfter" (x.tokensAfter.map jsonInt),
+    optEntry "method" (x.method.map jsonStr),
+    optEntry "providerPayload" x.providerPayload,
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeCompactionSummaryMessage (ctx : String) (j : Lean.Json) :
+    Except String CompactionSummaryMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "compactionSummary" then
+    throw s!"{ctx}.role: expected \"compactionSummary\", got {role}"
+  let summary ← reqField ctx o "summary" decStr
+  let shortSummary ← optField ctx o "shortSummary" decStr
+  let tokensBefore ← reqField ctx o "tokensBefore" decInt
+  let tokensAfter ← optField ctx o "tokensAfter" decInt
+  let method ← optField ctx o "method" decStr
+  let providerPayload ← optField ctx o "providerPayload" decJson
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure
+    { summary, shortSummary, tokensBefore, tokensAfter, method, providerPayload,
+      timestamp }
+
+private def encodeFileMentionItem (x : FileMentionItem) : Lean.Json :=
+  jsonObj [
+    [("path", jsonStr x.path), ("content", jsonStr x.content)],
+    optEntry "lineCount" (x.lineCount.map jsonInt),
+    optEntry "byteSize" (x.byteSize.map jsonInt),
+    optEntry "skippedReason" (x.skippedReason.map encodeFileMentionSkippedReason),
+    optEntry "image" (x.image.map encodeImageContent)
+  ]
+
+private def decodeFileMentionItem (ctx : String) (j : Lean.Json) :
+    Except String FileMentionItem := do
+  let o ← decodeObj ctx j
+  let path ← reqField ctx o "path" decStr
+  let content ← reqField ctx o "content" decStr
+  let lineCount ← optField ctx o "lineCount" decInt
+  let byteSize ← optField ctx o "byteSize" decInt
+  let skippedReason ← optField ctx o "skippedReason" decodeFileMentionSkippedReason
+  let image ← optField ctx o "image" decodeImageContent
+  pure { path, content, lineCount, byteSize, skippedReason, image }
+
+private def encodeFileMentionMessage (x : FileMentionMessage) : Lean.Json :=
+  jsonObj [
+    [
+      ("role", jsonStr "fileMention"),
+      ("files", jsonList encodeFileMentionItem x.files)
+    ],
+    [("timestamp", jsonFloat x.timestamp)]
+  ]
+
+private def decodeFileMentionMessage (ctx : String) (j : Lean.Json) :
+    Except String FileMentionMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  if role != "fileMention" then
+    throw s!"{ctx}.role: expected \"fileMention\", got {role}"
+  let files ← reqField ctx o "files" (decList decodeFileMentionItem)
+  let timestamp ← reqField ctx o "timestamp" decFloat
+  pure { files, timestamp }
+
+private def encodeAgentMessage : AgentMessage → Lean.Json
+  | .user m => encodeUserMessage m
+  | .developer m => encodeDeveloperMessage m
+  | .assistant m => encodeAssistantMessage m
+  | .toolResult m => encodeToolResultMessage m
+  | .bashExecution m => encodeBashExecutionMessage m
+  | .pythonExecution m => encodePythonExecutionMessage m
+  | .custom m => encodeCustomMessage m
+  | .hookMessage m => encodeHookMessage m
+  | .branchSummary m => encodeBranchSummaryMessage m
+  | .compactionSummary m => encodeCompactionSummaryMessage m
+  | .fileMention m => encodeFileMentionMessage m
+
+private def decodeAgentMessage (ctx : String) (j : Lean.Json) :
+    Except String AgentMessage := do
+  let o ← decodeObj ctx j
+  let role ← reqField ctx o "role" decStr
+  match role with
+  | "user" => .user <$> decodeUserMessage ctx j
+  | "developer" => .developer <$> decodeDeveloperMessage ctx j
+  | "assistant" => .assistant <$> decodeAssistantMessage ctx j
+  | "toolResult" => .toolResult <$> decodeToolResultMessage ctx j
+  | "bashExecution" => .bashExecution <$> decodeBashExecutionMessage ctx j
+  | "pythonExecution" => .pythonExecution <$> decodePythonExecutionMessage ctx j
+  | "custom" => .custom <$> decodeCustomMessage ctx j
+  | "hookMessage" => .hookMessage <$> decodeHookMessage ctx j
+  | "branchSummary" => .branchSummary <$> decodeBranchSummaryMessage ctx j
+  | "compactionSummary" => .compactionSummary <$> decodeCompactionSummaryMessage ctx j
+  | "fileMention" => .fileMention <$> decodeFileMentionMessage ctx j
+  | _ => throw s!"{ctx}.role: unknown message role '{role}'"
+
+private def encodeAssistantMessageEvent : AssistantMessageEvent → Lean.Json
+  | .start snap =>
+      jsonObj [[("type", jsonStr "start"), ("partial", encodeAssistantMessage snap)]]
+  | .textStart ci snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "text_start"),
+          ("contentIndex", jsonInt ci),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .textDelta ci delta snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "text_delta"),
+          ("contentIndex", jsonInt ci),
+          ("delta", jsonStr delta),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .textEnd ci content snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "text_end"),
+          ("contentIndex", jsonInt ci),
+          ("content", jsonStr content),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .thinkingStart ci snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "thinking_start"),
+          ("contentIndex", jsonInt ci),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .thinkingDelta ci delta snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "thinking_delta"),
+          ("contentIndex", jsonInt ci),
+          ("delta", jsonStr delta),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .thinkingEnd ci content snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "thinking_end"),
+          ("contentIndex", jsonInt ci),
+          ("content", jsonStr content),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .imageEnd ci content snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "image_end"),
+          ("contentIndex", jsonInt ci),
+          ("content", encodeImageContent content),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .toolCallStart ci snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "toolcall_start"),
+          ("contentIndex", jsonInt ci),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .toolCallDelta ci delta snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "toolcall_delta"),
+          ("contentIndex", jsonInt ci),
+          ("delta", jsonStr delta),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .toolCallEnd ci toolCall snap =>
+      jsonObj [
+        [
+          ("type", jsonStr "toolcall_end"),
+          ("contentIndex", jsonInt ci),
+          ("toolCall", encodeToolCall toolCall),
+          ("partial", encodeAssistantMessage snap)
+        ]
+      ]
+  | .done reason message =>
+      jsonObj [
+        [
+          ("type", jsonStr "done"),
+          ("reason", encodeAssistantDoneReason reason),
+          ("message", encodeAssistantMessage message)
+        ]
+      ]
+  | .error reason error =>
+      jsonObj [
+        [
+          ("type", jsonStr "error"),
+          ("reason", encodeAssistantErrorReason reason),
+          ("error", encodeAssistantMessage error)
+        ]
+      ]
+
+private def decodeAssistantMessageEvent (ctx : String) (j : Lean.Json) :
+    Except String AssistantMessageEvent := do
+  let o ← decodeObj ctx j
+  let typ ← reqField ctx o "type" decStr
+  match typ with
+  | "start" => do
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.start snap)
+  | "text_start" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.textStart contentIndex snap)
+  | "text_delta" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let delta ← reqField ctx o "delta" decStr
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.textDelta contentIndex delta snap)
+  | "text_end" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let content ← reqField ctx o "content" decStr
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.textEnd contentIndex content snap)
+  | "thinking_start" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.thinkingStart contentIndex snap)
+  | "thinking_delta" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let delta ← reqField ctx o "delta" decStr
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.thinkingDelta contentIndex delta snap)
+  | "thinking_end" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let content ← reqField ctx o "content" decStr
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.thinkingEnd contentIndex content snap)
+  | "image_end" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let content ← reqField ctx o "content" decodeImageContent
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.imageEnd contentIndex content snap)
+  | "toolcall_start" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.toolCallStart contentIndex snap)
+  | "toolcall_delta" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let delta ← reqField ctx o "delta" decStr
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.toolCallDelta contentIndex delta snap)
+  | "toolcall_end" => do
+      let contentIndex ← reqField ctx o "contentIndex" decInt
+      let toolCall ← reqField ctx o "toolCall" decodeToolCall
+      let snap ← reqField ctx o "partial" decodeAssistantMessage
+      pure (.toolCallEnd contentIndex toolCall snap)
+  | "done" => do
+      let reason ← reqField ctx o "reason" decodeAssistantDoneReason
+      let message ← reqField ctx o "message" decodeAssistantMessage
+      pure (.done reason message)
+  | "error" => do
+      let reason ← reqField ctx o "reason" decodeAssistantErrorReason
+      let error ← reqField ctx o "error" decodeAssistantMessage
+      pure (.error reason error)
+  | _ => throw s!"{ctx}.type: unknown AssistantMessageEvent type '{typ}'"
+
+private def encodeMessagesPage (x : MessagesPage) : Lean.Json :=
+  jsonObj [
+    [
+      ("messages", jsonList encodeAgentMessage x.messages),
+      ("totalMessages", jsonInt x.totalMessages)
+    ],
+    optEntry "nextCursor" (x.nextCursor.map jsonStr)
+  ]
+
+private def decodeMessagesPage (ctx : String) (j : Lean.Json) :
+    Except String MessagesPage := do
+  let o ← decodeObj ctx j
+  let messages ← reqField ctx o "messages" (decList decodeAgentMessage)
+  let totalMessages ← reqField ctx o "totalMessages" decInt
+  let nextCursor ← optField ctx o "nextCursor" decStr
+  pure { messages, totalMessages, nextCursor }
 
 /-! ## Session state types -/
 
@@ -1656,6 +2527,16 @@ private def decodeGetModelPickerParams (ctx : String) (o : JObject) :
   let limit ← optField ctx o "limit" decInt
   pure { query, limit }
 
+private def encodeGetMessagesPageParams (x : GetMessagesPageParams) :
+    List (String × Lean.Json) :=
+  optEntry "cursor" (x.cursor.map jsonStr) ++ optEntry "limit" (x.limit.map jsonInt)
+
+private def decodeGetMessagesPageParams (ctx : String) (o : JObject) :
+    Except String GetMessagesPageParams := do
+  let cursor ← optField ctx o "cursor" decStr
+  let limit ← optField ctx o "limit" decInt
+  pure { cursor, limit }
+
 private def encodeBashParams (x : BashParams) : List (String × Lean.Json) :=
   [("command", jsonStr x.command)]
   ++ optEntry "excludeFromContext" (x.excludeFromContext.map jsonBool)
@@ -1768,6 +2649,9 @@ private def encodeResponseData : ResponseData → Option Lean.Json
   | .bashResult result => some (encodeBashResult result)
   | .subagents subagents =>
       some (Lean.Json.mkObj [("subagents", jsonList encodeSubagentSnapshot subagents)])
+  | .getMessages messages =>
+      some (Lean.Json.mkObj [("messages", jsonList encodeAgentMessage messages)])
+  | .messagesPage page => some (encodeMessagesPage page)
 
 private def encodeFrameJson : Frame → Lean.Json
   | .ready protocolVersion supportedProtocolVersions maxFrameBytes maxReassembledFrameBytes
@@ -1813,7 +2697,7 @@ private def encodeFrameJson : Frame → Lean.Json
       ]
   | .agent_end messages messageCount isTerminal yielded awaitingAsyncWork telemetry coverage =>
       jsonObj [
-        [("type", jsonStr "agent_end"), ("messages", messages)],
+        [("type", jsonStr "agent_end"), ("messages", jsonList encodeAgentMessage messages)],
         optEntry "messageCount" (messageCount.map jsonInt),
         optEntry "isTerminal" (isTerminal.map jsonBool),
         optEntry "yielded" (yielded.map jsonBool),
@@ -1827,9 +2711,28 @@ private def encodeFrameJson : Frame → Lean.Json
       jsonObj [
         [
           ("type", jsonStr "turn_end"),
-          ("message", message),
-          ("toolResults", toolResults)
+          ("message", encodeAgentMessage message),
+          ("toolResults", jsonList encodeToolResultMessage toolResults)
         ]
+      ]
+  | .message_start message messageId =>
+      jsonObj [
+        [("type", jsonStr "message_start"), ("message", encodeAgentMessage message)],
+        optEntry "messageId" (messageId.map jsonStr)
+      ]
+  | .message_update message assistantMessageEvent messageId =>
+      jsonObj [
+        [
+          ("type", jsonStr "message_update"),
+          ("message", encodeAgentMessage message),
+          ("assistantMessageEvent", encodeAssistantMessageEvent assistantMessageEvent)
+        ],
+        optEntry "messageId" (messageId.map jsonStr)
+      ]
+  | .message_end message messageId =>
+      jsonObj [
+        [("type", jsonStr "message_end"), ("message", encodeAgentMessage message)],
+        optEntry "messageId" (messageId.map jsonStr)
       ]
   | .session_settled =>
       jsonObj [[("type", jsonStr "session_settled")]]
@@ -1914,6 +2817,9 @@ private def encodeFrameJson : Frame → Lean.Json
       encodeCommandFrame "get_model_picker" id (encodeGetModelPickerParams params)
   | .get_available_commands id => encodeCommandFrame "get_available_commands" id []
   | .get_session_stats id => encodeCommandFrame "get_session_stats" id []
+  | .get_messages id => encodeCommandFrame "get_messages" id []
+  | .get_messages_page id params =>
+      encodeCommandFrame "get_messages_page" id (encodeGetMessagesPageParams params)
   | .rpc_chunk raw => raw
   | .unknown_frame raw => raw
 
@@ -2029,6 +2935,12 @@ private def decodeResponseData (ctx : String) (command : String) (o : JObject) :
         pure (.slashCommands commands)
     | "get_session_stats" => do
         pure (.sessionStats (← decodeSessionStats ctx data))
+    | "get_messages" => do
+        let o ← decodeObj ctx data
+        let messages ← reqField ctx o "messages" (decList decodeAgentMessage)
+        pure (.getMessages messages)
+    | "get_messages_page" => do
+        pure (.messagesPage (← decodeMessagesPage ctx data))
     | "steer" | "follow_up" | "abort" | "abort_and_prompt" | "resume" | "abort_bash"
     | "set_steering_mode" | "set_follow_up_mode" | "set_interrupt_mode"
     | "set_auto_compaction" | "set_auto_retry" | "abort_retry" | "set_thinking_level"
@@ -2070,7 +2982,7 @@ private def decodeFrameJson (j : Lean.Json) : Except String Frame := do
         (decList decStr)
       pure (.agent_start resumedToolCallIds)
   | "agent_end" => do
-      let messages ← reqField "agent_end" o "messages" decJson
+      let messages ← reqField "agent_end" o "messages" (decList decodeAgentMessage)
       let messageCount ← optField "agent_end" o "messageCount" decInt
       let isTerminal ← optField "agent_end" o "isTerminal" decBool
       let yielded ← optField "agent_end" o "yielded" decBool
@@ -2081,9 +2993,24 @@ private def decodeFrameJson (j : Lean.Json) : Except String Frame := do
         telemetry coverage)
   | "turn_start" => pure .turn_start
   | "turn_end" => do
-      let message ← reqField "turn_end" o "message" decJson
-      let toolResults ← reqField "turn_end" o "toolResults" decJson
+      let message ← reqField "turn_end" o "message" decodeAgentMessage
+      let toolResults ← reqField "turn_end" o "toolResults"
+        (decList decodeToolResultMessage)
       pure (.turn_end message toolResults)
+  | "message_start" => do
+      let message ← reqField "message_start" o "message" decodeAgentMessage
+      let messageId ← optField "message_start" o "messageId" decStr
+      pure (.message_start message messageId)
+  | "message_update" => do
+      let message ← reqField "message_update" o "message" decodeAgentMessage
+      let assistantMessageEvent ← reqField "message_update" o "assistantMessageEvent"
+        decodeAssistantMessageEvent
+      let messageId ← optField "message_update" o "messageId" decStr
+      pure (.message_update message assistantMessageEvent messageId)
+  | "message_end" => do
+      let message ← reqField "message_end" o "message" decodeAgentMessage
+      let messageId ← optField "message_end" o "messageId" decStr
+      pure (.message_end message messageId)
   | "session_settled" => pure .session_settled
   | "negotiate_protocol" => do
       let id ← optField "negotiate_protocol" o "id" decStr
@@ -2266,6 +3193,13 @@ private def decodeFrameJson (j : Lean.Json) : Except String Frame := do
   | "get_session_stats" => do
       let id ← optField "get_session_stats" o "id" decStr
       pure (.get_session_stats id)
+  | "get_messages" => do
+      let id ← optField "get_messages" o "id" decStr
+      pure (.get_messages id)
+  | "get_messages_page" => do
+      let id ← optField "get_messages_page" o "id" decStr
+      let params ← decodeGetMessagesPageParams "get_messages_page" o
+      pure (.get_messages_page id params)
   | "rpc_chunk" => pure (.rpc_chunk j)
   | _ => pure (.unknown_frame j)
 

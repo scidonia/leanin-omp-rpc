@@ -1,1 +1,1 @@
-{"type":"message_update","message":{"role":"assistant","content":[]},"assistantMessageEvent":{"type":"start","partial":{"role":"assistant"}}}
+{"type":"future_frame","note":"kept raw"}
