@@ -1,5 +1,6 @@
 import OmpRpcTransport.LeanIn.Env
 import OmpRpcTransport.LeanIn.LineBuffer
+import OmpRpcTransport.LeanIn.Child
 
 /-!
 # `OmpRpcTransport.LeanIn`
@@ -11,8 +12,11 @@ module namespace `OmpRpcTransport` so that its build tree does not share the `Om
 module root with the core package.
 
 Implemented modules: `OmpRpcTransport.LeanIn.Env` for parent-environment enumeration,
-delta merging, and child environment assembly (Linux only for 0.1.0), and
+delta merging, and child environment assembly (Linux only for 0.1.0);
 `OmpRpcTransport.LeanIn.LineBuffer` for JSONL line assembly over chunk reads with the
-lenient EOF remainder policy. `OmpRpcTransport.LeanIn.Child`, the `SessionHooks` over a
-LeanIn child process, is not implemented yet.
+lenient EOF remainder policy; and `OmpRpcTransport.LeanIn.Child` for the real
+`SessionHooks` over a LeanIn child process (`makeHooks`) and the top-level session runner
+(`runSession : SpawnOptions → SessionConfig → IO (Except SessionError SessionSummary)`),
+which drives `Session.run` in one LeanIn `EAsync IO.Error` program on a single-worker
+executor.
 -/

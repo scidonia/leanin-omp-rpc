@@ -10,3 +10,6 @@ require «omp-transport-leanin» from "../../packages/transport-leanin"
 @[default_target]
 lean_exe transport_check where
   root := `TransportCheck
+
+lean_exe fake_child where
+  root := `FakeChild

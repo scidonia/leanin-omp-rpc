@@ -130,3 +130,153 @@ boundary, given, when, and observable outcome.
   `Array` conversion — against the actual parent environment; the pure semantics it
   composes are pinned independently by TX1/TX2. The `unreadable` refusal route is
   fenced (see shared fields).
+
+## S3 decision record (TX5–TX8)
+
+Slice S3 covers `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) over the
+`fake_child` executable and its hand-written fixtures. Fields shared by TX5–TX8; each
+scenario's own section states its actor, boundary, given, when, and observable outcome.
+
+### Shared fields (TX5–TX8)
+
+- **Reachability: `new surface` for each of TX5–TX8.** Base observation at revision
+  `df827a01ed9437ccfac522f63b678a5c6f7e5c48`: no `packages/transport-leanin/`, no
+  `tests/transport/` area, and no `OmpRpcTransport.*` or `OmpRpc.Transport.*` module
+  exists under any name — the child hooks and top-level runner boundaries are absent.
+  Affirmative control for the same search at that revision: it finds the consumed core
+  surfaces present — `SessionHooks`, `Session.run`, `Spawn.render`, `RenderedSpawn`,
+  `encodeFrame`, `decodeFrame`, `Frame.get_state`. No cut is constructed; each contract
+  runs green against the final bytes.
+- **Mock/fake shape:** the fake child (`fake_child`, built by `tests/transport`'s own
+  package) is the only child any scenario spawns; its scripts are hand-written sanitized
+  JSONL under `tests/transport/fixtures/` — no captured transcripts, no network, no
+  model. Armed deadlines use the real live clock with budgets (1000–10000 ms) chosen so
+  each outcome is deterministic: a timeout scenario races a stream that provably never
+  produces data, a success scenario races a frame that is already on its way. The fake
+  child's argument contract: the fixture path is the first argument that does not start
+  with `-`, skipping the rendered `--mode rpc` flag and its value as a pair; two flags
+  select the end-of-file behavior:
+  - default: first frame immediate, one scripted frame per stdin line, exit 0 at stdin
+    EOF, unused frames ignored, loud errors;
+  - `--hold`: as default, but at stdin EOF the child blocks forever — no further stdout
+    writes, no exit (it is killed by the transport's terminate);
+  - `--drain-eof`: as default, but at stdin EOF the child emits ALL remaining scripted
+    frames (each with newline, flushed) and then exits 0.
+- **Relational assertions:** `SessionSummary` outcomes compared as exact `BEq` values;
+  frames inside outcomes bound by decoding the same fixture line's bytes with
+  `decodeFrame` and comparing the decoded `Frame` (binds id, command, and frame — not
+  token presence). Spawn-failure details bind by exact `SessionError` constructor plus
+  the route-marking detail prefix/substring the subject module itself produces
+  (`spawn render refused` / `child spawn failed`) with a nonempty remainder.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
+  `tests/transport/TransportCheck.lean` (extended); scenario record
+  `tests/transport/transport-contract.md` (S3 sections appended); runner
+  `tests/transport/run.sh` (extended: builds `fake_child`, passes its built path as
+  `transport_check`'s first argument); package file `tests/transport/lakefile.lean`
+  (adds `lean_exe fake_child`); fixtures
+  `tests/transport/fixtures/fake_lifecycle.jsonl`, `fake_hold.jsonl`, `fake_drain.jsonl`
+  (hand-written; the three frame lines below, identical bytes in the first two files,
+  ready + negotiate-response + settled prompt_result in the third). Fixture frame bytes
+  (sanitized, hand-written, transport area's own copies):
+  - ready: `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`
+  - negotiate response: `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
+  - settled prompt result: `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- **Focused command (runs TX1–TX8 in one suite):** `nix develop "path:$PWD" -c
+  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch.
+  `transport_check` resolves fixtures relative to `fixtures/` as the session-area check
+  does, and takes the fake-child binary path as its first argument.
+- **Scope fences:** the exact armed-budget value is not externally observable through
+  the public surface (Session.run's budget binding is pinned by SE4 at the driver
+  level; the transport's budget-to-deadline mapping is pinned by TX7's timeout against
+  a provably silent stream and TX8's armed success). Terminate-exactly-once and
+  never-terminate-on-spawn-failure are not externally observable through `runSession`
+  (the reaping is silent; the discipline is pinned structurally by the cleared child
+  handle and by the session area's SE2/SE4 hook-action logs). Partial-accept advance is
+  not deterministically forcible through the real pipe adapter — TX5's line-triggered
+  child transitively proves whole-frame delivery (a truncated write deadlocks the
+  exchange and fails the scenario); the zero-accept and over-report refusal branches of
+  the write loop are unpinned, and making the stream injectable would be a separate
+  scope decision. The `SessionError.writeFailed` mapping inside `Session.run` stays
+  unpinned (the session area fenced it too): TX8 pins the hook-level error route, and no
+  deterministic mid-session write failure exists through the public surface.
+
+### TX5 — full lifecycle against the fake child
+
+- **Actor:** a check caller invoking `runSession` from `transport_check`.
+- **Boundary:** the public top-level runner; the returned
+  `Except SessionError SessionSummary` is the observable.
+- **Given:** `SpawnOptions` with `program := <fake-child path>` and
+  `extraArgs := [<fixtures/fake_lifecycle.jsonl>]`; `SessionConfig` with prompt message
+  `"hello"` and `shutdownDeadlineMs := 10000`. Fixture frames: ready (v2 capability),
+  negotiate response (id `"1"`), settled prompt result (id `"2"`).
+- **When:** `runSession options config`.
+- **Then:** `.ok summary` where `outcomes` is exactly
+  `[.correlatedResponse "1" "negotiate_protocol" <decoded negotiate response>,
+  .promptCompleted "2" (.result true .completed none), .settled]`, `parseErrors == []`,
+  `state.settled == true` — frames bound by decoding the fixture lines.
+- **Why:** the transport spawns through LeanIn's subprocess API with the rendered argv
+  and merged environment, carries the engine's handshake and prompt over the child's
+  stdio, negotiates protocol v2, settles, closes stdin, drains to EOF, and terminates —
+  and the line-triggered child transitively proves whole-frame writes: the child
+  responds only after reading a complete line, so a truncated write deadlocks the
+  exchange and fails the scenario.
+
+### TX6 — spawn refusals typed, no child started
+
+- **Actor:** a check caller invoking `runSession` from `transport_check`.
+- **Boundary:** the public top-level runner; the typed error is the observable.
+- **Given / Then (two cases in one scenario):**
+  - `SpawnOptions` with `extraArgs := ["@blocked"]` → `.error (.spawnFailed detail)`
+    with `detail` nonempty and starting with `spawn render refused`;
+  - `SpawnOptions` with `program := "/nonexistent/omp-rpc-txcheck-binary"` →
+    `.error (.spawnFailed detail)` with `detail` containing `child spawn failed`.
+- **Why:** a render refusal and a LeanIn spawn failure each surface as the typed
+  `spawnFailed` detail string without starting a child; `runSession` returns promptly
+  rather than hanging.
+
+### TX7 — armed drain deadline expires against a silent child
+
+- **Actor:** a check caller invoking `runSession` from `transport_check`.
+- **Boundary:** the public top-level runner; the typed error is the observable.
+- **Given:** fixture `fake_hold.jsonl` (same three frames); `extraArgs :=
+  [<fixture path>, "--hold"]`; `shutdownDeadlineMs := 1000`.
+- **When:** `runSession options config` — the lifecycle proceeds to settlement, the
+  transport closes stdin, and the child holds its stdout open forever.
+- **Then:** `.error .shutdownDeadlineExpired` — the first armed drain read's deadline
+  wins against a stream that provably produces no data (deterministic), and the run
+  ends typed after the close.
+- **Why:** pins the `timedOut` → `shutdownDeadlineExpired` route and that ONE deadline
+  covers the whole armed assembly (a per-chunk deadline would restart and could
+  assemble forever; the silent stream makes the timeout the only possible outcome).
+
+### TX8 — hooks driven directly: armed success, post-close drain, write refusals
+
+- **Actor:** a check caller driving the `makeHooks` hook record directly from
+  `transport_check` — the record is a public entry point, and driving hooks directly is
+  the same boundary action the live-handshake check (S4) uses.
+- **Boundary:** the public `SessionHooks` record over the fake child; each hook's
+  `Except`/`SessionRead` result is the observable.
+- **Given:** options with fixture `fake_drain.jsonl` (ready, negotiate response id
+  `"1"`, settled prompt result id `"2"`) and `extraArgs := [<fixture path>,
+  "--drain-eof"]`.
+- **When / Then (in order):**
+  1. `hooks.spawn` → `.ok ()`;
+  2. `hooks.readLine none` → `.ok (.line <ready bytes>)` — the immediate frame;
+  3. `hooks.write (utf8 "trigger\n")` → `.ok ()` — the child emits the negotiate
+     response;
+  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)` — an
+     ARMED read returning a line before its deadline;
+  5. `hooks.closeStdin` → `()` — under `--drain-eof` the child emits the remaining
+     frame and exits;
+  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)` — a post-close
+     drain read assembles a line;
+  7. `hooks.readLine (some 5000)` → `.ok .eof`;
+  8. `hooks.write (utf8 "late\n")` → `.error detail` with nonempty detail — a write to
+     the closed stdin surfaces the hook-level failure route.
+  One additional refusal case with a FRESH hooks record in the same scenario:
+  `hooks.write` before any spawn → `.error "child is not spawned"` and
+  `hooks.readLine none` before any spawn → `.error`.
+- **Why:** pins armed-read success, the post-close drain assembly, closeStdin's EOF
+  delivery (observable as the child's exit ending the stream), and the hook-level
+  write-failure and not-spawned refusal routes.

@@ -1,11 +1,13 @@
 import OmpRpcTransport.LeanIn
 
-/-! Executed behavior checks for the `OmpRpcTransport.LeanIn.Env` and
-`OmpRpcTransport.LeanIn.LineBuffer` surfaces: environment merging, parent-environment
-parsing, child-environment assembly over the real parent environment, and JSONL line
-assembly. Every scenario drives a public entry point with inline byte literals and exits
-nonzero on any mismatch. No child process, network, model, or clock is used; the only IO
-is TX4's read of `/proc/self/environ` and diagnostic printing. -/
+/-! Executed behavior checks for `OmpRpcTransport.LeanIn`: the `Env` and `LineBuffer`
+surfaces (environment merging, parent-environment parsing, child-environment assembly over
+the real parent environment, JSONL line assembly), the `Child` hooks and top-level runner
+over the fake child process, and direct hook driving (armed reads, post-close drain, write
+refusals). Every scenario drives a public entry point and exits nonzero on any mismatch.
+No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child`
+executable over hand-written sanitized JSONL fixtures and use live-clock armed deadlines
+for the drain scenarios, while TX4 reads `/proc/self/environ`. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -167,17 +169,294 @@ private def runTX4 : IO Nat := do
     checkExcept "childEnv over real parent environment" actual expected exceptArrayStr
   report "TX4" [assertion]
 
-private def run : IO UInt32 := do
-  let mut failures := 0
-  failures := failures + (← runTX1)
-  failures := failures + (← runTX2)
-  failures := failures + (← runTX3)
-  failures := failures + (← runTX4)
-  if failures == 0 then
-    IO.println "transport checks: all passed"
-    pure 0
-  else
-    IO.println s!"transport checks: {failures} failure(s)"
-    pure 1
+private def fixturePath (name : String) : String := s!"fixtures/{name}"
 
-def main : IO UInt32 := run
+private def readFixtureLines (name : String) : IO (List String) := do
+  let text ← IO.FS.readFile (System.FilePath.mk (fixturePath name))
+  let parts := text.splitOn "\n"
+  match parts.reverse with
+  | "" :: rest => pure rest.reverse
+  | _ => pure parts
+
+private def decodeFixtureFrame (label text : String) : IO Frame := do
+  match decodeFrame defaultMaxFrameBytes (utf8 text) with
+  | .ok frame => pure frame
+  | .error err => throw (IO.userError s!"{label} decode failed: {reprStr err}")
+
+private def promptParams (message : String) : PromptParams :=
+  { message := message, images := none, streamingBehavior := none }
+
+private def sessionConfig (deadline : Nat) : SessionConfig :=
+  { prompt := promptParams "hello", shutdownDeadlineMs := deadline }
+
+private def containsSubstr (haystack needle : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
+private def promptStatusStr : PromptStatus → String
+  | .completed => "completed"
+  | .aborted => "aborted"
+  | .error => "error"
+
+private def promptErrorStr : Option PromptError → String
+  | none => "none"
+  | some e => s!"some({e.message})"
+
+private def completionStr : PromptCompletion → String
+  | .localAck ack => s!"localAck(agentInvoked={reprStr ack.agentInvoked})"
+  | .result agentInvoked status error =>
+      s!"result({agentInvoked},{promptStatusStr status},{promptErrorStr error})"
+
+private def outcomeStr : EngineOutcome → String
+  | .correlatedResponse id command response =>
+      s!"correlatedResponse({id},{command},{encodeFrame response})"
+  | .promptCompleted id completion => s!"promptCompleted({id},{completionStr completion})"
+  | .promptNotAccepted id error code =>
+      s!"promptNotAccepted({id},{reprStr error},{reprStr code})"
+  | .stalePromptCompletion id completion =>
+      s!"stalePromptCompletion({id},{completionStr completion})"
+  | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
+  | .yielded => "yielded"
+  | .settled => "settled"
+  | .messageDelivered messageId message =>
+      s!"messageDelivered({reprStr messageId},{encodeFrame (.message_end message messageId)})"
+  | .messageMismatch messageId assembled =>
+      s!"messageMismatch({reprStr messageId},{encodeFrame (.message_end (.assistant assembled) messageId)})"
+
+private def outcomesStr (outcomes : List EngineOutcome) : String :=
+  "[" ++ String.intercalate ", " (outcomes.map outcomeStr) ++ "]"
+
+private def resultStr : Except SessionError SessionSummary → String
+  | .error err => s!"error({reprStr err})"
+  | .ok summary =>
+      s!"ok(outcomes={outcomesStr summary.outcomes}, parseErrors={reprStr summary.parseErrors}, settled={summary.state.settled})"
+
+private def readResultStr : Except String SessionRead → String
+  | .error detail => s!"error({reprStr detail})"
+  | .ok .eof => "ok(eof)"
+  | .ok .timedOut => "ok(timedOut)"
+  | .ok (.line bytes) => s!"ok(line({bytesStr bytes}))"
+
+private def checkReadEq (label : String) (actual expected : Except String SessionRead) :
+    Assertion :=
+  let equal :=
+    match actual, expected with
+    | .ok a, .ok b => a == b
+    | .error a, .error b => a == b
+    | _, _ => false
+  { label := label
+    ok := equal
+    detail := s!"actual={readResultStr actual} expected={readResultStr expected}" }
+
+private def checkUnitOk (label : String) (actual : Except String Unit) : Assertion :=
+  match actual with
+  | .ok () => { label := label, ok := true, detail := "actual=ok(())" }
+  | .error e => { label := label, ok := false, detail := s!"actual=error({reprStr e})" }
+
+private def checkUnitError (label expected : String) (actual : Except String Unit) :
+    Assertion :=
+  match actual with
+  | .ok () => { label := label, ok := false, detail := "actual=ok(())" }
+  | .error e =>
+      { label := label
+        ok := e == expected
+        detail := s!"actual=error({reprStr e}) expected=error({reprStr expected})" }
+
+private def runTX5 (fakeChild : String) : IO Nat := do
+  let lines ← readFixtureLines "fake_lifecycle.jsonl"
+  match lines with
+  | _ :: negotiateLine :: _ :: [] =>
+      let negotiateFrame ←
+        decodeFixtureFrame "fake_lifecycle negotiate response" negotiateLine
+      let options : SpawnOptions :=
+        { program := fakeChild,
+          extraArgs := [fixturePath "fake_lifecycle.jsonl"] }
+      let expected : List EngineOutcome :=
+        [ .correlatedResponse "1" "negotiate_protocol" negotiateFrame,
+          .promptCompleted "2" (.result true .completed none),
+          .settled ]
+      let result ← runSession options (sessionConfig 10000)
+      let assertions : List Assertion :=
+        match result with
+        | .error err =>
+            [ checkBool "runSession returned ok summary" false
+                s!"got error({reprStr err})" ]
+        | .ok summary =>
+            [ checkEq "outcomes bind decoded negotiate response and completion"
+                summary.outcomes expected outcomesStr,
+              checkEq "parseErrors empty" summary.parseErrors ([] : List WireError)
+                (fun errs => reprStr errs),
+              checkBool "state.settled" summary.state.settled
+                s!"settled={summary.state.settled}" ]
+      report "TX5" assertions
+  | _ =>
+      report "TX5"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def runTX6 : IO Nat := do
+  let config := sessionConfig 10000
+  let renderResult ← runSession { extraArgs := ["@blocked"] } config
+  let renderAssertion : Assertion :=
+    match renderResult with
+    | .error (.spawnFailed detail) =>
+        checkBool "render refusal surfaces typed spawnFailed with route prefix"
+          (detail.startsWith "spawn render refused" &&
+            detail.length > "spawn render refused".length)
+          s!"detail={reprStr detail}"
+    | other =>
+        checkBool "render refusal surfaces typed spawnFailed with route prefix" false
+          s!"got {resultStr other}"
+  let spawnResult ← runSession
+    { program := "/nonexistent/omp-rpc-txcheck-binary" } config
+  let spawnAssertion : Assertion :=
+    match spawnResult with
+    | .error (.spawnFailed detail) =>
+        checkBool "missing binary surfaces typed spawnFailed with route substring"
+          (containsSubstr detail "child spawn failed" &&
+            detail.length > "child spawn failed".length)
+          s!"detail={reprStr detail}"
+    | other =>
+        checkBool "missing binary surfaces typed spawnFailed with route substring" false
+          s!"got {resultStr other}"
+  report "TX6" [renderAssertion, spawnAssertion]
+
+private def runTX7 (fakeChild : String) : IO Nat := do
+  let options : SpawnOptions :=
+    { program := fakeChild,
+      extraArgs := [fixturePath "fake_hold.jsonl", "--hold"] }
+  let result ← runSession options (sessionConfig 1000)
+  let assertions : List Assertion :=
+    match result with
+    | .error .shutdownDeadlineExpired =>
+        [ checkBool "armed drain deadline expires as shutdownDeadlineExpired" true
+            "got error(shutdownDeadlineExpired)" ]
+    | other =>
+        [ checkBool "armed drain deadline expires as shutdownDeadlineExpired" false
+            s!"got {resultStr other}" ]
+  report "TX7" assertions
+
+private structure HookRunResults where
+  spawn : Except String Unit
+  readReady : Except String SessionRead
+  writeTrigger : Except String Unit
+  readNegotiate : Except String SessionRead
+  readDrainResult : Except String SessionRead
+  readDrainEof : Except String SessionRead
+  writeLate : Except String Unit
+
+private def hookSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+    LeanIn.Task.EAsync IO.Error HookRunResults := do
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readDrainResult ← hooks.readLine (some 5000)
+  let readDrainEof ← hooks.readLine (some 5000)
+  let writeLate ← hooks.write (utf8 "late\n")
+  pure
+    { spawn := spawn
+      readReady := readReady
+      writeTrigger := writeTrigger
+      readNegotiate := readNegotiate
+      readDrainResult := readDrainResult
+      readDrainEof := readDrainEof
+      writeLate := writeLate }
+
+private structure RefusalResults where
+  writeBeforeSpawn : Except String Unit
+  readBeforeSpawn : Except String SessionRead
+
+private def refusalSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+    LeanIn.Task.EAsync IO.Error RefusalResults := do
+  let writeBeforeSpawn ← hooks.write (utf8 "trigger\n")
+  let readBeforeSpawn ← hooks.readLine none
+  pure
+    { writeBeforeSpawn := writeBeforeSpawn
+      readBeforeSpawn := readBeforeSpawn }
+
+private def runHooksAsync {α : Type} (prog : LeanIn.Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  LeanIn.Runtime.run executor prog
+
+private def runTX8 (fakeChild : String) : IO Nat := do
+  let lines ← readFixtureLines "fake_drain.jsonl"
+  match lines with
+  | readyLine :: negotiateLine :: promptLine :: [] =>
+      let readyBytes := utf8 readyLine
+      let negotiateBytes := utf8 negotiateLine
+      let promptBytes := utf8 promptLine
+      let options : SpawnOptions :=
+        { program := fakeChild,
+          extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
+      let hooks ← makeHooks options
+      let sequence ← runHooksAsync (hookSequence hooks)
+      let mainAssertions : List Assertion :=
+        match sequence with
+        | .error _ =>
+            [ checkBool "hook sequence completed" false "outer IO error" ]
+        | .ok r =>
+            [ checkUnitOk "spawn succeeds" r.spawn,
+              checkReadEq "readLine none returns immediate ready line" r.readReady
+                (.ok (.line readyBytes)),
+              checkUnitOk "write trigger succeeds" r.writeTrigger,
+              checkReadEq "armed readLine returns negotiate response line"
+                r.readNegotiate (.ok (.line negotiateBytes)),
+              checkReadEq "post-close drain read returns prompt result line"
+                r.readDrainResult (.ok (.line promptBytes)),
+              checkReadEq "post-close drain reaches eof" r.readDrainEof (.ok .eof),
+              match r.writeLate with
+              | .error detail =>
+                  checkBool "write after close fails with nonempty detail"
+                    (detail != "") s!"detail={reprStr detail}"
+              | .ok () =>
+                  checkBool "write after close fails with nonempty detail" false
+                    "write succeeded" ]
+      let freshHooks ← makeHooks options
+      let refusal ← runHooksAsync (refusalSequence freshHooks)
+      let refusalAssertions : List Assertion :=
+        match refusal with
+        | .error _ =>
+            [ checkBool "refusal sequence completed" false "outer IO error" ]
+        | .ok r =>
+            [ checkUnitError "write before spawn refused" "child is not spawned"
+                r.writeBeforeSpawn,
+              match r.readBeforeSpawn with
+              | .error _ =>
+                  checkBool "readLine before spawn refused" true "got error"
+              | .ok read =>
+                  checkBool "readLine before spawn refused" false
+                    s!"got {readResultStr (.ok read)}" ]
+      report "TX8" (mainAssertions ++ refusalAssertions)
+  | _ =>
+      report "TX8"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def run (fakeChild : Option String) : IO UInt32 := do
+  match fakeChild with
+  | none =>
+      IO.println "FAIL setup: transport_check requires the fake_child binary path as its first argument"
+      pure 2
+  | some fakeChild =>
+      let mut failures := 0
+      failures := failures + (← runTX1)
+      failures := failures + (← runTX2)
+      failures := failures + (← runTX3)
+      failures := failures + (← runTX4)
+      failures := failures + (← runTX5 fakeChild)
+      failures := failures + (← runTX6)
+      failures := failures + (← runTX7 fakeChild)
+      failures := failures + (← runTX8 fakeChild)
+      if failures == 0 then
+        IO.println "transport checks: all passed"
+        pure 0
+      else
+        IO.println s!"transport checks: {failures} failure(s)"
+        pure 1
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | fakeChild :: _ => run (some fakeChild)
+  | [] => run none

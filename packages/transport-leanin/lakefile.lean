@@ -24,4 +24,18 @@ require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
 /-- The `transport_leanin` library. Its root module is `OmpRpcTransport.LeanIn`. -/
 @[default_target]
 lean_lib «transport_leanin» where
+  roots := #[`OmpRpcTransport.LeanIn]
   globs := #[.one `OmpRpcTransport.LeanIn, .submodules `OmpRpcTransport.LeanIn]
+  -- Match the shared library's plugin initializer symbol to the root module's
+  -- initialization function (`initialize_<pkg>_<root>`), so Lake loads this
+  -- library's shared image as a plugin after its LeanIn and OmpRpc dependencies.
+  libName := "omp_x2dtransport_x2dleanin_OmpRpcTransport_LeanIn"
+  -- LeanIn is a module-system library whose runtime initializers call native
+  -- `@[extern]` declarations. These transport modules are plain (non-`module`)
+  -- files so they can import the plain `OmpRpc` core modules; loading LeanIn's
+  -- precompiled shared libraries while elaborating them makes those native
+  -- initializers available instead of requiring the interpreter to run the
+  -- extern declarations. Building this library as a shared library extends the
+  -- same availability to importers such as the test checks.
+  precompileLibrary := true
+  precompileImports := true
