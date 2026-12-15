@@ -128,6 +128,55 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "P6 ask-first: the EngineOutcome.messageDelivered constructor breaks two harnesses' exhaustive outcomeStr matches; conductor verified the blast radius is exactly those two files and grants one renderer arm each, compile-only, no assertion changes",
+      "changes": [
+        {
+          "item": "P6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "OmpRpc.lean",
+            "lakefile.lean",
+            "tests/message",
+            "tests/wire/fixtures/unknown_frame.jsonl",
+            "tests/wire/WireCheck.lean",
+            "tests/wire/wire-contract.md",
+            "tests/engine/fixtures/turn_end.jsonl",
+            "tests/engine/engine-contract.md",
+            "tests/session/fixtures/turn_end.jsonl",
+            "tests/session/session-contract.md"
+          ],
+          "to": [
+            "OmpRpc/Message.lean",
+            "OmpRpc/Value.lean",
+            "OmpRpc/Wire.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "OmpRpc.lean",
+            "lakefile.lean",
+            "tests/message",
+            "tests/wire/fixtures/unknown_frame.jsonl",
+            "tests/wire/WireCheck.lean",
+            "tests/wire/wire-contract.md",
+            "tests/engine/fixtures/turn_end.jsonl",
+            "tests/engine/engine-contract.md",
+            "tests/engine/EngineCheck.lean",
+            "tests/session/fixtures/turn_end.jsonl",
+            "tests/session/session-contract.md",
+            "tests/session/SessionCheck.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -263,8 +312,10 @@ no further than the values it builds arguments from.
         "tests/wire/wire-contract.md",
         "tests/engine/fixtures/turn_end.jsonl",
         "tests/engine/engine-contract.md",
+        "tests/engine/EngineCheck.lean",
         "tests/session/fixtures/turn_end.jsonl",
-        "tests/session/session-contract.md"
+        "tests/session/session-contract.md",
+        "tests/session/SessionCheck.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
