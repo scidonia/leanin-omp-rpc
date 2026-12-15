@@ -669,6 +669,27 @@ no further than the values it builds arguments from.
       "commit": "feat: add the stdio REPL demo"
     },
     {
+      "id": "P19",
+      "title": "CI gate workflow",
+      "outcome": "A GitHub Actions workflow runs the repository gate on push and on pull requests: `tests/gate/run.sh` over every model-free check area, with the transport area's live-omp handshake (TX9) skipping gracefully when no `omp` binary is present, and the skip recorded honestly rather than silently green. CI performs no model calls and requires no omp installation.",
+      "dependsOn": [
+        "P16"
+      ],
+      "ownedPaths": [
+        ".github/workflows/",
+        "tests/transport/run.sh"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p19-ci-gate",
+      "evidence": [
+        "an observed workflow run on the pull request: gate green with the transport live check skipped for absence of omp, and the skip stated in the run output",
+        "the transport contract record states the skip condition as part of the check's environment contract, not a silent pass",
+        "the workflow file contains no secret-bearing steps and runs only the flake gate"
+      ],
+      "commit": "ci: run the repository gate on push and pull requests"
+    },
+    {
       "id": "P9",
       "title": "Transport child reaping",
       "outcome": "Every child the transport spawns is killed and awaited on every path — success and error — with kill and wait failures surfaced as typed errors rather than discarded, so releasing the loop never finds a live owned child and the gate passes deterministically across repeated runs.",
