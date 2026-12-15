@@ -9,6 +9,6 @@
    "dir": "../..",
    "copy": false,
    "configFile": "lakefile.lean"}],
- "name": "«converse-checks»",
+ "name": "«session-checks»",
  "lakeDir": ".lake",
  "fixedToolchain": false}

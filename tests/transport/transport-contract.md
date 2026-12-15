@@ -193,12 +193,12 @@ scenario's own section states its actor, boundary, given, when, and observable o
   session-area check does, and takes the fake-child binary path as its first argument and
   the `omp` path as its second.
 - **Scope fences:** the exact armed-budget value is not externally observable through
-  the public surface (Session.run's budget binding is pinned by SE4 at the driver
+  the public surface (Session.run's budget binding is pinned by SS19 at the driver
   level; the transport's budget-to-deadline mapping is pinned by TX7's timeout against
   a provably silent stream and TX8's armed success). Terminate-exactly-once and
   never-terminate-on-spawn-failure are not externally observable through `runSession`
   (the reaping is silent; the discipline is pinned structurally by the cleared child
-  handle and by the session area's SE2/SE4 hook-action logs). Partial-accept advance is
+  handle and by the session area's SS16/SS19 hook-action logs). Partial-accept advance is
   not deterministically forcible through the real pipe adapter — TX5's line-triggered
   child transitively proves whole-frame delivery (a truncated write deadlocks the
   exchange and fails the scenario); the zero-accept and over-report refusal branches of

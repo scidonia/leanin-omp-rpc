@@ -129,7 +129,7 @@ private def settledCount (events : List SessionEvent) : Nat :=
     | .settled => true
     | _ => false).length
 
-private def runCV1 : IO Nat := do
+private def runSS1 : IO Nat := do
   let commandFixture ← readText "command_set_label_1.jsonl"
   let labelParams : SetLabelParams := { entryId := "e1", label := some "bug" }
   let promptParams : PromptParams :=
@@ -168,8 +168,8 @@ private def runCV1 : IO Nat := do
         checkBool "submission queues no events" st3.events.isEmpty
           s!"events={eventsStr st3.events}" ]
   match result with
-  | .ok assertions => report "CV1" none assertions
-  | .error message => report "CV1" (some message) []
+  | .ok assertions => report "SS1" none assertions
+  | .error message => report "SS1" (some message) []
 
 private def cv2Core (abort2 getState3 steer1 : Frame) : Except String (List Assertion) := do
   let steerParams : SteerParams := { message := "go", images := none }
@@ -209,13 +209,13 @@ private def cv2Core (abort2 getState3 steer1 : Frame) : Except String (List Asse
         step3.state.engine.pendingCommands []
         (fun entries => reprStr entries) ]
 
-private def runCV2 : IO Nat := do
+private def runSS2 : IO Nat := do
   let abort2 ← loadFrame "response_abort_2.jsonl"
   let getState3 ← loadFrame "response_get_state_3.jsonl"
   let steer1 ← loadFrame "response_steer_1.jsonl"
   match cv2Core abort2 getState3 steer1 with
-  | .ok assertions => report "CV2" none assertions
-  | .error message => report "CV2" (some message) []
+  | .ok assertions => report "SS2" none assertions
+  | .error message => report "SS2" (some message) []
 
 private def cv3Core (abort1 : Frame) : Except String (List Assertion) := do
   let (_, st1) ← submitOk SessionDriverState.new .abort
@@ -234,11 +234,11 @@ private def cv3Core (abort1 : Frame) : Except String (List Assertion) := do
         [.completed "1" "abort" abort1, .staleCompletion "1" "abort" abort1]
         eventsStr ]
 
-private def runCV3 : IO Nat := do
+private def runSS3 : IO Nat := do
   let abort1 ← loadFrame "response_abort_1.jsonl"
   match cv3Core abort1 with
-  | .ok assertions => report "CV3" none assertions
-  | .error message => report "CV3" (some message) []
+  | .ok assertions => report "SS3" none assertions
+  | .error message => report "SS3" (some message) []
 
 private def cv4Core (failure abort2 : Frame) : Except String (List Assertion) := do
   let steerParams : SteerParams := { message := "go", images := none }
@@ -267,12 +267,12 @@ private def cv4Core (failure abort2 : Frame) : Except String (List Assertion) :=
          .completed "2" "abort" abort2]
         eventsStr ]
 
-private def runCV4 : IO Nat := do
+private def runSS4 : IO Nat := do
   let failure ← loadFrame "response_steer_failure_1.jsonl"
   let abort2 ← loadFrame "response_abort_2.jsonl"
   match cv4Core failure abort2 with
-  | .ok assertions => report "CV4" none assertions
-  | .error message => report "CV4" (some message) []
+  | .ok assertions => report "SS4" none assertions
+  | .error message => report "SS4" (some message) []
 
 private def cv5Core (ack promptResult : Frame) : Except String (List Assertion) := do
   let promptParams : PromptParams :=
@@ -304,12 +304,12 @@ private def cv5Core (ack promptResult : Frame) : Except String (List Assertion) 
           .staleCompletion "1" "prompt" promptResult ]
         eventsStr ]
 
-private def runCV5 : IO Nat := do
+private def runSS5 : IO Nat := do
   let ack ← loadFrame "response_prompt_ack_1.jsonl"
   let promptResult ← loadFrame "prompt_result_completed_1.jsonl"
   match cv5Core ack promptResult with
-  | .ok assertions => report "CV5" none assertions
-  | .error message => report "CV5" (some message) []
+  | .ok assertions => report "SS5" none assertions
+  | .error message => report "SS5" (some message) []
 
 private def frameType : Frame → String
   | .ready _ _ _ _ _ => "ready"
@@ -575,10 +575,10 @@ private partial def sweepSurface :
       let there ← sweepSurface rest
       pure (here ++ there)
 
-private def runCV6 : IO Nat :=
+private def runSS6 : IO Nat :=
   match sweepSurface surfacePairs with
-  | .ok assertions => report "CV6" none assertions
-  | .error message => report "CV6" (some message) []
+  | .ok assertions => report "SS6" none assertions
+  | .error message => report "SS6" (some message) []
 
 private def cv7Core (unknown99 noId abort1 : Frame) : Except String (List Assertion) := do
   let (_, st1) ← submitOk SessionDriverState.new .abort
@@ -606,13 +606,13 @@ private def cv7Core (unknown99 noId abort1 : Frame) : Except String (List Assert
           .completed "1" "abort" abort1 ]
         eventsStr ]
 
-private def runCV7 : IO Nat := do
+private def runSS7 : IO Nat := do
   let unknown99 ← loadFrame "response_unknown_99.jsonl"
   let noId ← loadFrame "response_noid_steer.jsonl"
   let abort1 ← loadFrame "response_abort_1.jsonl"
   match cv7Core unknown99 noId abort1 with
-  | .ok assertions => report "CV7" none assertions
-  | .error message => report "CV7" (some message) []
+  | .ok assertions => report "SS7" none assertions
+  | .error message => report "SS7" (some message) []
 
 private def cv8Core (failure getState2 : Frame) : Except String (List Assertion) := do
   let promptParams : PromptParams :=
@@ -646,12 +646,12 @@ private def cv8Core (failure getState2 : Frame) : Except String (List Assertion)
           && completedCount "2" nextStep.state.events == 1)
         (eventsStr nextStep.state.events) ]
 
-private def runCV8 : IO Nat := do
+private def runSS8 : IO Nat := do
   let failure ← loadFrame "response_prompt_failure_1.jsonl"
   let getState2 ← loadFrame "response_get_state_2.jsonl"
   match cv8Core failure getState2 with
-  | .ok assertions => report "CV8" none assertions
-  | .error message => report "CV8" (some message) []
+  | .ok assertions => report "SS8" none assertions
+  | .error message => report "SS8" (some message) []
 
 private def cv9Core (ack promptResult : Frame) : Except String (List Assertion) := do
   let params : AbortAndPromptParams := { message := "aap-msg", images := none }
@@ -682,12 +682,12 @@ private def cv9Core (ack promptResult : Frame) : Except String (List Assertion) 
           && promptCompletedCount "1" dupStep.state.events == 1)
         (eventsStr dupStep.state.events) ]
 
-private def runCV9 : IO Nat := do
+private def runSS9 : IO Nat := do
   let ack ← loadFrame "response_abort_and_prompt_1.jsonl"
   let promptResult ← loadFrame "prompt_result_aap_1.jsonl"
   match cv9Core ack promptResult with
-  | .ok assertions => report "CV9" none assertions
-  | .error message => report "CV9" (some message) []
+  | .ok assertions => report "SS9" none assertions
+  | .error message => report "SS9" (some message) []
 
 private def cv10Core (ready getState2 : Frame) : Except String (List Assertion) := do
   let fresh := SessionDriverState.new
@@ -714,12 +714,12 @@ private def cv10Core (ready getState2 : Frame) : Except String (List Assertion) 
       checkEq "get_state completes after refusal"
         responseStep.events [.completed "2" "get_state" getState2] eventsStr ]
 
-private def runCV10 : IO Nat := do
+private def runSS10 : IO Nat := do
   let ready ← loadFrame "ready_v2_capability.jsonl"
   let getState2 ← loadFrame "response_get_state_2.jsonl"
   match cv10Core ready getState2 with
-  | .ok assertions => report "CV10" none assertions
-  | .error message => report "CV10" (some message) []
+  | .ok assertions => report "SS10" none assertions
+  | .error message => report "SS10" (some message) []
 
 private inductive ScriptEntry where
   | spawn (result : Except String Unit)
@@ -869,7 +869,7 @@ private def pumpStr : SessionPump → String
 private def stateBrief (state : SessionDriverState) : String :=
   s!"stretchOpen={state.stretchOpen} tornDown={state.tornDown} settled={state.engine.settled} nextId={state.engine.nextId} pending={reprStr state.engine.pendingCommands} events={eventsStr state.events} parseErrors={reprStr state.parseErrors}"
 
-private def converseResultStr (result : Except SessionError SessionDriverState) : String :=
+private def sessionResultStr (result : Except SessionError SessionDriverState) : String :=
   match result with
   | .error err => s!"error({reprStr err})"
   | .ok state => s!"ok({stateBrief state})"
@@ -895,7 +895,7 @@ private def mergeSetupErrors (states : List ScriptState) : Option String :=
       | none => st.setupError)
     none
 
-private def runCV11 : IO Nat := do
+private def runSS11 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -932,10 +932,10 @@ private def runCV11 : IO Nat := do
             eventsStr,
           checkEq "handshake records no parse errors" state.parseErrors
             ([] : List WireError) (fun errs => reprStr errs) ]
-  report "CV11" st.setupError
+  report "SS11" st.setupError
     (resultAssertions ++ [checkEq "action log" st.log expectedLog actionsStr])
 
-private def runCV12 : IO Nat := do
+private def runSS12 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1030,9 +1030,9 @@ private def runCV12 : IO Nat := do
                         .readLine none ]
                       actionsStr ]
   let (assertions, st) := runScript program script
-  report "CV12" st.setupError assertions
+  report "SS12" st.setupError assertions
 
-private def runCV13 : IO Nat := do
+private def runSS13 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1118,9 +1118,9 @@ private def runCV13 : IO Nat := do
                         .readLine none ]
                       actionsStr ]
   let (assertions, st) := runScript program script
-  report "CV13" st.setupError assertions
+  report "SS13" st.setupError assertions
 
-private def runCV14 : IO Nat := do
+private def runSS14 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
@@ -1213,9 +1213,9 @@ private def runCV14 : IO Nat := do
                           .readLine none ]
                         actionsStr ]
   let (assertions, st) := runScript program script
-  report "CV14" st.setupError assertions
+  report "SS14" st.setupError assertions
 
-private def runCV15 : IO Nat := do
+private def runSS15 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let malformedBytes ← readBytes "malformed.jsonl"
@@ -1297,9 +1297,9 @@ private def runCV15 : IO Nat := do
                       .readLine none ]
                     actionsStr ]
   let (assertions, st) := runScript program script
-  report "CV15" st.setupError assertions
+  report "SS15" st.setupError assertions
 
-private def runCV16 : IO Nat := do
+private def runSS16 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let readyFrame ← loadFrame "ready_v2_capability.jsonl"
   let negotiateBytes := writeBytes (.negotiate_protocol (some "1")
@@ -1374,10 +1374,10 @@ private def runCV16 : IO Nat := do
     | _ => false
   let assertions : List Assertion :=
     [ checkBool "spawn failure surfaces spawnFailed" spawnFailureOk
-        (converseResultStr r1),
+        (sessionResultStr r1),
       checkEq "spawn failure action log" st1.log [.spawn] actionsStr,
       checkBool "handshake write failure surfaces writeFailed" writeFailureOk
-        (converseResultStr r2),
+        (sessionResultStr r2),
       checkEq "handshake write failure action log" st2.log
         [.spawn, .readLine none, .write negotiateBytes] actionsStr,
       checkBool "pump read failure surfaces readFailed" readFailureOk
@@ -1392,17 +1392,17 @@ private def runCV16 : IO Nat := do
         (pumpResultStr r6),
       checkEq "pump engine refusal action log" st6.log [.readLine none] actionsStr,
       checkBool "send write failure surfaces writeFailed" sendWriteFailureOk
-        (converseResultStr r7),
+        (sessionResultStr r7),
       checkEq "send write failure action log" st7.log
         [.write getStateBytes] actionsStr,
       checkBool "pump reply write failure surfaces writeFailed" pumpWriteFailureOk
         (pumpResultStr r8),
       checkEq "pump reply write failure action log" st8.log
         [.readLine none, .write negotiateBytes] actionsStr ]
-  report "CV16" (mergeSetupErrors [st1, st2, st3, st4, st5, st6, st7, st8])
+  report "SS16" (mergeSetupErrors [st1, st2, st3, st4, st5, st6, st7, st8])
     assertions
 
-private def runCV17 : IO Nat := do
+private def runSS17 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1435,7 +1435,7 @@ private def runCV17 : IO Nat := do
               | _ => false
             pure
               [ checkBool "teardown with open stretch refuses typed"
-                  refusedTyped (converseResultStr (.error err)),
+                  refusedTyped (sessionResultStr (.error err)),
                 checkEq "refusal performs no hook calls" after.log before.log actionsStr,
                 checkEq "refusal action log has no closeStdin or terminate"
                   after.log expectedLog actionsStr,
@@ -1456,9 +1456,9 @@ private def runCV17 : IO Nat := do
             pure [checkBool "teardown with open stretch must refuse" false
               "got ok state"]
   let (assertions, st) := runScript program script
-  report "CV17" st.setupError assertions
+  report "SS17" st.setupError assertions
 
-private def runCV18 : IO Nat := do
+private def runSS18 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1556,17 +1556,17 @@ private def runCV18 : IO Nat := do
                     checkEq "terminate called exactly once" (terminateCount current.log) 1
                       toString,
                     checkBool "second teardown refused typed with no hook call"
-                      secondRefused (converseResultStr secondResult),
+                      secondRefused (sessionResultStr secondResult),
                     checkBool "submit after teardown refused typed" submitRefused
                       "expected error(submissionAfterTeardown)",
                     checkBool "send after teardown refused typed" sendRefused
-                      (converseResultStr sendResult),
+                      (sessionResultStr sendResult),
                     checkEq "action log unchanged by refusals"
                       current.log expectedLog actionsStr ]
   let (assertions, st) := runScript program script
-  report "CV18" st.setupError assertions
+  report "SS18" st.setupError assertions
 
-private def runCV19 : IO Nat := do
+private def runSS19 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
@@ -1613,7 +1613,7 @@ private def runCV19 : IO Nat := do
                   | _ => false
                 pure
                   [ checkBool "armed drain timeout surfaces typed"
-                      timedOutTyped (converseResultStr (.error err)),
+                      timedOutTyped (sessionResultStr (.error err)),
                     checkEq "timeout action log closes stdin, drains armed, terminates"
                       current.log expectedLog actionsStr,
                     checkEq "terminate called exactly once on timeout"
@@ -1624,9 +1624,9 @@ private def runCV19 : IO Nat := do
             | .ok _ =>
                 pure [checkBool "drain timeout must fail" false "got ok state"]
   let (assertions, st) := runScript program script
-  report "CV19" st.setupError assertions
+  report "SS19" st.setupError assertions
 
-private def runCV20 : IO Nat := do
+private def runSS20 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let readyFrame ← loadFrame "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
@@ -1651,7 +1651,7 @@ private def runCV20 : IO Nat := do
             | .readFailed "read broke" => true
             | _ => false
           pure [checkBool "drain read failure surfaces readFailed" readFailedOk
-            (converseResultStr (.error err))]
+            (sessionResultStr (.error err))]
       | .ok _ =>
           pure [checkBool "drain read failure must fail" false "got ok state"]
   let (assertionsA, stA) := runScript programA scriptA
@@ -1669,7 +1669,7 @@ private def runCV20 : IO Nat := do
           | .writeFailed "reply write failed" => true
           | _ => false
         pure [checkBool "drain reply write failure surfaces writeFailed" writeFailedOk
-          (converseResultStr (.error err))]
+          (sessionResultStr (.error err))]
     | .ok _ =>
         pure [checkBool "drain reply write failure must fail" false "got ok state"]
   let (assertionsB, stB) := runScript programB scriptB
@@ -1690,7 +1690,7 @@ private def runCV20 : IO Nat := do
           | .engineFailed .duplicateReady => true
           | _ => false
         pure [checkBool "drain engine refusal surfaces engineFailed"
-          engineFailedOk (converseResultStr (.error err))]
+          engineFailedOk (sessionResultStr (.error err))]
     | .ok _ =>
         pure [checkBool "drain engine refusal must fail" false "got ok state"]
   let (assertionsC, stC) := runScript programC scriptC
@@ -1712,7 +1712,7 @@ private def runCV20 : IO Nat := do
     [ .closeStdin,
       .readLine (some budget),
       .terminate ]
-  report "CV20" (mergeSetupErrors [stA, stB, stC])
+  report "SS20" (mergeSetupErrors [stA, stB, stC])
     (assertionsA ++ assertionsB ++ assertionsC ++
       [ checkEq "fatal drain read action log" stA.log logA actionsStr,
         checkEq "fatal drain write action log" stB.log logB actionsStr,
@@ -1721,7 +1721,7 @@ private def runCV20 : IO Nat := do
         checkEq "terminate once on write failure" (terminateCount stB.log) 1 toString,
         checkEq "terminate once on engine failure" (terminateCount stC.log) 1 toString ])
 
-private def runCV21 : IO Nat := do
+private def runSS21 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1773,7 +1773,7 @@ private def runCV21 : IO Nat := do
               | _ => false
             pure
               [ checkBool "mid teardown with open stretch refuses typed"
-                  midRefused (converseResultStr midResult),
+                  midRefused (sessionResultStr midResult),
                 checkEq "mid refusal performs no hook calls"
                   after.log before.log actionsStr,
                 checkEq "mid refusal closeStdin count"
@@ -1806,9 +1806,9 @@ private def runCV21 : IO Nat := do
                 checkBool "post-teardown submit refused typed" postSubmitRefused
                   "expected error(submissionAfterTeardown)" ]
   let (assertions, st) := runScript program script
-  report "CV21" st.setupError assertions
+  report "SS21" st.setupError assertions
 
-private def runCV22 : IO Nat := do
+private def runSS22 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -1896,7 +1896,7 @@ private def runCV22 : IO Nat := do
                           (s3.stretchOpen && s3.stretchOpeners == ["2"])
                           s!"stretchOpen={s3.stretchOpen} openers={reprStr s3.stretchOpeners}",
                         checkBool "teardown refuses while A is outstanding"
-                          firstRefused (converseResultStr firstTeardown),
+                          firstRefused (sessionResultStr firstTeardown),
                         checkEq "first refusal performs no hook calls"
                           afterFirst.log beforeFirst.log actionsStr,
                         checkBool "steer leaves stretch untouched"
@@ -1912,7 +1912,7 @@ private def runCV22 : IO Nat := do
                           (s5.stretchOpen && s5.stretchOpeners == ["2"])
                           s!"stretchOpen={s5.stretchOpen} openers={reprStr s5.stretchOpeners}",
                         checkBool "teardown refuses after non-opener failure"
-                          secondRefused (converseResultStr secondTeardown),
+                          secondRefused (sessionResultStr secondTeardown),
                         checkEq "second refusal performs no hook calls"
                           afterSecond.log beforeSecond.log actionsStr,
                         checkEq "prompt A failure surfaces promptNotAccepted only"
@@ -1942,9 +1942,9 @@ private def runCV22 : IO Nat := do
                         checkEq "terminate called once"
                           (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV22" st.setupError assertions
+  report "SS22" st.setupError assertions
 
-private def runCV23 : IO Nat := do
+private def runSS23 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -2091,9 +2091,9 @@ private def runCV23 : IO Nat := do
                             checkEq "terminate called once"
                               (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV23" st.setupError assertions
+  report "SS23" st.setupError assertions
 
-private def runCV24 : IO Nat := do
+private def runSS24 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -2214,9 +2214,9 @@ private def runCV24 : IO Nat := do
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV24" st.setupError assertions
+  report "SS24" st.setupError assertions
 
-private def runCV25 : IO Nat := do
+private def runSS25 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -2336,9 +2336,9 @@ private def runCV25 : IO Nat := do
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV25" st.setupError assertions
+  report "SS25" st.setupError assertions
 
-private def runCV26 : IO Nat := do
+private def runSS26 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -2462,9 +2462,9 @@ private def runCV26 : IO Nat := do
                             checkEq "terminate called once"
                               (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV26" st.setupError assertions
+  report "SS26" st.setupError assertions
 
-private def runCV27 : IO Nat := do
+private def runSS27 : IO Nat := do
   let readyBytes ← readBytes "ready_v2_capability.jsonl"
   let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
@@ -2609,42 +2609,42 @@ private def runCV27 : IO Nat := do
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
   let (assertions, st) := runScript program script
-  report "CV27" st.setupError assertions
+  report "SS27" st.setupError assertions
 
 private def run : IO UInt32 := do
   let mut failures := 0
-  failures := failures + (← runCV1)
-  failures := failures + (← runCV2)
-  failures := failures + (← runCV3)
-  failures := failures + (← runCV4)
-  failures := failures + (← runCV5)
-  failures := failures + (← runCV6)
-  failures := failures + (← runCV7)
-  failures := failures + (← runCV8)
-  failures := failures + (← runCV9)
-  failures := failures + (← runCV10)
-  failures := failures + (← runCV11)
-  failures := failures + (← runCV12)
-  failures := failures + (← runCV13)
-  failures := failures + (← runCV14)
-  failures := failures + (← runCV15)
-  failures := failures + (← runCV16)
-  failures := failures + (← runCV17)
-  failures := failures + (← runCV18)
-  failures := failures + (← runCV19)
-  failures := failures + (← runCV20)
-  failures := failures + (← runCV21)
-  failures := failures + (← runCV22)
-  failures := failures + (← runCV23)
-  failures := failures + (← runCV24)
-  failures := failures + (← runCV25)
-  failures := failures + (← runCV26)
-  failures := failures + (← runCV27)
+  failures := failures + (← runSS1)
+  failures := failures + (← runSS2)
+  failures := failures + (← runSS3)
+  failures := failures + (← runSS4)
+  failures := failures + (← runSS5)
+  failures := failures + (← runSS6)
+  failures := failures + (← runSS7)
+  failures := failures + (← runSS8)
+  failures := failures + (← runSS9)
+  failures := failures + (← runSS10)
+  failures := failures + (← runSS11)
+  failures := failures + (← runSS12)
+  failures := failures + (← runSS13)
+  failures := failures + (← runSS14)
+  failures := failures + (← runSS15)
+  failures := failures + (← runSS16)
+  failures := failures + (← runSS17)
+  failures := failures + (← runSS18)
+  failures := failures + (← runSS19)
+  failures := failures + (← runSS20)
+  failures := failures + (← runSS21)
+  failures := failures + (← runSS22)
+  failures := failures + (← runSS23)
+  failures := failures + (← runSS24)
+  failures := failures + (← runSS25)
+  failures := failures + (← runSS26)
+  failures := failures + (← runSS27)
   if failures == 0 then
-    IO.println "converse checks: all passed"
+    IO.println "session checks: all passed"
     pure 0
   else
-    IO.println s!"converse checks: {failures} failure(s)"
+    IO.println s!"session checks: {failures} failure(s)"
     pure 1
 
 def main : IO UInt32 := run

@@ -1,23 +1,23 @@
-# Converse behavior checks
+# Session behavior checks
 
-The behavior checks under `tests/converse/` drive the public entry points of
-`OmpRpc.Converse` — the pure `Converse.submit` and `Converse.step` core, the hook-driven
-`Converse.handshake`, `Converse.send`, and `Converse.pump` driver, and the
-precondition-guarded `Converse.teardown` — over deterministic scripted frames and
+The behavior checks under `tests/session/` drive the public entry points of
+`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the hook-driven
+`Session.handshake`, `Session.send`, and `Session.pump` driver, and the
+precondition-guarded `Session.teardown` — over deterministic scripted frames and
 hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
 process, and use no callbacks — observations are the typed event lists and recorded
-hook-action logs the entry points return. `tests/converse/run.sh` builds the library and
+hook-action logs the entry points return. `tests/session/run.sh` builds the library and
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries five record sections — the pure submission/correlation core (CV1–CV10), the
-hook-driven driver (CV11–CV16), teardown with stretch-failure bookkeeping (CV17–CV22),
-abort and cancellation semantics (CV23–CV26), and cross-submit settlement (CV27). The
-scenarios CV1–CV27 and fixtures
+carries five record sections — the pure submission/correlation core (SS1–SS10), the
+hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
+abort and cancellation semantics (SS23–SS26), and cross-submit settlement (SS27). The
+scenarios SS1–SS27 and fixtures
 below are the pinned contract surface; the observed red and green results against each
 base are run records, not recorded here.
 
-## Decision record (shared by CV1–CV10; each scenario's section states its given, when, then, and why)
+## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
 - **Reachability: `new surface`.** Base observation at revision
   `7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297` (the base revision the check area was
@@ -45,14 +45,14 @@ base are run records, not recorded here.
   stale event asserted for the duplicate; every event-list assertion binds the
   correlation id, the command name, and the full frame together, so a token-preserving
   near-miss (same id, wrong command; same command, wrong id) fails.
-- **Repository paths:** subject `OmpRpc/Converse.lean` and the one `OmpRpc.lean` facade
-  line; check source `tests/converse/ConverseCheck.lean`; scenario record
-  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (39
-  hand-written sanitized JSONL files); runner `tests/converse/run.sh`; package files
-  `tests/converse/lakefile.lean`, `tests/converse/lean-toolchain`,
-  `tests/converse/lake-manifest.json`.
-- **Focused command (runs CV1–CV10 in one suite):** `nix develop "path:$PWD" -c
-  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Repository paths:** subject `OmpRpc/Session.lean` and the one `OmpRpc.lean` facade
+  line; check source `tests/session/SessionCheck.lean`; scenario record
+  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (39
+  hand-written sanitized JSONL files); runner `tests/session/run.sh`; package files
+  `tests/session/lakefile.lean`, `tests/session/lean-toolchain`,
+  `tests/session/lake-manifest.json`.
+- **Focused command (runs SS1–SS10 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 - **Design decisions pinned here:** one terminal failure observation per correlation id
   — a failed response under a prompt-like command (`prompt` or `abort_and_prompt`)
   surfaces as `promptNotAccepted` only (no generic `failed` event); `failed` is the
@@ -62,21 +62,21 @@ base are run records, not recorded here.
   owns the prompt table and the bash capability withholding; every other command renders
   from its public `Frame` constructor with the id from `EngineState.nextId`.
   `abort_and_prompt` additionally registers in the pending-prompt table so its terminal
-  `prompt_result` correlates. `negotiate_protocol` is excluded from `ConverseRequest`:
+  `prompt_result` correlates. `negotiate_protocol` is excluded from `SessionRequest`:
   the handshake owns it as an engine reply. `abort_retry` is in the surface under the
   full-tier-1 command mandate.
-- **Scope fences (updated as the record grew):** every `ConverseError` constructor is now
-  pinned — hook failures and EOF by CV16, engine refusals by CV10/CV16/CV20, the
-  teardown refusals and the drain deadline by CV17–CV20. The follow-up settlement fence
+- **Scope fences (updated as the record grew):** every `SessionError` constructor is now
+  pinned — hook failures and EOF by SS16, engine refusals by SS10/SS16/SS20, the
+  teardown refusals and the drain deadline by SS17–SS20. The follow-up settlement fence
   from the driver record is resolved by the observed ruling in the teardown record
   below: the first settle is
-  the final settle, and CV18 pins the drain delivering the queued follow-up's response.
-  Remaining fences: engine internals stay pinned by EN1–EN18 and M5–M6, the session
-  driver by SE1–SE5; nothing here re-pins them.
+  the final settle, and SS18 pins the drain delivering the queued follow-up's response.
+  Remaining fences: engine internals stay pinned by EN1–EN18 and M5–M6; nothing here
+  re-pins them.
 
-## Decision record — hook-driven driver (shared by CV11–CV16)
+## Decision record — hook-driven driver (shared by SS11–SS16)
 
-- **Reachability: `new surface` for each of CV11–CV16.** Base observation at revision
+- **Reachability: `new surface` for each of SS11–SS16.** Base observation at revision
   `716fe35` (the revision before the driver was introduced — the commit that landed the
   pure core; extracted with
   `git archive 716fe35 | tar -x -C <fresh temporary directory outside the repository>`):
@@ -99,7 +99,7 @@ base are run records, not recorded here.
 - **Mock shape (extends the pure-core mock):** the scripted pure monad (`ScriptM`) over a
   queue of scripted hook results and a recorded action log; an exhausted script is a
   loud setup failure. The log records spawn, every write with its exact bytes, and
-  every read with its armed budget (always `none` in CV11–CV16). The closeStdin and
+  every read with its armed budget (always `none` in SS11–SS16). The closeStdin and
   terminate hooks are unscripted stubs — unpinned until the teardown scenarios landed.
   No real child, network,
   model, clock, or callback.
@@ -112,14 +112,14 @@ base are run records, not recorded here.
   bookkeeping to the stage that caused it; exactly-once asserts by counted predicates
   (`settledCount`, `completedCount`, `promptCompletedCount`) across the accumulated
   queue.
-- **Repository paths:** subject `OmpRpc/Converse.lean` (the driver section); check
+- **Repository paths:** subject `OmpRpc/Session.lean` (the driver section); check
   source, record, fixtures, runner, and package files as the first record section lists;
   8 new
   fixtures.
-- **Focused command (runs CV1–CV16 in one suite):** `nix develop "path:$PWD" -c
-  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Focused command (runs SS1–SS16 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 
-## Decision record — teardown and stretch-failure bookkeeping (shared by CV17–CV22)
+## Decision record — teardown and stretch-failure bookkeeping (shared by SS17–SS22)
 
 - **Settlement ruling (observed basis):** a reported live-omp capture (omp v19.6.1, no
   model call) shows that with a follow-up queued mid-run, omp emits exactly one
@@ -130,8 +130,8 @@ base are run records, not recorded here.
   the first settle is correct — that settle IS the final settle under omp deferred
   settlement; no re-arm on follow_up; teardown at settle cannot interrupt queued work,
   because the drain after closeStdin delivers the queued follow-up's response (pinned by
-  CV18).
-- **Reachability: `new surface` for CV17–CV20; `red` for CV21–CV22.** For CV17–CV20,
+  SS18).
+- **Reachability: `new surface` for SS17–SS20; `red` for SS21–SS22.** For SS17–SS20,
   base observation at revision
   `7aebba1` (the revision before teardown was introduced — the commit that landed the
   hook-driven driver; extracted with
@@ -158,9 +158,9 @@ base are run records, not recorded here.
   `Converse.handshake`, `Converse.send`, and `Converse.pump` in `OmpRpc/Converse.lean`
   at that revision, cited by symbol (the driver surface as it stood). No
   cut is constructed: the contract runs green against the current tree bytes.
-  For CV21–CV22 the classification is `red`, reproducing an existing defect. The
+  For SS21–SS22 the classification is `red`, reproducing an existing defect. The
   nominated base is the commit that landed teardown without the stretch-failure rule
-  (`fe4f949`) — the defect state — not `7aebba1`, where CV21/CV22 cannot run because
+  (`fe4f949`) — the defect state — not `7aebba1`, where SS21/SS22 cannot run because
   teardown does not exist there. At that revision code inspection verified the defect:
   the
   `promptNotAccepted` path produces its event without touching the stretch bookkeeping,
@@ -169,15 +169,15 @@ base are run records, not recorded here.
   rejected can never settle and can never be torn down, conflicting with the outcome's
   "per-command typed failures leave the session reusable" and "teardown waits for the
   final settle". The red is reconstructed with `git archive fe4f949 |
-  tar -x -C <fresh temporary directory outside the repository>` and expects CV21/CV22 to
+  tar -x -C <fresh temporary directory outside the repository>` and expects SS21/SS22 to
   fail at their own `Then` — the teardown-succeeds assertions — then runs green on the
   corrected tree.
   Base-compatible port (prerequisite-blocked resolution): the verbatim port does not
   compile at the defect-state base because `ConverseState.stretchOpeners` is introduced
   by the correction itself, so the red runs on a base-compatible port of fe4f949 that
   omits
-  exactly the `stretchOpeners` conjuncts and their diagnostic renderers — CV21's
-  post-failure conjunct reduces to `!stretchOpen`; CV22's stage conjuncts reduce to
+  exactly the `stretchOpeners` conjuncts and their diagnostic renderers — SS21's
+  post-failure conjunct reduces to `!stretchOpen`; SS22's stage conjuncts reduce to
   `stretchOpen` alone at the B-rejection, steer-failure, and pre-close stages, and to
   `!stretchOpen` after A's rejection. Every other assertion remains and is load-bearing
   for the red: the mid-script `.error .teardownWithOpenStretch` refusals with zero-hook
@@ -201,14 +201,14 @@ base are run records, not recorded here.
   drain action log — closeStdin once, armed reads at `some budget` in order, terminate
   exactly once — beside the drained state's events, parse errors, and `tornDown` flag;
   the post-teardown refusals assert with the action log unchanged by them.
-- **Repository paths:** subject `OmpRpc/Converse.lean` (the teardown and stretch-failure
+- **Repository paths:** subject `OmpRpc/Session.lean` (the teardown and stretch-failure
   sections); check   source, record, fixtures, runner, and package files as the first record section
-  lists; three fixtures added for CV21/CV22 (26 total).
-- **Focused command (runs CV1–CV22 in one suite):** `nix develop "path:$PWD" -c
-  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+  lists; three fixtures added for SS21/SS22 (26 total).
+- **Focused command (runs SS1–SS22 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 - **Stretch-failure rule:** a settlement
   stretch exists to keep the session open while submitted work can still produce
-  settlement. `ConverseState.stretchOpeners` records the correlation ids of
+  settlement. `SessionDriverState.stretchOpeners` records the correlation ids of
   stretch-opening submissions (`prompt`, `abort_and_prompt`) outstanding in the current
   stretch; a second prompt submitted under an open stretch is additional settleable
   work, not a re-arm. When the failure path emits `promptNotAccepted` for an id in that
@@ -220,9 +220,9 @@ base are run records, not recorded here.
   teardown gates are unchanged — the open stretch remains the only gate, and the rule
   makes the gate honest for a session whose only prompt was rejected.
 
-## Decision record — abort and cancellation semantics (shared by CV23–CV26)
+## Decision record — abort and cancellation semantics (shared by SS23–SS26)
 
-- **Ruling (pinned by CV23/CV26, stated in the module documentation):** an abort
+- **Ruling (pinned by SS23/SS26, stated in the module documentation):** an abort
   command's own response completes that submission once under its correlation id and is
   not a settlement event; it never closes a stretch. A stretch closes only on the
   settlement observation — a `prompt_result` with status aborted and
@@ -236,7 +236,7 @@ base are run records, not recorded here.
   live-omp capture (omp v19.6.1, no model call) shows omp defers settlement until queued
   work drains, and the stretch principle — it tracks work that can still produce
   settlement.
-- **Reachability: `red` for each of CV23–CV26, produced by a named staged cut.** The
+- **Reachability: `red` for each of SS23–SS26, produced by a named staged cut.** The
   pinned behavior exists at the nominated base — the change this record accompanies is
   documentation, not
   logic — so these scenarios pin it for the first time, and a verbatim base run passes.
@@ -245,21 +245,21 @@ base are run records, not recorded here.
   before this record landed — the commit carrying the stretch-failure rule; extracted
   with `git archive 9377e38 | tar -x -C <fresh temporary directory outside the
   repository>`):
-  - CV23's cut: an `abort` response closes the stretch in the response-mapping arm.
+  - SS23's cut: an `abort` response closes the stretch in the response-mapping arm.
     Fails at "abort response leaves the stretch open pending settlement". Its isolated
-    run also fails CV26, which asserts the same behavior from the deferred-settlement
-    order — a corroborating co-failure under the condition above, with CV1–CV22 all
+    run also fails SS26, which asserts the same behavior from the deferred-settlement
+    order — a corroborating co-failure under the condition above, with SS1–SS22 all
     unchanged.
-  - CV24's cut: `bash` responses emit no completion event. Fails at "cancelled bash
+  - SS24's cut: `bash` responses emit no completion event. Fails at "cancelled bash
     response completes bash once".
-  - CV25's cut: duplicate terminators for `abort_and_restore_queue`,
+  - SS25's cut: duplicate terminators for `abort_and_restore_queue`,
     `abort_and_deliver_queue`, and `cancel_subagent` emit a second completion instead of
     the stale observation. Fails at "duplicate restore response surfaces stale".
-  - CV26's cut: a `promptCompleted` with status `aborted` closes the stretch regardless
+  - SS26's cut: a `promptCompleted` with status `aborted` closes the stretch regardless
     of the settlement flag. Fails at "deferred settlement keeps the stretch open".
   Each cut is checked against the staged-cut conditions in the same isolated run: it
   has a caller on the boundary path the scenario drives, it is deterministic, and
-  running the full converse suite under the cut leaves every previously pinned
+  running the full session suite under the cut leaves every previously pinned
   scenario's outcome unchanged. A sibling scenario from the same record section may
   fail under the same cut when it asserts the very behavior the cut disables — that
   co-failure is corroborating, not contaminating: two witnesses of one behavior both
@@ -276,23 +276,23 @@ base are run records, not recorded here.
   stays open and teardown keeps refusing — the library ships no reconnect/resume, the
   child is gone, and closing automatically would decide policy; the caller inspects the
   typed state and starts from a fresh state over a new child.
-- **Repository paths:** subject `OmpRpc/Converse.lean` (the module documentation of the
+- **Repository paths:** subject `OmpRpc/Session.lean` (the module documentation of the
   abort ruling; the production change is documentation only); check source, record,
   fixtures, runner,
   and package files as the first record section lists; twelve fixtures added (38 total).
-- **Focused command (runs CV1–CV26 in one suite):** `nix develop "path:$PWD" -c
-  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Focused command (runs SS1–SS26 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 
-## Decision record — cross-submit settlement (CV27)
+## Decision record — cross-submit settlement (SS27)
 
 - **Ruling (what the fix implements):** a bare `session_settled` frame produces no
   outcome while any prompt is still `awaitingResult` in `engine.pendingPrompts` — the
   awaiting-gate. The frame is the deferred echo of a settlement already observed, and
   the re-armed stretch closes only on its own opener's terminal outcome. Once no prompt
-  is awaiting, a bare `session_settled` settles as before (CV26's deferred shape stays
+  is awaiting, a bare `session_settled` settles as before (SS26's deferred shape stays
   green because its opener has already completed when its bare frame arrives); the
-  correlated `prompt_result` settle path is untouched (CV14's second settle). The gate
-  is silent: no new `EngineOutcome`, `ConverseEvent`, or `ConverseError` constructor is
+  correlated `prompt_result` settle path is untouched (SS14's second settle). The gate
+  is silent: no new `EngineOutcome`, `SessionEvent`, or `SessionError` constructor is
   added, matching the engine's existing already-settled path.
 - **Reachability: `red`.** Base observation at revision
   `5a3e1975dae0a05dfb4ca59d35a127f2ebd1370e` (the item base, clean HEAD): the boundary
@@ -301,7 +301,7 @@ base are run records, not recorded here.
   settle re-fires at `OmpRpc/Engine.lean:267-274`/`:362`, and `foldOutcome` closes the
   open stretch at `OmpRpc/Converse.lean:516-524`. The pinned contracts cover the twin
   only before any next submit; the cross-submit ordering is unpinned there.
-  Affirmative control in the same suite: CV26 is green at that revision — the same
+  Affirmative control in the same suite: SS26 is green at that revision — the same
   fixture frame driven by the same harness closes a first-settlement stretch — showing
   the detector reaches the boundary. Expected failure: the twin-stage assertions —
   events `[]`, `stretchOpen` true, `settledCount` still 1 — fail at the base, where the
@@ -325,11 +325,11 @@ base are run records, not recorded here.
   session-wide counted exactly-once predicates; the final teardown asserts the exact
   action log with closeStdin and terminate exactly once.
 - **Repository paths:** subject `OmpRpc/Engine.lean` (the awaiting-gate at the
-  bare-frame intake site and docstrings) and `OmpRpc/Converse.lean` (docstrings only);
+  bare-frame intake site and docstrings) and `OmpRpc/Session.lean` (docstrings only);
   check source, record, fixtures, runner, and package files as the first record section
   lists; one fixture added (39 total).
-- **Focused command (runs CV1–CV27 in one suite):** `nix develop "path:$PWD" -c
-  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Focused command (runs SS1–SS27 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 
 ## Fixtures (exact bytes)
 
@@ -408,14 +408,14 @@ base are run records, not recorded here.
 The area owns its own copies of every fixture it uses (self-contained check areas per
 AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-area twin.
 
-### CV1 — Submission renders expected frames, registers correlation, queues no events
+### SS1 — Submission renders expected frames, registers correlation, queues no events
 
-- **Actor:** a converse caller driving `Converse.submit` from `converse_check` over
+- **Actor:** a session caller driving `Session.submit` from `session_check` over
   deterministic scripted frames.
-- **Boundary:** `Converse.submit` on the public pure core surface of `OmpRpc.Converse`;
+- **Boundary:** `Session.submit` on the public pure core surface of `OmpRpc.Session`;
   the returned frame, next state (engine tables, registry, event queue) are the external
   boundary the scenario observes.
-- **Given:** fresh `ConverseState.new`; params `set_label { entryId := "e1", label :=
+- **Given:** fresh `SessionDriverState.new`; params `set_label { entryId := "e1", label :=
   some "bug" }`, `prompt { message := "hello", images := none, streamingBehavior := none
   }`, `bash { command := "ls", excludeFromContext := some true }`.
 - **When:** three sequential `submit` calls: `.set_label`, `.prompt`, `.bash`.
@@ -432,9 +432,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   sequence, every command registered in both the engine's pending-command table and the
   driver registry, and no event until a frame is stepped.
 
-### CV2 — Out-of-order responses correlate to their own submissions exactly once
+### SS2 — Out-of-order responses correlate to their own submissions exactly once
 
-- **Actor / boundary:** as CV1, with `Converse.step` consuming the responses.
+- **Actor / boundary:** as SS1, with `Session.step` consuming the responses.
 - **Given:** fresh state; `.steer`, `.abort`, `.get_state` submitted in that order (ids
   1, 2, 3); response frames arrive in the order 2 (`response_abort_2`), 3
   (`response_get_state_3`), 1 (`response_steer_1`).
@@ -449,9 +449,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   completion arrives last yet binds to id 1 and the steer record, never to another
   command's response.
 
-### CV3 — Duplicate terminator surfaces stale, never a second success
+### SS3 — Duplicate terminator surfaces stale, never a second success
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.abort` submitted (id 1); the same `response_abort_1` frame
   stepped twice.
 - **When:** two `step` calls with the identical frame.
@@ -462,9 +462,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** exactly-once completion holds under a repeated terminator: the duplicate is
   an observation, never a second completion.
 
-### CV4 — Per-command failure surfaces typed for its own command, session reusable
+### SS4 — Per-command failure surfaces typed for its own command, session reusable
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.steer` submitted (id 1); `response_steer_failure_1` (success
   false, error "busy", code "session_busy") stepped; then `.abort` submitted (id 2) and
   `response_abort_2` stepped.
@@ -478,9 +478,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** a typed failure class leaves the session state open: the next command mints
   a fresh id, correlates, and completes exactly once.
 
-### CV5 — Prompt completes once across response and prompt_result
+### SS5 — Prompt completes once across response and prompt_result
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.prompt` submitted (id 1); `response_prompt_ack_1` (success,
   `agentInvoked: true`) stepped; `prompt_result_completed_1` stepped; the same
   `prompt_result` stepped again.
@@ -494,14 +494,14 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   response and its `prompt_result`; the duplicate terminator is stale under the prompt's
   own registry name.
 
-### CV6 — Full-surface render sweep
+### SS6 — Full-surface render sweep
 
-- **Actor / boundary:** as CV1.
-- **Given:** one (request, expectedFrame) pair for every `ConverseRequest` constructor
+- **Actor / boundary:** as SS1.
+- **Given:** one (request, expectedFrame) pair for every `SessionRequest` constructor
   (50 commands, prompt and bash included; `negotiate_protocol` is excluded by design);
   each expected frame is the public `Frame` constructor call from the same params with
   `some "1"`.
-- **When:** each request submitted from a fresh `ConverseState.new`.
+- **When:** each request submitted from a fresh `SessionDriverState.new`.
 - **Then:** for every pair, the returned frame equals expectedFrame; `pendingCommands ==
   [("1", frameType expectedFrame)]`; `submissions == [("1", { command := frameType
   expectedFrame, status := .awaiting })]`; `events == []`. The expected command name is
@@ -514,9 +514,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   via pendingCommands; a dropped-params bug fails by frame equality on param-carrying
   commands.
 
-### CV7 — Uncorrelated terminators pass through, no completion fabricated
+### SS7 — Uncorrelated terminators pass through, no completion fabricated
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.abort` submitted (id 1); `response_unknown_99` (id "99")
   stepped; `response_noid_steer` (no id field) stepped; `response_abort_1` stepped.
 - **When:** the three steps above.
@@ -528,9 +528,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** a terminator the engine cannot bind is an observation, never a fabricated
   completion or a refusal, and the real submission still completes after the noise.
 
-### CV8 — Failed prompt response surfaces promptNotAccepted only, session reusable
+### SS8 — Failed prompt response surfaces promptNotAccepted only, session reusable
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.prompt` submitted (id 1); `response_prompt_failure_1`
   (success false, error "rejected", code "context_full") stepped; then `.get_state`
   submitted (id 2) and `response_get_state_2` stepped.
@@ -545,9 +545,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** the prompt failure class is `promptNotAccepted`, one terminal observation per
   id, and the session stays open and reusable after it.
 
-### CV9 — abort_and_prompt correlates through the prompt table
+### SS9 — abort_and_prompt correlates through the prompt table
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `.abort_and_prompt` submitted (id 1);
   `response_abort_and_prompt_1` stepped; `prompt_result_aap_1` stepped; the same
   `prompt_result` stepped again.
@@ -563,16 +563,16 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   `prompt_result` under one id, exactly once, with the duplicate stale under its own
   command name.
 
-### CV10 — Ready reply passthrough, engine refusal typed, reuse after refusal
+### SS10 — Ready reply passthrough, engine refusal typed, reuse after refusal
 
-- **Actor / boundary:** as CV2.
+- **Actor / boundary:** as SS2.
 - **Given:** fresh state; `ready_v2_capability` stepped; the same frame stepped again;
   then `.get_state` submitted from the state returned by the first step and
   `response_get_state_2` stepped.
 - **When:** the steps above.
 - **Then:** the first step is `.ok` with `replies` exactly
   `[Frame.negotiate_protocol (some "1") { protocolVersion := 2 }]` and `events == []`
-  (the engine's handshake reply surfaces through `ConverseStep.replies` untouched); the
+  (the engine's handshake reply surfaces through `SessionStep.replies` untouched); the
   second step is exactly `.error (.engineFailed .duplicateReady)`; the refused step
   returns no state, so the next submission mints id "2" from the pre-refusal state (the
   control) and completes exactly once
@@ -581,16 +581,16 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   surfaces as the typed `engineFailed` error, and a submission made after a refusal
   still correlates and completes exactly once.
 
-### CV11 — Handshake walks once over the hooks
+### SS11 — Handshake walks once over the hooks
 
-- **Actor:** a converse caller driving `Converse.handshake` from `converse_check` over
+- **Actor:** a session caller driving `Session.handshake` from `session_check` over
   the scripted `SessionHooks` monad.
-- **Boundary:** `Converse.handshake` on the public driver surface; the recorded
+- **Boundary:** `Session.handshake` on the public driver surface; the recorded
   hook-action log and the returned state are the external boundary the scenario
   observes.
 - **Given:** script: spawn ok; read none → `ready_v2_capability`; write ok; read none →
   `response_negotiate_protocol_1`.
-- **When:** `Converse.handshake scriptHooks`.
+- **When:** `Session.handshake scriptHooks`.
 - **Then:** `.ok state` where `engine.negotiated` is true, `pendingCommands` is empty
   (the negotiate reply correlated and was consumed), `nextId == 2` (the first caller id
   is minted after the handshake), `submissions` is empty, `stretchOpen` is false,
@@ -602,9 +602,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   its own command, opens no stretch, and registers no caller submission; the exhausted
   script fails loudly if the loop walked a second time.
 
-### CV12 — Steer while a prompt is in flight keeps the settlement stretch open
+### SS12 — Steer while a prompt is in flight keeps the settlement stretch open
 
-- **Actor / boundary:** as CV11, driving `Converse.send` and `Converse.pump` after the
+- **Actor / boundary:** as SS11, driving `Session.send` and `Session.pump` after the
   handshake.
 - **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
   send `.steer` while the prompt is in flight (id 3); pump → `response_steer_3`; pump →
@@ -623,9 +623,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   closes nor re-arms the stretch, and the stretch's settle closes it exactly once with
   the prompt completion.
 
-### CV13 — Follow-up before settle completes exactly once after the prompt
+### SS13 — Follow-up before settle completes exactly once after the prompt
 
-- **Actor / boundary:** as CV12.
+- **Actor / boundary:** as SS12.
 - **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
   send `.follow_up` before settle (id 3); pump → `prompt_result_settled_2`; pump →
   `response_follow_up_3`.
@@ -643,9 +643,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   opens a new settlement stretch for the follow-up's own run is a fence, not pinned
   here.
 
-### CV14 — Each stretch settles exactly once across two stretches
+### SS14 — Each stretch settles exactly once across two stretches
 
-- **Actor / boundary:** as CV12.
+- **Actor / boundary:** as SS12.
 - **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
   pump → `prompt_result_settled_2`; send `.abort_and_prompt` (id 3); pump →
   `response_abort_and_prompt_3`; pump → `prompt_result_settled_3`.
@@ -665,9 +665,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   engine's public `settled` field makes a second settlement observable instead of
   swallowed by the engine's single-shot stickiness.
 
-### CV15 — Parse-error recovery is typed and non-fatal
+### SS15 — Parse-error recovery is typed and non-fatal
 
-- **Actor / boundary:** as CV11, driving the handshake and pumps with malformed lines.
+- **Actor / boundary:** as SS11, driving the handshake and pumps with malformed lines.
 - **Given:** script: spawn ok; read none → `malformed`; read none →
   `ready_v2_capability`; write ok; read none → `response_negotiate_protocol_1`; write
   ok; read none → `malformed`; read none → `response_prompt_ack_2`; read none →
@@ -681,9 +681,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** a recoverable single-line decode failure is typed, accumulated, and
   non-fatal — the driver's intake continues and the session completes normally.
 
-### CV16 — Hook failures, EOF, and engine refusals surface typed
+### SS16 — Hook failures, EOF, and engine refusals surface typed
 
-- **Actor / boundary:** as CV11, over eight small scripts, each exhausting at its
+- **Actor / boundary:** as SS11, over eight small scripts, each exhausting at its
   failing hook.
 - **Given:** eight scripts: spawn error "exec failed"; handshake write error "broken
   pipe" after the ready read; pump read error "read broke"; pump unarmed `timedOut`;
@@ -701,20 +701,20 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   send write failure is exactly `.error (.writeFailed "pipe closed")` with log
   `[write get_state bytes]`; the pump reply-write failure is exactly
   `.error (.writeFailed "reply write failed")` after the negotiate write.
-- **Why:** every hook and engine refusal surfaces as the typed `ConverseError` naming
+- **Why:** every hook and engine refusal surfaces as the typed `SessionError` naming
   the failing path, EOF is a caller-decided terminal with state unchanged, and the
   action log pins that a refused step performs no further hooks.
 
-### CV17 — Teardown with an open stretch refuses typed and changes nothing
+### SS17 — Teardown with an open stretch refuses typed and changes nothing
 
-- **Actor:** a converse caller driving `Converse.teardown` from `converse_check` over
+- **Actor:** a session caller driving `Session.teardown` from `session_check` over
   the scripted `SessionHooks` monad.
-- **Boundary:** `Converse.teardown` on the public driver surface; the typed refusal,
+- **Boundary:** `Session.teardown` on the public driver surface; the typed refusal,
   the recorded hook-action log, and the caller-held state are the external boundary the
   scenario observes.
 - **Given:** after the handshake, a `.prompt` (id 2) sent while its stretch is open
   (`stretchOpen` true, `settled` false); no further scripted hook results exist.
-- **When:** `Converse.teardown scriptHooks 5000 <state>`.
+- **When:** `Session.teardown scriptHooks 5000 <state>`.
 - **Then:** the result is exactly `.error .teardownWithOpenStretch`; the action log is
   byte-identical to the pre-call log — zero closeStdin and zero terminate calls (the
   count controls); the caller-held state is unchanged in every bookkeeping field:
@@ -723,15 +723,15 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** a teardown attempt before the final settle is a typed refusal that performs
   no hook and changes nothing; the exhausted script would fail loudly if any hook ran.
 
-### CV18 — Teardown after the final settle: close, armed drain, exactly-once terminate
+### SS18 — Teardown after the final settle: close, armed drain, exactly-once terminate
 
-- **Actor / boundary:** as CV17, over the full handshake→prompt→settle→teardown path.
+- **Actor / boundary:** as SS17, over the full handshake→prompt→settle→teardown path.
 - **Given:** after the handshake: send `.prompt` (id 2); pump →
   `response_prompt_ack_2`; send `.follow_up` (id 3); pump → `prompt_result_settled_2`
   (the stretch closes — the settle that is final per the ruling above); then teardown
   with budget 5000 over a drain script: read `response_follow_up_3`, read `malformed`,
   read EOF.
-- **When:** `Converse.teardown scriptHooks 5000 <settled state>`, then the
+- **When:** `Session.teardown scriptHooks 5000 <settled state>`, then the
   post-teardown refusals.
 - **Then:** the stretch is closed before the call; teardown returns `.ok` with
   `tornDown` true and `stretchOpen` false; the drain processed the queued follow-up's
@@ -739,19 +739,19 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   settle — the ruling's "teardown at settle cannot interrupt queued work"; the drain
   parse error is accumulated; the action log is exactly: (handshake and caller writes as
   scripted) closeStdin; readLine (some 5000) ×3; terminate — `closeStdinCount == 1`,
-  `terminateCount == 1`; after it, `Converse.submit` and `Converse.send` both refuse
+  `terminateCount == 1`; after it, `Session.submit` and `Session.send` both refuse
   exactly `.error .submissionAfterTeardown` and a second teardown refuses exactly
   `.error .teardownAfterTeardown` — each with the action log unchanged by the refusal.
 - **Why:** teardown after the final settle closes stdin, drains to EOF under the armed
   budget — completing in-flight submissions exactly once as their lines arrive — and
   terminates exactly once, after which every mutating entry point refuses typed.
 
-### CV19 — Timed-out armed drain surfaces typed, terminates once, state retryable
+### SS19 — Timed-out armed drain surfaces typed, terminates once, state retryable
 
-- **Actor / boundary:** as CV17, over the settled path with a draining drain.
+- **Actor / boundary:** as SS17, over the settled path with a draining drain.
 - **Given:** after the handshake, prompt ack, and settlement (stretch closed), teardown
   with budget 5000 over a drain script whose first armed read returns `timedOut`.
-- **When:** `Converse.teardown scriptHooks 5000 <settled state>`.
+- **When:** `Session.teardown scriptHooks 5000 <settled state>`.
 - **Then:** the result is exactly `.error .shutdownDeadlineExpired`; the action log is
   exactly: (handshake and caller writes) closeStdin; readLine (some 5000); terminate —
   `terminateCount == 1` and no read after the timed-out one; the caller-held state is
@@ -761,13 +761,13 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   `shutdownDeadlineExpired` after exactly one terminate, mirroring the session driver's
   drain rule, and leaves the caller's state honest for a retry.
 
-### CV20 — Fatal drain outcomes surface typed and still terminate exactly once
+### SS20 — Fatal drain outcomes surface typed and still terminate exactly once
 
-- **Actor / boundary:** as CV17, over three small drain scripts.
+- **Actor / boundary:** as SS17, over three small drain scripts.
 - **Given:** three teardowns from a closed-stretch state: drain read error "read broke";
   drain line whose engine reply write fails ("reply write failed"); drain line that is a
   duplicate `ready` frame from a post-ready state (engine refusal).
-- **When:** each `Converse.teardown scriptHooks 5000 <state>`.
+- **When:** each `Session.teardown scriptHooks 5000 <state>`.
 - **Then:** the read failure is exactly `.error (.readFailed "read broke")`; the reply
   write failure is exactly `.error (.writeFailed "reply write failed")`; the engine
   refusal is exactly `.error (.engineFailed .duplicateReady)`; each action log ends
@@ -776,16 +776,16 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** every fatal drain outcome surfaces typed and still terminates the child
   exactly once — no path leaves an unreaped child or an untyped failure.
 
-### CV21 (base-compatible port) — red reconstruction note
+### SS21 (base-compatible port) — red reconstruction note
 
-In the base-compatible port of fe4f949 (see the Reachability field), CV21's
+In the base-compatible port of fe4f949 (see the Reachability field), SS21's
 `stretchOpeners` conjunct is omitted and the post-failure assertion is
 `!s2.stretchOpen`; every other Then clause runs unchanged, and the failing clause at
 the defect-state base is the final teardown-succeeds assertion.
 
-### CV21 — A rejected sole prompt closes the stretch; teardown then succeeds
+### SS21 — A rejected sole prompt closes the stretch; teardown then succeeds
 
-- **Actor / boundary:** as CV17, over the send→reject→teardown path.
+- **Actor / boundary:** as SS17, over the send→reject→teardown path.
 - **Given:** after the handshake, `.prompt` sent (id 2) with its stretch open; then a
   failed prompt response (`response_prompt_failure_2`); then teardown with budget 5000.
 - **When:** `teardown` (while open, first), the failure pump, then `teardown` again.
@@ -802,17 +802,17 @@ the defect-state base is the final teardown-succeeds assertion.
   exactly as a settle closes it — the session whose only prompt was rejected is
   reusable right up to and including teardown.
 
-### CV22 (base-compatible port) — red reconstruction note
+### SS22 (base-compatible port) — red reconstruction note
 
-In the base-compatible port of fe4f949, CV22's `stretchOpeners` conjuncts
+In the base-compatible port of fe4f949, SS22's `stretchOpeners` conjuncts
 are omitted: the B-rejection, steer-failure, and pre-close stage assertions reduce to
 `stretchOpen` alone, the post-A-rejection assertion to `!stretchOpen`; every other Then
 clause runs unchanged, and the failing clauses at the defect-state base are the
 post-A-rejection stretch-closed conjunct and the final teardown-succeeds assertions.
 
-### CV22 — Only the last outstanding opener's failure closes the stretch
+### SS22 — Only the last outstanding opener's failure closes the stretch
 
-- **Actor / boundary:** as CV17, over a two-prompt stretch with a non-opener failure.
+- **Actor / boundary:** as SS17, over a two-prompt stretch with a non-opener failure.
 - **Given:** after the handshake: `.prompt` A sent (id 2); `.prompt` B sent (id 3) under
   the same stretch; B's failed response pumped; teardown attempted; `.steer` sent (id 4);
   steer's failed response pumped; teardown attempted; A's failed response pumped; then
@@ -830,7 +830,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   settlement — opener failures remove only their own id, non-opener failures never
   close, and the last outstanding opener's failure closes it.
 
-### CV23 — Abort mid-cycle: settlement closes, session reusable, teardown succeeds
+### SS23 — Abort mid-cycle: settlement closes, session reusable, teardown succeeds
 
 - **Actor / boundary:** as the teardown scenarios' actor, driving send, pump, and
   teardown across an aborted cycle.
@@ -852,9 +852,9 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** an abort mid-cycle leaves the session reusable — the settlement observation
   closes the stretch, the next command opens a fresh one, and nothing completes twice.
 
-### CV24 — bash cancelled mid-flight completes once without corrupting the session
+### SS24 — bash cancelled mid-flight completes once without corrupting the session
 
-- **Actor / boundary:** as CV23.
+- **Actor / boundary:** as SS23.
 - **Given:** send `.bash "sleep 60"` (id 2, no stretch); send `.abort_bash` (id 3); pump
   → `response_abort_bash_3`; pump → `response_bash_cancelled_2`; pump the same bash
   response again; send `.get_state` (id 4); pump → `response_get_state_4`; teardown over
@@ -870,9 +870,9 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   corrupting the session — the duplicate terminator is stale, the session stays
   unsettled and reusable, and teardown works.
 
-### CV25 — the abort_and_* family and cancel_subagent correlate exactly once out of order
+### SS25 — the abort_and_* family and cancel_subagent correlate exactly once out of order
 
-- **Actor / boundary:** as CV23.
+- **Actor / boundary:** as SS23.
 - **Given:** send `.abort_and_restore_queue` (2), `.abort_and_deliver_queue` (3),
   `.cancel_subagent` (4); pump the responses out of order (4, 2, 3), then the restore
   response again; teardown over an EOF drain.
@@ -887,9 +887,9 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   correlation — exactly once, out-of-order safe, duplicate stale — without any stretch
   or settlement side effect.
 
-### CV26 — deferred settlement: the unsettled aborted result keeps the stretch open
+### SS26 — deferred settlement: the unsettled aborted result keeps the stretch open
 
-- **Actor / boundary:** as CV23.
+- **Actor / boundary:** as SS23.
 - **Given:** send `.prompt` (2); pump → `response_prompt_ack_2`; send `.abort` (3); pump
   → `response_abort_3`; pump → `prompt_result_aborted_2` (status aborted,
   sessionSettled false); pump → `session_settled`; send `.get_state` (4); pump →
@@ -905,9 +905,9 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   stretch stays open across the prompt's terminal result, and the deferred
   `session_settled` closes it.
 
-### CV27 — Deferred settlement twin does not close a re-armed stretch
+### SS27 — Deferred settlement twin does not close a re-armed stretch
 
-- **Actor / boundary:** as CV23, driving send, pump, and teardown across a settled
+- **Actor / boundary:** as SS23, driving send, pump, and teardown across a settled
   prompt followed by a re-armed second prompt.
 - **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
   pump → `prompt_result_settled_2` (first settlement observed, stretch closes); send
