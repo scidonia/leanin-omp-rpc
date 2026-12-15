@@ -152,6 +152,189 @@ private def expectError (failures : Nat) (name : String)
       check failures name false
         s!"expected error {reprStr expected}, got ok outcomes={outcomesStr step.outcomes} replies={reprStr (step.replies.map encodeFrame)}"
 
+private def decodeFixtureLines (name : String) : List String → IO (List Frame)
+  | [] => pure []
+  | line :: rest => do
+      match decodeFrame defaultMaxFrameBytes (String.toUTF8 line) with
+      | .ok frame => do
+          let frames ← decodeFixtureLines name rest
+          pure (frame :: frames)
+      | .error err => throw (IO.userError s!"fixture {name} decode failed: {reprStr err}")
+
+private def loadFrames (name : String) : IO (List Frame) := do
+  let text ← readText name
+  decodeFixtureLines name (text.splitOn "\n" |>.filter (fun line => !line.isEmpty))
+
+private def stepFrames (failures : Nat) (name : String) (state : EngineState)
+    (frames : List Frame) : IO (Nat × EngineState × List EngineOutcome × List Frame) :=
+  match frames with
+  | [] => pure (failures, state, [], [])
+  | frame :: rest => do
+      let r ← stepOkOr failures s!"{name} step ok" state frame
+      let failures := r.1
+      let step := r.2
+      let r' ← stepFrames failures name step.state rest
+      pure (r'.1, r'.2.1, step.outcomes ++ r'.2.2.1, step.replies ++ r'.2.2.2)
+
+private def pureAssembly (frames : List Frame) (messageId : Option String) :
+    Option AssistantMessage :=
+  let applied :=
+    frames.foldl (fun acc frame =>
+      match frame with
+      | .message_update _ event id => acc.apply id event
+      | _ => acc) AssistantMessageAccumulator.new
+  applied.assemble? messageId
+
+private def streamUsage (output : Int) : Usage :=
+  { input := 0
+    output := output
+    cacheRead := 0
+    cacheWrite := 0
+    totalTokens := 0
+    contextTokens := none
+    premiumRequests := none
+    reasoningTokens := none
+    orchestration := none
+    cttl := none
+    server := none
+    credits := none
+    aiu := none
+    aiuMissing := none
+    tokensMissing := none
+    cost :=
+      { input := 0.0
+        output := 0.0
+        cacheRead := 0.0
+        cacheWrite := 0.0
+        total := 0.0 } }
+
+private def streamMessage (text : String) (usageOutput : Int)
+    (completedAt : Option Float) : AssistantMessage :=
+  { content := [.text { text := text, textSignature := some "sig-text" }]
+    api := "anthropic-messages"
+    provider := "p1"
+    model := "m1"
+    responseId := none
+    upstreamProvider := none
+    upstreamModel := none
+    usage := streamUsage usageOutput
+    stopReason := .stop
+    errorMessage := none
+    errorStatus := none
+    errorId := none
+    providerPayload := none
+    timestamp := 10.0
+    duration := some 5.0
+    ttft := some 1.0
+    completedAt := completedAt }
+
+private def checkDivergence (failures : Nat) (label fixture : String)
+    (endMessage assembledMessage : AssistantMessage) : IO Nat := do
+  let frames ← loadFrames fixture
+  let mut failures := failures
+  failures ← check failures s!"{label} fixture has six frames"
+    (frames.length == 6) s!"got {frames.length}"
+  let r ← stepFrames failures label EngineState.new frames
+  failures := r.1
+  let state := r.2.1
+  let outcomes := r.2.2.1
+  let replies := r.2.2.2
+  failures ← check failures s!"{label} emits no replies"
+    (replies == [])
+    s!"replies={reprStr (replies.map encodeFrame)}"
+  failures ← expectOutcomes failures
+    s!"{label} emits delivered then mismatch with frame and assembly operands"
+    { outcomes := outcomes, replies := replies, state := state }
+    [.messageDelivered (some "msg-1") (.assistant endMessage),
+     .messageMismatch (some "msg-1") assembledMessage]
+  let mismatch : Option (Option String × AssistantMessage) :=
+    match outcomes with
+    | [.messageDelivered .., .messageMismatch mid assembled] => some (mid, assembled)
+    | _ => none
+  match mismatch, pureAssembly frames (some "msg-1") with
+  | some (mid, assembled), some pure =>
+      failures ← check failures
+        s!"{label} mismatch payload is unmasked pure assembly with frame messageId"
+        (mid == some "msg-1" && assembled == pure &&
+          assembled == assembledMessage && assembled.completedAt == none)
+        s!"outcomes={outcomesStr outcomes} assembly={outcomeStr (.messageDelivered (some "msg-1") (.assistant assembled))} pure={outcomeStr (.messageDelivered (some "msg-1") (.assistant pure))}"
+  | _, _ =>
+      failures ← check failures
+        s!"{label} mismatch payload is unmasked pure assembly with frame messageId"
+        false s!"outcomes={outcomesStr outcomes}"
+  failures ← check failures s!"{label} final state returns fresh"
+    (state == EngineState.new &&
+      state.messageAssembly.assemble? (some "msg-1") == none)
+    (stateStrE3 state)
+  pure failures
+
+private def runE4 : IO Nat := do
+  let mut failures := 0
+  let completedMessage : AssistantMessage :=
+    streamMessage "hello world" 0 (some 20.0)
+  let assembledMessage : AssistantMessage :=
+    streamMessage "hello world" 0 none
+
+  -- EN17: faithful stream with end-only completedAt delivers without a mismatch.
+  let frames17 ← loadFrames "message_stream_completed.jsonl"
+  failures ← check failures "EN17 completed stream fixture has six frames"
+    (frames17.length == 6) s!"got {frames17.length}"
+  let r ← stepFrames failures "EN17 completed stream" EngineState.new frames17
+  failures := r.1
+  let state17 := r.2.1
+  let outcomes17 := r.2.2.1
+  let replies17 := r.2.2.2
+  failures ← check failures "EN17 completed stream emits no replies"
+    (replies17 == []) s!"replies={reprStr (replies17.map encodeFrame)}"
+  failures ← expectOutcomes failures
+    "EN17 faithful stream emits only messageDelivered with no mismatch"
+    { outcomes := outcomes17, replies := replies17, state := state17 }
+    [.messageDelivered (some "msg-1") (.assistant completedMessage)]
+  let delivered17 : Option AssistantMessage :=
+    match outcomes17 with
+    | .messageDelivered (some "msg-1") (.assistant message) :: _ => some message
+    | _ => none
+  failures ← check failures
+    "EN17 delivered message equals expected and carries completedAt 20"
+    (match delivered17 with
+     | some message =>
+         message == completedMessage && message.completedAt == some 20.0
+     | none => false)
+    s!"outcomes={outcomesStr outcomes17}"
+  match pureAssembly frames17 (some "msg-1") with
+  | none =>
+      failures ← check failures "EN17 pure assembly carries no completedAt" false
+        "no assembled message for msg-1"
+      failures ← check failures
+        "EN17 pure assembly equals delivered message modulo completedAt" false
+        "no assembled message for msg-1"
+  | some assembled =>
+      failures ← check failures "EN17 pure assembly carries no completedAt"
+        (assembled.completedAt == none)
+        s!"assembly={outcomeStr (.messageDelivered (some "msg-1") (.assistant assembled))}"
+      failures ← check failures
+        "EN17 pure assembly equals delivered message modulo completedAt"
+        (match delivered17 with
+         | some delivered => assembled == { delivered with completedAt := none }
+         | none => false)
+        s!"outcomes={outcomesStr outcomes17} assembly={outcomeStr (.messageDelivered (some "msg-1") (.assistant assembled))}"
+  failures ← check failures
+    "EN17 final state returns fresh with msg-1 assembly absent"
+    (state17 == EngineState.new &&
+      state17.messageAssembly.assemble? (some "msg-1") == none)
+    (stateStrE3 state17)
+
+  -- EN18: genuine divergence outside the end-only stamp still fires.
+  failures ← checkDivergence failures "EN18(a) content divergence"
+    "message_stream_divergent_content.jsonl"
+    (streamMessage "goodbye world" 0 (some 20.0))
+    assembledMessage
+  failures ← checkDivergence failures "EN18(b) usage divergence"
+    "message_stream_divergent_usage.jsonl"
+    (streamMessage "hello world" 30 (some 20.0))
+    assembledMessage
+  pure failures
+
 private def runE3 : IO Nat := do
   let mut failures := 0
   let readyV2Capability ← loadFrame "ready_v2_capability.jsonl"
@@ -743,6 +926,8 @@ private def run : IO UInt32 := do
 
   let e3Failures ← runE3
   failures := failures + e3Failures
+  let e4Failures ← runE4
+  failures := failures + e4Failures
 
   if failures == 0 then
     IO.println "engine checks: all passed"

@@ -449,3 +449,110 @@ boundary, given, when, and observable outcome.
 - **Why:** Bash exclusion is withheld until the capability is advertised, while the
   command still sends and registers, and it is rendered verbatim once advertised without
   inventing a value for a caller who passed `none`.
+
+## E4 decision record
+
+Fields shared by scenarios EN17–EN18; each scenario's own section states its actor,
+boundary, given, when, and observable outcome.
+
+- **Sibling-field audit (observed basis only):** Observed basis (live `omp --mode rpc`
+  capture, 2026-12-15): `completedAt` is end-only — present in the `message_end` frame's
+  delivered message and absent from `message_start`'s message and every
+  `text_delta`/`text_end` partial — so the reassembly of a faithful stream never carries
+  it and the comparison excludes it from both sides. The capture's remaining metadata
+  fields (`content`, `api`, `provider`, `model`, `usage`, `stopReason`, `timestamp`,
+  `duration`, `ttft`) are byte-identical between the reassembly and the end frame. The
+  error fields (`errorMessage`, `errorStatus`, `errorId`) are absent on both sides of the
+  capture — unobserved, therefore excluded by nothing. Nothing is claimed beyond that
+  capture; a future capture showing a partial carrying an audited field revises the
+  audit and recomputes the exclusion.
+- **Reachability: `red` for EN17 at base revision
+  `c884392026fc71b9ea4bd8f79383ca9432035304`.** Base observation: the base's
+  `message_end` arm compares `deliveredAssistant == assembled` exactly
+  (`OmpRpc/Engine.lean:378-383`), while the faithful fixture's assembly carries
+  `completedAt := none` and its end frame carries `completedAt := some 20`, so the base
+  fires `.messageMismatch` after `.messageDelivered`. The base contains the engine, the
+  accumulator, and every input the scenario needs. Expected failure: the exact-outcomes
+  check observes `[.messageDelivered …, .messageMismatch …]` instead of
+  `[.messageDelivered …]` — deterministic, pure single-threaded reduction.
+- **Reachability: `red` by staged cut for EN18 at base revision
+  `c884392026fc71b9ea4bd8f79383ca9432035304`.** At the uncut base the scenario passes,
+  because the base's exact comparison fires a mismatch for both divergent fixtures. The
+  red is staged to demonstrate dependence on metadata-comparison coverage: in an
+  extracted base copy, the `message_end` arm's `same :=` computation is replaced with a
+  content-only comparison (`deliveredAssistant.content == assembled.content`),
+  disabling exactly the metadata coverage. Expected failure under the cut: the
+  usage-divergence sub-case emits only `[.messageDelivered …]` and the scenario fails at
+  its own exact-outcomes assertion. Cut checks: *reachable* — the disabled metadata
+  comparison is the caller on the boundary path the scenario drives (`Engine.step` →
+  `.message_end` arm); *inert on existing contracts* — M6's divergence is content
+  (text), which the content-only cut still catches; M5's conforming stream fires no
+  mismatch either way; EN1–EN16 drive no message frames — `bash tests/message/run.sh`
+  and the engine suite under the cut leave their existing outcomes unchanged;
+  *deterministic* — pure reduction, no thread or scheduler involvement.
+- **Mock shape:** none. Every scenario drives pure library functions (`EngineState.new`,
+  `Engine.step`) over frames decoded from hand-written sanitized JSONL fixtures through
+  the public `decodeFrame`, with expected typed messages built in Lean. No scenario
+  reaches a network, model, clock, or other external system; the only filesystem input is
+  the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Engine.lean` and `OmpRpc/Message.lean`; check
+  source `tests/engine/EngineCheck.lean`; fixtures `tests/engine/fixtures/` (3 new
+  hand-written sanitized JSONL files: `message_stream_completed.jsonl`,
+  `message_stream_divergent_content.jsonl`, `message_stream_divergent_usage.jsonl`);
+  runner `tests/engine/run.sh`; scenario sections `### EN17`–`### EN18` in this file.
+- **Focused command (runs all of EN1–EN18 in one suite):** `nix develop "path:$PWD" -c
+  tests/engine/run.sh` from the worktree root; exits nonzero on any scenario mismatch.
+- **Scope fences:** the earlier fences are consumed. The end-only `completedAt`
+  exclusion and the unmasked assembly payload are pinned here; no new `EngineOutcome`
+  constructor is added, and the message-area M5/M6 contracts remain unchanged.
+
+### EN17 — Faithful stream with end-only completedAt delivers without a mismatch
+
+- **Actor:** A protocol client consuming a scripted assistant-message stream whose deltas
+  reassemble exactly to the end frame's message apart from the end-only completion stamp.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; fixture `message_stream_completed.jsonl`, six
+  frames sharing `messageId` `msg-1`: `message_start` (assistant, content `[]`, api
+  `anthropic-messages`, provider `p1`, model `m1`, usage all zeros with zero costs,
+  stopReason `stop`, timestamp `10`, duration `5`, ttft `1`); `text_start` (contentIndex
+  `0`); two `text_delta` frames splitting `hello world`; `text_end` (contentIndex `0`,
+  content `hello world`) — every partial snapshot carries the same metadata without
+  `completedAt`; and `message_end` delivering the same assistant message plus
+  `completedAt` `20`.
+- **When:** The six frames are decoded through `decodeFrame` and stepped in order from
+  `EngineState.new`, threading the state from each step into the next.
+- **Then:** Every step succeeds with no reply; the collected outcomes are exactly
+  `[.messageDelivered (some "msg-1") <end-frame message>]` — no `.messageMismatch`
+  anywhere; the delivered message equals the expected typed assistant message including
+  `completedAt := some 20` (full operand equality); the pure
+  `AssistantMessageAccumulator` assembly over the stream's `message_update` events is
+  asserted as its own check to equal the delivered message in every field except
+  `completedAt`, with the assembly carrying `none`; after the final step the in-flight
+  assembly under `msg-1` is absent and the state equals `EngineState.new`.
+- **Why:** A reassembly faithful to the streamed deltas is not a mismatch merely because
+  omp stamps `completedAt` only at completion.
+
+### EN18 — Genuine divergence outside the end-only stamp still fires
+
+- **Actor:** A protocol client consuming scripted assistant-message streams whose end
+  frames genuinely diverge from the delta reassembly.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** Two fixtures, each six frames sharing `messageId` `msg-1`: sub-case (a)
+  `message_stream_divergent_content.jsonl`, identical to EN17's stream except the
+  `message_end` text is `goodbye world` with `completedAt` `20`; sub-case (b)
+  `message_stream_divergent_usage.jsonl`, identical except the `message_end` usage
+  `output` is `30` where the deltas accumulate `0`, with `completedAt` `20` and
+  duration/ttft unchanged.
+- **When:** Each fixture's six frames are decoded through `decodeFrame` and stepped in
+  order from a fresh `EngineState.new`, threading the state from each step into the next.
+- **Then:** For each sub-case every step succeeds with no reply, and the collected
+  outcomes are exactly
+  `[.messageDelivered (some "msg-1") <end-frame message>, .messageMismatch (some "msg-1") <assembled>]`
+  in that order, binding the end frame's own message and the faithful assembly; the
+  mismatch outcome's `assembled` equals the pure `AssistantMessageAccumulator` assembly
+  of its stream's `message_update` events (unmasked, carrying `completedAt := none`) and
+  its `messageId` equals the frame's; after each stream the in-flight assembly under
+  `msg-1` is absent and the state equals `EngineState.new`.
+- **Why:** The exclusion is bounded to the audited end-only stamp; divergence in content
+  or in a non-end-only metadata field is still observed, so a blanket or content-only
+  comparison cannot pass silently.
