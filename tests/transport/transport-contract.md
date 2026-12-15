@@ -167,8 +167,8 @@ scenario's own section states its actor, boundary, given, when, and observable o
     writes, no exit (it is killed by the transport's terminate);
   - `--drain-eof`: as default, but at stdin EOF the child emits ALL remaining scripted
     frames (each with newline, flushed) and then exits 0.
-- **Relational assertions:** `SessionSummary` outcomes compared as exact `BEq` values;
-  frames inside outcomes bound by decoding the same fixture line's bytes with
+- **Relational assertions:** `SessionDriverState` event lists compared as exact `BEq`
+  values; frames inside events bound by decoding the same fixture line's bytes with
   `decodeFrame` and comparing the decoded `Frame` (binds id, command, and frame — not
   token presence). Spawn-failure details bind by exact `SessionError` constructor plus
   the route-marking detail prefix/substring the subject module itself produces
@@ -220,16 +220,17 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller invoking `runSession` from `transport_check`.
 - **Boundary:** the public top-level runner; the returned
-  `Except SessionError SessionSummary` is the observable.
+  `Except SessionError SessionDriverState` is the observable.
 - **Given:** `SpawnOptions` with `program := <fake-child path>` and
-  `extraArgs := [<fixtures/fake_lifecycle.jsonl>]`; `SessionConfig` with prompt message
+  `extraArgs := [<fixtures/fake_lifecycle.jsonl>]`; `SessionRunConfig` with prompt message
   `"hello"` and `shutdownDeadlineMs := 10000`. Fixture frames: ready (v2 capability),
   negotiate response (id `"1"`), settled prompt result (id `"2"`).
 - **When:** `runSession options config`.
-- **Then:** `.ok summary` where `outcomes` is exactly
-  `[.correlatedResponse "1" "negotiate_protocol" <decoded negotiate response>,
-  .promptCompleted "2" (.result true .completed none), .settled]`, `parseErrors == []`,
-  `state.settled == true` — frames bound by decoding the fixture lines.
+- **Then:** `.ok finalState` where `finalState.events` is exactly
+  `[.completed "1" "negotiate_protocol" <decoded negotiate response>,
+  .promptCompleted "2" (.result true .completed none), .settled]`,
+  `finalState.parseErrors == []`, `finalState.engine.settled == true` — frames bound by
+  decoding the fixture lines.
 - **Why:** the transport spawns through LeanIn's subprocess API with the rendered argv
   and merged environment, carries the engine's handshake and prompt over the child's
   stdio, negotiates protocol v2, settles, closes stdin, drains to EOF, and terminates —
@@ -309,6 +310,23 @@ scenario's own section states its actor, boundary, given, when, and observable o
   delivery (observable as the child's exit ending the stream), the hook-level
   write-failure and not-spawned refusal routes, and silent terminate completion after
   the child's self-exit.
+
+### runSession bracket rewrite (P15)
+
+`runSession` in `OmpRpcTransport.LeanIn.Child` is rewritten on the renamed driver's
+primitives: `Session.handshake` → `Session.send` of `SessionRequest.prompt` →
+`Session.pump` to prompt settlement → `Session.teardown`, with the existing
+`Async.finally` terminate finalizer preserved. The re-expressed TX5, TX7, and TX11
+observables are the driver-shaped boundary
+`Except SessionError SessionDriverState`, absent at the pre-rewrite revision
+`4afd1e0ca860a1fc490210cea9590a05bf575f1b` under any name: the search for
+`SessionRunConfig`, `SessionDriverState`, and `Except SessionError SessionDriverState`
+returns zero matches; the affirmative control for the same detector finds
+`SessionSummary`, `SessionConfig`, and `Session.run` at that revision (70 matches).
+At `4afd1e0`, the base transport suite ran green (PASS TX1–TX11, exit 0; the
+old-shape contracts held) and the base converse suite ran green (PASS CV1–CV27,
+exit 0). On the rewritten tree, the re-expressed contracts run green (PASS TX1–TX11
+observed).
 
 ## Live-omp decision record (TX9)
 
@@ -460,11 +478,11 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller invoking `runSession` from `transport_check`.
 - **Boundary:** the public top-level runner; the returned
-  `Except SessionError SessionSummary`, and clean release observable as the typed error
+  `Except SessionError SessionDriverState`, and clean release observable as the typed error
   being returned rather than the loop-release guard refusal being thrown, are the
   observable.
 - **Given:** `SpawnOptions` with `program := <fake-child path>` and
-  `extraArgs := [<fixtures/fake_lifecycle.jsonl>, "--close-stdin"]`; `SessionConfig` with
+  `extraArgs := [<fixtures/fake_lifecycle.jsonl>, "--close-stdin"]`; `SessionRunConfig` with
   prompt message `"hello"` and `shutdownDeadlineMs := 10000`, built through the
   `sessionConfig` helper (matching TX5). The fake child closes its own stdin read end, then
   emits the ready frame, then blocks forever with no further stdout writes and no exit; the
@@ -477,7 +495,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   deterministically refuse the release inside `runSession` and surface as a thrown
   exception instead of the typed result; the driver catches `IO` exceptions and records
   any as a failing assertion.
-- **Why:** pins the `SessionError.writeFailed` mapping at the `runSession` level together with the reap that runs on the driver's typed-error path (`failAfterSpawn`) before the LeanIn loop releases; the outer error-channel reap branch is fenced — not deterministically injectable through the public surface — and pinned by the documented module contract with review verification.
+- **Why:** pins the `SessionError.writeFailed` mapping at the `runSession` level together with the reap performed by `runSession`'s `Async.finally` terminate finalizer on every exit path of the session program, including the driver's typed-error path; the outer error-channel reap branch is fenced — not deterministically injectable through the public surface — and pinned by the documented module contract with review verification.
 - **Reachability: `new surface`.** Base observation at `71e0760a`:
   The absent boundary is the deterministic drive route to a mid-session write failure through the public `runSession` surface — the typed-error reap behavior the scenario observes existed at base via `failAfterSpawn` and is simultaneously guarded by this scenario; what the base lacked was any deterministic way to reach that behavior through the public surface, as the fence leg records.
   1. the transport area's own fence at that revision states no deterministic mid-session write

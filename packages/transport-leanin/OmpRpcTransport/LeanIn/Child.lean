@@ -14,8 +14,8 @@ import LeanIn.Task.Sync
 # LeanIn child transport
 
 The concrete `SessionHooks` over a child process launched through `LeanIn.Net.Process.withSpawn`,
-and the top-level runner that drives `OmpRpc.Session.run` over those hooks inside one LeanIn
-program.
+and the top-level runner that drives the `OmpRpc.Session` handshake, send, pump, and teardown
+primitives over those hooks inside one LeanIn program.
 
 ## Public names
 
@@ -23,14 +23,19 @@ program.
   IO (SessionHooks (LeanIn.Task.EAsync IO.Error))` — builds the hook record for one session.
   The hooks own a mutable child handle, line buffer, and the live clock; they are called
   sequentially by the session driver (or directly by a check such as the live handshake).
-- `runSession (options : SpawnOptions) (config : SessionConfig) :
-  IO (Except SessionError SessionSummary)` — the top-level entry: builds the hooks, creates
-  the LeanIn executor (`LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1`), and runs the
-  `Session.run` program to completion with `LeanIn.Runtime.run`. Typed `SessionError` results
-  and hook detail strings travel as values; an exceptional `IO.Error` on the program's outer
-  channel terminates the child through `terminate` inside the same program before the loop
-  releases, surfaces the reap failure if reaping fails, and otherwise rethrows the original
-  error.
+- `SessionRunConfig` — transport-local configuration for one runner invocation: the single
+  prompt and the shutdown deadline budget in milliseconds.
+- `runSession (options : SpawnOptions) (config : SessionRunConfig) :
+  IO (Except SessionError SessionDriverState)` — the top-level entry: builds the hooks,
+  creates the LeanIn executor (`LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1`), and runs
+  the session program to completion with `LeanIn.Runtime.run`. The program walks
+  `Session.handshake`, sends the configured prompt through `Session.send`, pumps lines until
+  the prompt's settlement stretch closes, and tears down with `Session.teardown` under
+  `config.shutdownDeadlineMs`. Typed results (the final `SessionDriverState` or a
+  `SessionError`) and hook detail strings travel as values; an exceptional `IO.Error` on the
+  program's outer channel terminates the child through `terminate` inside the same program
+  before the loop releases, surfaces the reap failure if reaping fails, and otherwise
+  rethrows the original error.
 
 ## Child open
 
@@ -59,10 +64,11 @@ missing managed end, and `closeStdin` is a silent no-op.
 ## Independent read and write paths
 
 "Independent read and write loops" means the two directions are separate paths over the
-child's connections, not concurrent fibers: `OmpRpc.Session.run` drives the hooks
-sequentially (intake read, reply write, next read), so no concurrent per-direction loop is
-needed or observable. The read path is a chunk-read → `LineBuffer.feed` assembly loop over
-the child's stdout; the write path is a partial-accept advance-and-retry loop over
+child's connections, not concurrent fibers: the `OmpRpc.Session` primitives drive the hooks
+sequentially (handshake read, send write, pump read and reply write, next read, then
+teardown's armed drain reads), so no concurrent per-direction loop is needed or observable.
+The read path is a chunk-read → `LineBuffer.feed` assembly loop over the child's stdout; the
+write path is a partial-accept advance-and-retry loop over
 `ConnectedStream.write` on the child's stdin (the `writeAll` pattern). Neither path couples
 to the other's buffering. The write hook hands one full encoded frame's bytes, including its
 trailing newline, to the stream verbatim.
@@ -77,7 +83,9 @@ drain included — in one `LeanIn.Runtime.withTimeout` on the live clock with th
 the deadline covers the entire read rather than restarting per chunk. The race outcomes map
 as `none` → `SessionRead.timedOut`, and a completed result → that result (`line`, `eof`, or
 a read failure detail). An error during line assembly is returned as the detail string
-carried by `SessionError.readFailed`.
+carried by `SessionError.readFailed`. `Session.teardown` is the only caller that arms its
+drain reads, using `SessionRunConfig.shutdownDeadlineMs`; a `timedOut` there surfaces as
+`SessionError.shutdownDeadlineExpired`.
 
 ## Close and termination
 
@@ -354,19 +362,59 @@ def makeHooks (options : SpawnOptions) :
     , terminate := terminateChild state
     }
 
+/-- Configuration for one transport runner invocation: the single prompt submitted through
+`Session.send` and the deadline budget in milliseconds handed to each armed drain read of
+`Session.teardown`. -/
+structure SessionRunConfig where
+  /-- Parameters of the single `prompt` command the runner submits. -/
+  prompt : PromptParams
+  /-- Deadline budget in milliseconds handed to each teardown drain read. -/
+  shutdownDeadlineMs : Nat
+  deriving BEq, Inhabited
+
+/-- Pump lines until the submitted prompt's settlement stretch closes: EOF before settlement
+fails with `SessionError.readFailed`, a recoverable decode failure is already recorded by the
+driver and intake continues, and a stepped line leaves the loop to the next pump until the
+stretch closes. -/
+private partial def pumpUntilSettled [Monad m] (hooks : SessionHooks m)
+    (state : SessionDriverState) : m (Except SessionError SessionDriverState) := do
+  if !state.stretchOpen then
+    pure (.ok state)
+  else
+    match ← Session.pump hooks state with
+    | .error error => pure (.error error)
+    | .ok (.eof, _) => pure (.error (.readFailed "end of stream before settlement"))
+    | .ok (.parseError _, next) => pumpUntilSettled hooks next
+    | .ok (.line _ _, next) => pumpUntilSettled hooks next
+
+/-- Walk one session lifecycle over the injected hooks: the ready/negotiate handshake, the
+configured prompt submission, intake until the prompt's settlement stretch closes, and
+teardown under `config.shutdownDeadlineMs`. -/
+private def driveSession [Monad m] (hooks : SessionHooks m)
+    (config : SessionRunConfig) : m (Except SessionError SessionDriverState) := do
+  match ← Session.handshake hooks with
+  | .error error => pure (.error error)
+  | .ok state =>
+      match ← Session.send hooks state (.prompt config.prompt) with
+      | .error error => pure (.error error)
+      | .ok submitted =>
+          match ← pumpUntilSettled hooks submitted with
+          | .error error => pure (.error error)
+          | .ok settled => Session.teardown hooks config.shutdownDeadlineMs settled
+
 /-- Run one prompt session against a child spawned from `options`: build the hooks, create
-the single-worker LeanIn executor, and drive `Session.run` to completion with
+the single-worker LeanIn executor, and drive the session lifecycle to completion with
 `LeanIn.Runtime.run`. The program's typed result is returned as
-`Except SessionError SessionSummary`. If the session program fails on its outer `IO.Error`
-channel, the child is reaped with `terminate` inside the same program before the loop
-releases; a reap failure is surfaced instead, and otherwise the original `IO.Error` is
+`Except SessionError SessionDriverState`. If the session program fails on its outer
+`IO.Error` channel, the child is reaped with `terminate` inside the same program before the
+loop releases; a reap failure is surfaced instead, and otherwise the original `IO.Error` is
 rethrown at the `IO` boundary. -/
-def runSession (options : SpawnOptions) (config : SessionConfig) :
-    IO (Except SessionError SessionSummary) := do
+def runSession (options : SpawnOptions) (config : SessionRunConfig) :
+    IO (Except SessionError SessionDriverState) := do
   let hooks ← makeHooks options
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
-    match ← captureError (Session.run hooks config) with
+  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
+    match ← captureError (driveSession hooks config) with
     | .ok result => pure result
     | .error ioErr =>
         match ← captureError hooks.terminate with
@@ -377,7 +425,7 @@ def runSession (options : SpawnOptions) (config : SessionConfig) :
       match r with
       | .ok () => k () ctx'
       | .error ioErr => throw ioErr) ctx⟩
-  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) :=
+  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) :=
     LeanIn.Task.Async.«finally» sessionProg terminateFinalizer
   match ← LeanIn.Runtime.run executor prog with
   | .ok result => pure result

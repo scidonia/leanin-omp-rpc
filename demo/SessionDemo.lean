@@ -1,4 +1,4 @@
-import OmpRpc.Converse
+import OmpRpc.Session
 import OmpRpc.Spawn
 import OmpRpcTransport.LeanIn.Child
 import LeanIn.Runtime.Basic
@@ -42,7 +42,7 @@ private def assistantText (message : AssistantMessage) : String :=
 
 /-- Print each delivered assistant message's text immediately, and report whether the event
 list closed the settlement stretch. -/
-private partial def printDelivered (index : Nat) (events : List ConverseEvent)
+private partial def printDelivered (index : Nat) (events : List SessionEvent)
     (settled : Bool) : LeanIn.Task.EAsync IO.Error Bool := do
   match events with
   | [] => pure settled
@@ -62,9 +62,9 @@ private partial def printDelivered (index : Nat) (events : List ConverseEvent)
 are delivered. A decode failure is recoverable and intake continues; EOF before settlement
 is an outer `IO.Error` so the capture wrapper reaps the child. -/
 private partial def settleLoop (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
-    (index : Nat) (state : ConverseState) :
-    LeanIn.Task.EAsync IO.Error (Except ConverseError ConverseState) := do
-  match ← Converse.pump hooks state with
+    (index : Nat) (state : SessionDriverState) :
+    LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
+  match ← Session.pump hooks state with
   | .error err => pure (.error err)
   | .ok (.eof, _) =>
       throw (IO.userError s!"end of stream before question {index} settled")
@@ -77,17 +77,17 @@ private partial def settleLoop (hooks : SessionHooks (LeanIn.Task.EAsync IO.Erro
 
 /-- Print one question, submit it non-blockingly, and pump until it settles. -/
 private def ask (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) (index : Nat)
-    (question : String) (state : ConverseState) :
-    LeanIn.Task.EAsync IO.Error (Except ConverseError ConverseState) := do
+    (question : String) (state : SessionDriverState) :
+    LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
   say s!"Q{index}: {question}"
-  match ← Converse.send hooks state
+  match ← Session.send hooks state
       (.prompt { message := question, images := none, streamingBehavior := none }) with
   | .error err => pure (.error err)
   | .ok state' => settleLoop hooks index state'
 
 /-- Report a typed failure and reap the child before returning a nonzero exit code. -/
 private def typedFailure (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
-    (stage : String) (err : ConverseError) : LeanIn.Task.EAsync IO.Error UInt32 := do
+    (stage : String) (err : SessionError) : LeanIn.Task.EAsync IO.Error UInt32 := do
   say s!"error: {stage}: {repr err}"
   hooks.terminate
   pure 1
@@ -105,7 +105,7 @@ private def questionThree : String :=
 because the session carried the first two), clean drain and teardown. -/
 private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
     LeanIn.Task.EAsync IO.Error UInt32 := do
-  match ← Converse.handshake hooks with
+  match ← Session.handshake hooks with
   | .error err => typedFailure hooks "handshake" err
   | .ok state0 =>
       match ← ask hooks 1 questionOne state0 with
@@ -117,7 +117,7 @@ private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
               match ← ask hooks 3 questionThree state2 with
               | .error err => typedFailure hooks "question 3" err
               | .ok state3 =>
-                  match ← Converse.teardown hooks 10000 state3 with
+                  match ← Session.teardown hooks 10000 state3 with
                   | .error err => typedFailure hooks "teardown" err
                   | .ok _ => pure 0
 

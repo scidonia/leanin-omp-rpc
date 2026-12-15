@@ -1,10 +1,9 @@
-import OmpRpc.Converse
 import OmpRpc.Session
 import OmpRpc.Value
 import OmpRpc.Wire
 
-/-! Executed checks for the pure `OmpRpc.Converse` submission and correlation core.
-Every scenario drives the public `Converse.submit` and `Converse.step` entry points over
+/-! Executed checks for the pure `OmpRpc.Session` submission and correlation core.
+Every scenario drives the public `Session.submit` and `Session.step` entry points over
 deterministic scripted frames and exits nonzero on any mismatch. Fixtures are
 hand-written sanitized JSONL read by this harness only. -/
 
@@ -57,15 +56,15 @@ private def report (id : String) (setupError : Option String)
           IO.println s!"FAIL {id} {a.label}: {a.detail}"
         pure failed.length
 
-private def submitOk (state : ConverseState) (request : ConverseRequest) :
-    Except String (Frame × ConverseState) :=
-  match Converse.submit state request with
+private def submitOk (state : SessionDriverState) (request : SessionRequest) :
+    Except String (Frame × SessionDriverState) :=
+  match Session.submit state request with
   | .ok result => .ok result
   | .error err => .error s!"submit refused: {reprStr err}"
 
-private def stepOk (state : ConverseState) (frame : Frame) :
-    Except String ConverseStep :=
-  match Converse.step state frame with
+private def stepOk (state : SessionDriverState) (frame : Frame) :
+    Except String SessionStep :=
+  match Session.step state frame with
   | .ok result => .ok result
   | .error err => .error s!"step refused: {reprStr err}"
 
@@ -93,7 +92,7 @@ private def completionStr : PromptCompletion → String
         | .error => "error"
       s!"result({agentInvoked},{statusLabel})"
 
-private def eventStr : ConverseEvent → String
+private def eventStr : SessionEvent → String
   | .completed id command response =>
       s!"completed({id},{command},{encodeFrame response})"
   | .failed command id error code =>
@@ -109,22 +108,22 @@ private def eventStr : ConverseEvent → String
   | .messageDelivered messageId _ => s!"messageDelivered({reprStr messageId})"
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
 
-private def eventsStr (events : List ConverseEvent) : String :=
+private def eventsStr (events : List SessionEvent) : String :=
   events.foldl (fun acc event => acc ++ eventStr event ++ "; ") "(empty)"
 
-private def completedCount (id : String) (events : List ConverseEvent) : Nat :=
+private def completedCount (id : String) (events : List SessionEvent) : Nat :=
   (events.filter fun event =>
     match event with
     | .completed eventId _ _ => eventId == id
     | _ => false).length
 
-private def promptCompletedCount (id : String) (events : List ConverseEvent) : Nat :=
+private def promptCompletedCount (id : String) (events : List SessionEvent) : Nat :=
   (events.filter fun event =>
     match event with
     | .promptCompleted eventId _ => eventId == id
     | _ => false).length
 
-private def settledCount (events : List ConverseEvent) : Nat :=
+private def settledCount (events : List SessionEvent) : Nat :=
   (events.filter fun event =>
     match event with
     | .settled => true
@@ -138,7 +137,7 @@ private def runCV1 : IO Nat := do
   let bashParams : BashParams := { command := "ls", excludeFromContext := some true }
   let expectedBashParams : BashParams := { command := "ls", excludeFromContext := none }
   let result : Except String (List Assertion) := do
-    let (frame1, st1) ← submitOk ConverseState.new (.set_label labelParams)
+    let (frame1, st1) ← submitOk SessionDriverState.new (.set_label labelParams)
     let (frame2, st2) ← submitOk st1 (.prompt promptParams)
     let (frame3, st3) ← submitOk st2 (.bash bashParams)
     let expectedLabelFrame : Frame := .set_label (some "1") labelParams
@@ -174,13 +173,13 @@ private def runCV1 : IO Nat := do
 
 private def cv2Core (abort2 getState3 steer1 : Frame) : Except String (List Assertion) := do
   let steerParams : SteerParams := { message := "go", images := none }
-  let (_, st1) ← submitOk ConverseState.new (.steer steerParams)
+  let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
   let (_, st2) ← submitOk st1 .abort
   let (_, st3) ← submitOk st2 .get_state
   let step1 ← stepOk st3 abort2
   let step2 ← stepOk step1.state getState3
   let step3 ← stepOk step2.state steer1
-  let expectedEvents : List ConverseEvent :=
+  let expectedEvents : List SessionEvent :=
     [ .completed "2" "abort" abort2,
       .completed "3" "get_state" getState3,
       .completed "1" "steer" steer1 ]
@@ -219,7 +218,7 @@ private def runCV2 : IO Nat := do
   | .error message => report "CV2" (some message) []
 
 private def cv3Core (abort1 : Frame) : Except String (List Assertion) := do
-  let (_, st1) ← submitOk ConverseState.new .abort
+  let (_, st1) ← submitOk SessionDriverState.new .abort
   let step1 ← stepOk st1 abort1
   let step2 ← stepOk step1.state abort1
   pure
@@ -243,7 +242,7 @@ private def runCV3 : IO Nat := do
 
 private def cv4Core (failure abort2 : Frame) : Except String (List Assertion) := do
   let steerParams : SteerParams := { message := "go", images := none }
-  let (_, st1) ← submitOk ConverseState.new (.steer steerParams)
+  let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
   let failedStep ← stepOk st1 failure
   let (_, st2) ← submitOk failedStep.state .abort
   let nextStep ← stepOk st2 abort2
@@ -278,7 +277,7 @@ private def runCV4 : IO Nat := do
 private def cv5Core (ack promptResult : Frame) : Except String (List Assertion) := do
   let promptParams : PromptParams :=
     { message := "hello", images := none, streamingBehavior := none }
-  let (frame1, st1) ← submitOk ConverseState.new (.prompt promptParams)
+  let (frame1, st1) ← submitOk SessionDriverState.new (.prompt promptParams)
   let ackStep ← stepOk st1 ack
   let resultStep ← stepOk ackStep.state promptResult
   let duplicateStep ← stepOk resultStep.state promptResult
@@ -434,7 +433,7 @@ private def frameId? : Frame → Option String
   | .get_messages_page id _ => id
   | _ => none
 
-private def surfacePairs : List (ConverseRequest × Frame) :=
+private def surfacePairs : List (SessionRequest × Frame) :=
   let promptParams : PromptParams :=
     { message := "prompt-msg", images := none, streamingBehavior := none }
   let steerParams : SteerParams := { message := "steer-msg", images := none }
@@ -551,9 +550,9 @@ private def surfacePairs : List (ConverseRequest × Frame) :=
     (.get_messages, .get_messages (some "1")),
     (.get_messages_page pageParams, .get_messages_page (some "1") pageParams) ]
 
-private def checkSurfaceEntry (request : ConverseRequest) (expected : Frame) :
+private def checkSurfaceEntry (request : SessionRequest) (expected : Frame) :
     Except String (List Assertion) := do
-  let (frame, state) ← submitOk ConverseState.new request
+  let (frame, state) ← submitOk SessionDriverState.new request
   let wire := frameType expected
   pure
     [ checkBool s!"frame equality for {wire}"
@@ -569,7 +568,7 @@ private def checkSurfaceEntry (request : ConverseRequest) (expected : Frame) :
         (fun o => reprStr o) ]
 
 private partial def sweepSurface :
-    List (ConverseRequest × Frame) → Except String (List Assertion)
+    List (SessionRequest × Frame) → Except String (List Assertion)
   | [] => .ok []
   | (request, expected) :: rest => do
       let here ← checkSurfaceEntry request expected
@@ -582,7 +581,7 @@ private def runCV6 : IO Nat :=
   | .error message => report "CV6" (some message) []
 
 private def cv7Core (unknown99 noId abort1 : Frame) : Except String (List Assertion) := do
-  let (_, st1) ← submitOk ConverseState.new .abort
+  let (_, st1) ← submitOk SessionDriverState.new .abort
   let step1 ← stepOk st1 unknown99
   let step2 ← stepOk step1.state noId
   let step3 ← stepOk step2.state abort1
@@ -618,7 +617,7 @@ private def runCV7 : IO Nat := do
 private def cv8Core (failure getState2 : Frame) : Except String (List Assertion) := do
   let promptParams : PromptParams :=
     { message := "hello", images := none, streamingBehavior := none }
-  let (_, st1) ← submitOk ConverseState.new (.prompt promptParams)
+  let (_, st1) ← submitOk SessionDriverState.new (.prompt promptParams)
   let failStep ← stepOk st1 failure
   let (frame2, st2) ← submitOk failStep.state .get_state
   let nextStep ← stepOk st2 getState2
@@ -656,7 +655,7 @@ private def runCV8 : IO Nat := do
 
 private def cv9Core (ack promptResult : Frame) : Except String (List Assertion) := do
   let params : AbortAndPromptParams := { message := "aap-msg", images := none }
-  let (frame1, st1) ← submitOk ConverseState.new (.abort_and_prompt params)
+  let (frame1, st1) ← submitOk SessionDriverState.new (.abort_and_prompt params)
   let ackStep ← stepOk st1 ack
   let resultStep ← stepOk ackStep.state promptResult
   let dupStep ← stepOk resultStep.state promptResult
@@ -691,12 +690,12 @@ private def runCV9 : IO Nat := do
   | .error message => report "CV9" (some message) []
 
 private def cv10Core (ready getState2 : Frame) : Except String (List Assertion) := do
-  let fresh := ConverseState.new
+  let fresh := SessionDriverState.new
   let readyStep ← stepOk fresh ready
   let expectedReply : Frame :=
     Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
   let refusedOk :=
-    match Converse.step readyStep.state ready with
+    match Session.step readyStep.state ready with
     | .error err => err == .engineFailed .duplicateReady
     | .ok _ => false
   let (frame2, st2) ← submitOk readyStep.state .get_state
@@ -829,7 +828,7 @@ private def runScript {α : Type} (program : ScriptM α)
   program.run { pending := script }
 
 private def withOk {α : Type} (label : String)
-    (action : ScriptM (Except ConverseError α))
+    (action : ScriptM (Except SessionError α))
     (k : α → ScriptM (List Assertion)) : ScriptM (List Assertion) := do
   match ← action with
   | .error err => pure [checkBool label false s!"got error({reprStr err})"]
@@ -861,22 +860,22 @@ private def terminateCount (actions : List ScriptAction) : Nat :=
     | .terminate => true
     | _ => false).length
 
-private def pumpStr : ConversePump → String
+private def pumpStr : SessionPump → String
   | .line events replies =>
       s!"line(events={eventsStr events}, replies={replies.length})"
   | .parseError error => s!"parseError({reprStr error})"
   | .eof => "eof"
 
-private def stateBrief (state : ConverseState) : String :=
+private def stateBrief (state : SessionDriverState) : String :=
   s!"stretchOpen={state.stretchOpen} tornDown={state.tornDown} settled={state.engine.settled} nextId={state.engine.nextId} pending={reprStr state.engine.pendingCommands} events={eventsStr state.events} parseErrors={reprStr state.parseErrors}"
 
-private def converseResultStr (result : Except ConverseError ConverseState) : String :=
+private def converseResultStr (result : Except SessionError SessionDriverState) : String :=
   match result with
   | .error err => s!"error({reprStr err})"
   | .ok state => s!"ok({stateBrief state})"
 
 private def pumpResultStr
-    (result : Except ConverseError (ConversePump × ConverseState)) : String :=
+    (result : Except SessionError (SessionPump × SessionDriverState)) : String :=
   match result with
   | .error err => s!"error({reprStr err})"
   | .ok (pump, state) => s!"ok({pumpStr pump}, {stateBrief state})"
@@ -905,7 +904,7 @@ private def runCV11 : IO Nat := do
       .read (.ok (.line readyBytes)),
       .write (.ok ()),
       .read (.ok (.line negotiateRespBytes)) ]
-  let (result, st) := runScript (Converse.handshake scriptHooks) script
+  let (result, st) := runScript (Session.handshake scriptHooks) script
   let negotiateFrame : Frame :=
     Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
   let expectedLog : List ScriptAction :=
@@ -960,17 +959,17 @@ private def runCV12 : IO Nat := do
       .read (.ok (.line steerRespBytes)),
       .read (.ok (.line promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (out1, s2) =>
           withOk "send steer while prompt in flight succeeds"
-            (Converse.send scriptHooks s2 (.steer steerP)) fun s3 =>
-            withOk "pump steer response succeeds" (Converse.pump scriptHooks s3)
+            (Session.send scriptHooks s2 (.steer steerP)) fun s3 =>
+            withOk "pump steer response succeeds" (Session.pump scriptHooks s3)
               fun (out2, s4) =>
               withOk "pump prompt settlement succeeds"
-                (Converse.pump scriptHooks s4) fun (out3, s5) => do
+                (Session.pump scriptHooks s4) fun (out3, s5) => do
                 let current ← get
                 pure
                   [ checkBool "prompt submission opens the stretch"
@@ -1057,17 +1056,17 @@ private def runCV13 : IO Nat := do
       .read (.ok (.line promptResultBytes)),
       .read (.ok (.line followRespBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (out1, s2) =>
           withOk "send follow-up before settle succeeds"
-            (Converse.send scriptHooks s2 (.follow_up followP)) fun s3 =>
+            (Session.send scriptHooks s2 (.follow_up followP)) fun s3 =>
             withOk "pump settled prompt result succeeds"
-              (Converse.pump scriptHooks s3) fun (out4, s4) =>
+              (Session.pump scriptHooks s3) fun (out4, s4) =>
               withOk "pump follow-up response succeeds"
-                (Converse.pump scriptHooks s4) fun (out5, s5) => do
+                (Session.pump scriptHooks s4) fun (out5, s5) => do
                 let current ← get
                 pure
                   [ checkEq "prompt ack completes the in-flight prompt"
@@ -1145,19 +1144,19 @@ private def runCV14 : IO Nat := do
       .read (.ok (.line aapRespBytes)),
       .read (.ok (.line promptResult3Bytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send first prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump first prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump first prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (_, s2) =>
-          withOk "pump first settlement succeeds" (Converse.pump scriptHooks s2)
+          withOk "pump first settlement succeeds" (Session.pump scriptHooks s2)
             fun (out3, s3) =>
             withOk "send abort_and_prompt opens second stretch"
-              (Converse.send scriptHooks s3 (.abort_and_prompt aapP)) fun s4 =>
+              (Session.send scriptHooks s3 (.abort_and_prompt aapP)) fun s4 =>
               withOk "pump abort_and_prompt response succeeds"
-                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                (Session.pump scriptHooks s4) fun (out5, s5) =>
                 withOk "pump second settlement succeeds"
-                  (Converse.pump scriptHooks s5) fun (out6, s6) => do
+                  (Session.pump scriptHooks s5) fun (out6, s6) => do
                   let current ← get
                   pure
                     [ checkEq "first stretch settles once"
@@ -1237,16 +1236,16 @@ private def runCV15 : IO Nat := do
       .read (.ok (.line promptAckBytes)),
       .read (.ok (.line promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake recovers from a parse error" (Converse.handshake scriptHooks)
+    withOk "handshake recovers from a parse error" (Session.handshake scriptHooks)
       fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump recovers from a parse error" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump recovers from a parse error" (Session.pump scriptHooks s1)
           fun (out2, s2) =>
-          withOk "pump prompt ack after parse error" (Converse.pump scriptHooks s2)
+          withOk "pump prompt ack after parse error" (Session.pump scriptHooks s2)
             fun (out3, s3) =>
             withOk "pump prompt completion after parse error"
-              (Converse.pump scriptHooks s3) fun (out4, s4) => do
+              (Session.pump scriptHooks s3) fun (out4, s4) => do
               let current ← get
               let parseOutcomeOk :=
                 match out2 with
@@ -1306,40 +1305,40 @@ private def runCV16 : IO Nat := do
   let negotiateBytes := writeBytes (.negotiate_protocol (some "1")
     { protocolVersion := 2 })
   let getStateBytes := writeBytes (.get_state (some "1"))
-  let postReady : ConverseState :=
-    match Converse.step ConverseState.new readyFrame with
+  let postReady : SessionDriverState :=
+    match Session.step SessionDriverState.new readyFrame with
     | .ok stepped => stepped.state
-    | .error _ => ConverseState.new
+    | .error _ => SessionDriverState.new
 
   let script1 : List ScriptEntry := [.spawn (.error "exec failed")]
-  let (r1, st1) := runScript (Converse.handshake scriptHooks) script1
+  let (r1, st1) := runScript (Session.handshake scriptHooks) script1
 
   let script2 : List ScriptEntry :=
     [ .spawn (.ok ()),
       .read (.ok (.line readyBytes)),
       .write (.error "broken pipe") ]
-  let (r2, st2) := runScript (Converse.handshake scriptHooks) script2
+  let (r2, st2) := runScript (Session.handshake scriptHooks) script2
 
   let script3 : List ScriptEntry := [.read (.error "read broke")]
-  let (r3, st3) := runScript (Converse.pump scriptHooks ConverseState.new) script3
+  let (r3, st3) := runScript (Session.pump scriptHooks SessionDriverState.new) script3
 
   let script4 : List ScriptEntry := [.read (.ok .timedOut)]
-  let (r4, st4) := runScript (Converse.pump scriptHooks ConverseState.new) script4
+  let (r4, st4) := runScript (Session.pump scriptHooks SessionDriverState.new) script4
 
   let script5 : List ScriptEntry := [.read (.ok .eof)]
-  let (r5, st5) := runScript (Converse.pump scriptHooks ConverseState.new) script5
+  let (r5, st5) := runScript (Session.pump scriptHooks SessionDriverState.new) script5
 
   let script6 : List ScriptEntry := [.read (.ok (.line readyBytes))]
-  let (r6, st6) := runScript (Converse.pump scriptHooks postReady) script6
+  let (r6, st6) := runScript (Session.pump scriptHooks postReady) script6
 
   let script7 : List ScriptEntry := [.write (.error "pipe closed")]
   let (r7, st7) := runScript
-    (Converse.send scriptHooks ConverseState.new .get_state) script7
+    (Session.send scriptHooks SessionDriverState.new .get_state) script7
 
   let script8 : List ScriptEntry :=
     [ .read (.ok (.line readyBytes)),
       .write (.error "reply write failed") ]
-  let (r8, st8) := runScript (Converse.pump scriptHooks ConverseState.new) script8
+  let (r8, st8) := runScript (Session.pump scriptHooks SessionDriverState.new) script8
 
   let spawnFailureOk :=
     match r1 with
@@ -1359,7 +1358,7 @@ private def runCV16 : IO Nat := do
     | _ => false
   let eofOk :=
     match r5 with
-    | .ok (.eof, state) => state == ConverseState.new
+    | .ok (.eof, state) => state == SessionDriverState.new
     | _ => false
   let engineFailureOk :=
     match r6 with
@@ -1423,11 +1422,11 @@ private def runCV17 : IO Nat := do
       .readLine none,
       .write (writeBytes promptFrame) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 => do
         let before ← get
-        match ← Converse.teardown scriptHooks budget s1 with
+        match ← Session.teardown scriptHooks budget s1 with
         | .error err =>
             let after ← get
             let refusedTyped :=
@@ -1503,27 +1502,27 @@ private def runCV18 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (_, s2) =>
           withOk "send follow-up succeeds"
-            (Converse.send scriptHooks s2 (.follow_up followP)) fun s3 =>
-            withOk "pump prompt settlement succeeds" (Converse.pump scriptHooks s3)
+            (Session.send scriptHooks s2 (.follow_up followP)) fun s3 =>
+            withOk "pump prompt settlement succeeds" (Session.pump scriptHooks s3)
               fun (_, s4) =>
               withOk "teardown after settle succeeds"
-                (Converse.teardown scriptHooks budget s4) fun torn => do
-                let secondResult ← Converse.teardown scriptHooks budget torn
+                (Session.teardown scriptHooks budget s4) fun torn => do
+                let secondResult ← Session.teardown scriptHooks budget torn
                 let secondRefused :=
                   match secondResult with
                   | .error (.teardownAfterTeardown) => true
                   | _ => false
                 let submitRefused :=
-                  match Converse.submit torn .get_state with
+                  match Session.submit torn .get_state with
                   | .error (.submissionAfterTeardown) => true
                   | _ => false
-                let sendResult ← Converse.send scriptHooks torn .get_state
+                let sendResult ← Session.send scriptHooks torn .get_state
                 let sendRefused :=
                   match sendResult with
                   | .error (.submissionAfterTeardown) => true
@@ -1598,14 +1597,14 @@ private def runCV19 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (_, s2) =>
-          withOk "pump prompt settlement succeeds" (Converse.pump scriptHooks s2)
+          withOk "pump prompt settlement succeeds" (Session.pump scriptHooks s2)
             fun (_, s3) => do
-            match ← Converse.teardown scriptHooks budget s3 with
+            match ← Session.teardown scriptHooks budget s3 with
             | .error err =>
                 let current ← get
                 let timedOutTyped :=
@@ -1644,8 +1643,8 @@ private def runCV20 : IO Nat := do
       .read (.error "read broke"),
       .terminate ]
   let programA : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 => do
-      match ← Converse.teardown scriptHooks budget s0 with
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 => do
+      match ← Session.teardown scriptHooks budget s0 with
       | .error err =>
           let readFailedOk :=
             match err with
@@ -1663,7 +1662,7 @@ private def runCV20 : IO Nat := do
       .write (.error "reply write failed"),
       .terminate ]
   let programB : ScriptM (List Assertion) := do
-    match ← Converse.teardown scriptHooks budget ConverseState.new with
+    match ← Session.teardown scriptHooks budget SessionDriverState.new with
     | .error err =>
         let writeFailedOk :=
           match err with
@@ -1675,16 +1674,16 @@ private def runCV20 : IO Nat := do
         pure [checkBool "drain reply write failure must fail" false "got ok state"]
   let (assertionsB, stB) := runScript programB scriptB
 
-  let postReady : ConverseState :=
-    match Converse.step ConverseState.new readyFrame with
+  let postReady : SessionDriverState :=
+    match Session.step SessionDriverState.new readyFrame with
     | .ok stepped => stepped.state
-    | .error _ => ConverseState.new
+    | .error _ => SessionDriverState.new
   let scriptC : List ScriptEntry :=
     [ .closeStdin,
       .read (.ok (.line readyBytes)),
       .terminate ]
   let programC : ScriptM (List Assertion) := do
-    match ← Converse.teardown scriptHooks budget postReady with
+    match ← Session.teardown scriptHooks budget postReady with
     | .error err =>
         let engineFailedOk :=
           match err with
@@ -1753,23 +1752,23 @@ private def runCV21 : IO Nat := do
         .readLine (some budget),
         .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 => do
         let before ← get
-        let midResult ← Converse.teardown scriptHooks budget s1
+        let midResult ← Session.teardown scriptHooks budget s1
         let after ← get
         let midRefused :=
           match midResult with
           | .error (.teardownWithOpenStretch) => true
           | _ => false
-        withOk "pump prompt failure succeeds" (Converse.pump scriptHooks s1)
+        withOk "pump prompt failure succeeds" (Session.pump scriptHooks s1)
           fun (out, s2) =>
           withOk "teardown after rejected prompt succeeds"
-            (Converse.teardown scriptHooks budget s2) fun torn => do
+            (Session.teardown scriptHooks budget s2) fun torn => do
             let current ← get
             let postSubmitRefused :=
-              match Converse.submit torn .get_state with
+              match Session.submit torn .get_state with
               | .error (.submissionAfterTeardown) => true
               | _ => false
             pure
@@ -1852,35 +1851,35 @@ private def runCV22 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt A succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptA)) fun s1 =>
+        (Session.send scriptHooks s0 (.prompt promptA)) fun s1 =>
         withOk "send prompt B succeeds"
-          (Converse.send scriptHooks s1 (.prompt promptB)) fun s2 =>
-          withOk "pump prompt B failure succeeds" (Converse.pump scriptHooks s2)
+          (Session.send scriptHooks s1 (.prompt promptB)) fun s2 =>
+          withOk "pump prompt B failure succeeds" (Session.pump scriptHooks s2)
             fun (out3, s3) => do
             let beforeFirst ← get
-            let firstTeardown ← Converse.teardown scriptHooks budget s3
+            let firstTeardown ← Session.teardown scriptHooks budget s3
             let afterFirst ← get
             let firstRefused :=
               match firstTeardown with
               | .error (.teardownWithOpenStretch) => true
               | _ => false
             withOk "send steer succeeds"
-              (Converse.send scriptHooks s3 (.steer steerP)) fun s4 =>
-              withOk "pump steer failure succeeds" (Converse.pump scriptHooks s4)
+              (Session.send scriptHooks s3 (.steer steerP)) fun s4 =>
+              withOk "pump steer failure succeeds" (Session.pump scriptHooks s4)
                 fun (out5, s5) => do
                 let beforeSecond ← get
-                let secondTeardown ← Converse.teardown scriptHooks budget s5
+                let secondTeardown ← Session.teardown scriptHooks budget s5
                 let afterSecond ← get
                 let secondRefused :=
                   match secondTeardown with
                   | .error (.teardownWithOpenStretch) => true
                   | _ => false
                 withOk "pump prompt A failure succeeds"
-                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  (Session.pump scriptHooks s5) fun (out6, s6) =>
                   withOk "teardown after last opener failure succeeds"
-                    (Converse.teardown scriptHooks budget s6) fun torn => do
+                    (Session.teardown scriptHooks budget s6) fun torn => do
                     let current ← get
                     pure
                       [ checkBool "two prompts under one stretch: open, unsettled, both openers"
@@ -1996,25 +1995,25 @@ private def runCV23 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (out2, s2) =>
           withOk "send abort mid-cycle succeeds"
-            (Converse.send scriptHooks s2 .abort) fun s3 =>
-            withOk "pump abort response succeeds" (Converse.pump scriptHooks s3)
+            (Session.send scriptHooks s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (Session.pump scriptHooks s3)
               fun (out4, s4) =>
               withOk "pump aborted settled result succeeds"
-                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                (Session.pump scriptHooks s4) fun (out5, s5) =>
                 withOk "send next prompt after abort succeeds"
-                  (Converse.send scriptHooks s5 (.prompt promptP2)) fun s6 =>
+                  (Session.send scriptHooks s5 (.prompt promptP2)) fun s6 =>
                   withOk "pump next prompt ack succeeds"
-                    (Converse.pump scriptHooks s6) fun (out7, s7) =>
+                    (Session.pump scriptHooks s6) fun (out7, s7) =>
                     withOk "pump next prompt settlement succeeds"
-                      (Converse.pump scriptHooks s7) fun (out8, s8) =>
+                      (Session.pump scriptHooks s7) fun (out8, s8) =>
                       withOk "teardown after final settle succeeds"
-                        (Converse.teardown scriptHooks budget s8) fun torn => do
+                        (Session.teardown scriptHooks budget s8) fun torn => do
                         let current ← get
                         pure
                           [ checkBool "prompt submission opens the stretch"
@@ -2141,23 +2140,23 @@ private def runCV24 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send bash succeeds"
-        (Converse.send scriptHooks s0 (.bash bashParams)) fun s1 =>
+        (Session.send scriptHooks s0 (.bash bashParams)) fun s1 =>
         withOk "send abort_bash mid-flight succeeds"
-          (Converse.send scriptHooks s1 .abort_bash) fun s2 =>
-          withOk "pump abort_bash response succeeds" (Converse.pump scriptHooks s2)
+          (Session.send scriptHooks s1 .abort_bash) fun s2 =>
+          withOk "pump abort_bash response succeeds" (Session.pump scriptHooks s2)
             fun (out3, s3) =>
-            withOk "pump cancelled bash response succeeds" (Converse.pump scriptHooks s3)
+            withOk "pump cancelled bash response succeeds" (Session.pump scriptHooks s3)
               fun (out4, s4) =>
-              withOk "pump duplicate bash response succeeds" (Converse.pump scriptHooks s4)
+              withOk "pump duplicate bash response succeeds" (Session.pump scriptHooks s4)
                 fun (out5, s5) =>
                 withOk "send get_state after cancel succeeds"
-                  (Converse.send scriptHooks s5 .get_state) fun s6 =>
-                  withOk "pump get_state response succeeds" (Converse.pump scriptHooks s6)
+                  (Session.send scriptHooks s5 .get_state) fun s6 =>
+                  withOk "pump get_state response succeeds" (Session.pump scriptHooks s6)
                     fun (out7, s7) =>
                     withOk "teardown after bash cancel succeeds"
-                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      (Session.teardown scriptHooks budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkBool "bash submission registers awaiting correlation without opening a stretch"
@@ -2263,23 +2262,23 @@ private def runCV25 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send abort_and_restore_queue succeeds"
-        (Converse.send scriptHooks s0 .abort_and_restore_queue) fun s1 =>
+        (Session.send scriptHooks s0 .abort_and_restore_queue) fun s1 =>
         withOk "send abort_and_deliver_queue succeeds"
-          (Converse.send scriptHooks s1 .abort_and_deliver_queue) fun s2 =>
+          (Session.send scriptHooks s1 .abort_and_deliver_queue) fun s2 =>
           withOk "send cancel_subagent succeeds"
-            (Converse.send scriptHooks s2 (.cancel_subagent cancelParams)) fun s3 =>
-            withOk "pump cancel_subagent response succeeds" (Converse.pump scriptHooks s3)
+            (Session.send scriptHooks s2 (.cancel_subagent cancelParams)) fun s3 =>
+            withOk "pump cancel_subagent response succeeds" (Session.pump scriptHooks s3)
               fun (out4, s4) =>
-              withOk "pump restore queue response succeeds" (Converse.pump scriptHooks s4)
+              withOk "pump restore queue response succeeds" (Session.pump scriptHooks s4)
                 fun (out5, s5) =>
-                withOk "pump deliver queue response succeeds" (Converse.pump scriptHooks s5)
+                withOk "pump deliver queue response succeeds" (Session.pump scriptHooks s5)
                   fun (out6, s6) =>
-                  withOk "pump duplicate restore response succeeds" (Converse.pump scriptHooks s6)
+                  withOk "pump duplicate restore response succeeds" (Session.pump scriptHooks s6)
                     fun (out7, s7) =>
                     withOk "teardown after abort/cancel family succeeds"
-                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      (Session.teardown scriptHooks budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkEq "abort family registers all three commands awaiting"
@@ -2389,25 +2388,25 @@ private def runCV26 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (out2, s2) =>
           withOk "send abort mid-cycle succeeds"
-            (Converse.send scriptHooks s2 .abort) fun s3 =>
-            withOk "pump abort response succeeds" (Converse.pump scriptHooks s3)
+            (Session.send scriptHooks s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (Session.pump scriptHooks s3)
               fun (out4, s4) =>
               withOk "pump unsettled aborted result succeeds"
-                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                (Session.pump scriptHooks s4) fun (out5, s5) =>
                 withOk "pump session_settled succeeds"
-                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  (Session.pump scriptHooks s5) fun (out6, s6) =>
                   withOk "send get_state after abort settle succeeds"
-                    (Converse.send scriptHooks s6 .get_state) fun s7 =>
+                    (Session.send scriptHooks s6 .get_state) fun s7 =>
                     withOk "pump get_state response succeeds"
-                      (Converse.pump scriptHooks s7) fun (out8, s8) =>
+                      (Session.pump scriptHooks s7) fun (out8, s8) =>
                       withOk "teardown after deferred abort settle succeeds"
-                        (Converse.teardown scriptHooks budget s8) fun torn => do
+                        (Session.teardown scriptHooks budget s8) fun torn => do
                         let current ← get
                         pure
                           [ checkEq "prompt ack completes the prompt command"
@@ -2512,23 +2511,23 @@ private def runCV27 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
       withOk "send prompt succeeds"
-        (Converse.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+        (Session.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
           fun (out2, s2) =>
           withOk "pump first settlement succeeds"
-            (Converse.pump scriptHooks s2) fun (out3, s3) =>
+            (Session.pump scriptHooks s2) fun (out3, s3) =>
             withOk "send second prompt re-arms the stretch"
-              (Converse.send scriptHooks s3 (.prompt promptP2)) fun s4 =>
+              (Session.send scriptHooks s3 (.prompt promptP2)) fun s4 =>
               withOk "pump deferred twin succeeds"
-                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                (Session.pump scriptHooks s4) fun (out5, s5) =>
                 withOk "pump second prompt ack succeeds"
-                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  (Session.pump scriptHooks s5) fun (out6, s6) =>
                   withOk "pump second settlement succeeds"
-                    (Converse.pump scriptHooks s6) fun (out7, s7) =>
+                    (Session.pump scriptHooks s6) fun (out7, s7) =>
                     withOk "teardown after final settle succeeds"
-                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      (Session.teardown scriptHooks budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkBool "prompt submission opens the stretch"

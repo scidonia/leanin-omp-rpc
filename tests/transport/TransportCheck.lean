@@ -189,7 +189,7 @@ private def decodeFixtureFrame (label text : String) : IO Frame := do
 private def promptParams (message : String) : PromptParams :=
   { message := message, images := none, streamingBehavior := none }
 
-private def sessionConfig (deadline : Nat) : SessionConfig :=
+private def sessionConfig (deadline : Nat) : SessionRunConfig :=
   { prompt := promptParams "hello", shutdownDeadlineMs := deadline }
 
 private def containsSubstr (haystack needle : String) : Bool :=
@@ -209,29 +209,29 @@ private def completionStr : PromptCompletion → String
   | .result agentInvoked status error =>
       s!"result({agentInvoked},{promptStatusStr status},{promptErrorStr error})"
 
-private def outcomeStr : EngineOutcome → String
-  | .correlatedResponse id command response =>
-      s!"correlatedResponse({id},{command},{encodeFrame response})"
+private def eventStr : SessionEvent → String
+  | .completed id command response =>
+      s!"completed({id},{command},{encodeFrame response})"
+  | .failed command id error code =>
+      s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .staleCompletion id command frame =>
+      s!"staleCompletion({id},{command},{encodeFrame frame})"
+  | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
   | .promptCompleted id completion => s!"promptCompleted({id},{completionStr completion})"
   | .promptNotAccepted id error code =>
       s!"promptNotAccepted({id},{reprStr error},{reprStr code})"
-  | .stalePromptCompletion id completion =>
-      s!"stalePromptCompletion({id},{completionStr completion})"
-  | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
   | .yielded => "yielded"
   | .settled => "settled"
-  | .messageDelivered messageId message =>
-      s!"messageDelivered({reprStr messageId},{encodeFrame (.message_end message messageId)})"
-  | .messageMismatch messageId assembled =>
-      s!"messageMismatch({reprStr messageId},{encodeFrame (.message_end (.assistant assembled) messageId)})"
+  | .messageDelivered messageId _ => s!"messageDelivered({reprStr messageId})"
+  | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
 
-private def outcomesStr (outcomes : List EngineOutcome) : String :=
-  "[" ++ String.intercalate ", " (outcomes.map outcomeStr) ++ "]"
+private def eventsStr (events : List SessionEvent) : String :=
+  "[" ++ String.intercalate ", " (events.map eventStr) ++ "]"
 
-private def resultStr : Except SessionError SessionSummary → String
+private def resultStr : Except SessionError SessionDriverState → String
   | .error err => s!"error({reprStr err})"
-  | .ok summary =>
-      s!"ok(outcomes={outcomesStr summary.outcomes}, parseErrors={reprStr summary.parseErrors}, settled={summary.state.settled})"
+  | .ok state =>
+      s!"ok(events={eventsStr state.events}, parseErrors={reprStr state.parseErrors}, settled={state.engine.settled})"
 
 private def readResultStr : Except String SessionRead → String
   | .error detail => s!"error({reprStr detail})"
@@ -300,23 +300,23 @@ private def runTX5 (fakeChild : String) : IO Nat := do
       let options : SpawnOptions :=
         { program := fakeChild,
           extraArgs := [fixturePath "fake_lifecycle.jsonl"] }
-      let expected : List EngineOutcome :=
-        [ .correlatedResponse "1" "negotiate_protocol" negotiateFrame,
+      let expected : List SessionEvent :=
+        [ .completed "1" "negotiate_protocol" negotiateFrame,
           .promptCompleted "2" (.result true .completed none),
           .settled ]
       let result ← runSession options (sessionConfig 10000)
       let assertions : List Assertion :=
         match result with
         | .error err =>
-            [ checkBool "runSession returned ok summary" false
+            [ checkBool "runSession returned ok finalState" false
                 s!"got error({reprStr err})" ]
-        | .ok summary =>
-            [ checkEq "outcomes bind decoded negotiate response and completion"
-                summary.outcomes expected outcomesStr,
-              checkEq "parseErrors empty" summary.parseErrors ([] : List WireError)
+        | .ok finalState =>
+            [ checkEq "events bind decoded negotiate response and completion"
+                finalState.events expected eventsStr,
+              checkEq "parseErrors empty" finalState.parseErrors ([] : List WireError)
                 (fun errs => reprStr errs),
-              checkBool "state.settled" summary.state.settled
-                s!"settled={summary.state.settled}" ]
+              checkBool "engine settled" finalState.engine.settled
+                s!"settled={finalState.engine.settled}" ]
       report "TX5" assertions
   | _ =>
       report "TX5"
@@ -551,7 +551,7 @@ private def runTX11 (fakeChild : String) : IO Nat := do
   let options : SpawnOptions :=
     { program := fakeChild,
       extraArgs := [fixturePath "fake_lifecycle.jsonl", "--close-stdin"] }
-  let outcome : Except IO.Error (Except SessionError SessionSummary) ←
+  let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
     try
       pure (.ok (← runSession options (sessionConfig 10000)))
     catch e =>

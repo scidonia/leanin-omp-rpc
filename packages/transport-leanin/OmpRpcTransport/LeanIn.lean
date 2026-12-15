@@ -16,7 +16,7 @@ delta merging, and child environment assembly (Linux only for 0.1.0);
 `OmpRpcTransport.LeanIn.LineBuffer` for JSONL line assembly over chunk reads with the
 lenient EOF remainder policy; and `OmpRpcTransport.LeanIn.Child` for the real
 `SessionHooks` over a LeanIn child process (`makeHooks`) and the top-level session runner
-(`runSession : SpawnOptions → SessionConfig → IO (Except SessionError SessionSummary)`),
-which drives `Session.run` in one LeanIn `EAsync IO.Error` program on a single-worker
-executor.
+(`runSession : SpawnOptions → SessionRunConfig → IO (Except SessionError SessionDriverState)`),
+which drives `Session.handshake`, `Session.send`, `Session.pump`, and `Session.teardown` in
+one LeanIn `EAsync IO.Error` program on a single-worker executor.
 -/
