@@ -140,10 +140,10 @@ base are run records, not recorded here.
   `ConverseError.shutdownDeadlineExpired`, no `teardownAfterTeardown`, and no write or
   match of `tornDown := true`. Two declarations reserved by the pure-core surface exist
   there
-  but carry no boundary: `teardownWithOpenStretch` is declared on `ConverseError`
-  (OmpRpc/Converse.lean:95 at `7aebba1`) yet never constructed and never matched by any
-  code, and the `tornDown` field is declared (Converse.lean:226) and read only by
-  `Converse.submit`'s post-teardown refusal guard (Converse.lean:361) — nothing sets it
+  but carry no boundary: `teardownWithOpenStretch` is declared on `ConverseError` in
+  `OmpRpc/Converse.lean` at `7aebba1` yet never constructed and never matched by any
+  code, and the `tornDown` field is declared there and read only by `Converse.submit`'s
+  post-teardown refusal guard — nothing sets it
   true, because no teardown route exists to raise or record either. The absence is the
   route, not the identifiers.
   Equivalent-exposure check, named: `Session.run` at that revision walks spawn,
@@ -153,9 +153,9 @@ base are run records, not recorded here.
   semantics — so it is not the same boundary under another name. Affirmative control for
   the detector, with these anchors: it finds `Session.run`
   (Session.lean:208), `SessionError.shutdownDeadlineExpired` (Session.lean:66),
-  `SessionHooks` (Session.lean:89), and `Converse.handshake` (Converse.lean:546),
-  `Converse.send` (:555), `Converse.pump` (:569) at that revision (the driver surface as
-  it stood). No
+  `SessionHooks` (Session.lean:89) — anchors into files this item never changed — and
+  `Converse.handshake`, `Converse.send`, and `Converse.pump` in `OmpRpc/Converse.lean`
+  at that revision, cited by symbol (the driver surface as it stood). No
   cut is constructed: the contract runs green against the current tree bytes.
   For CV21–CV22 the classification is `red`, reproducing an existing defect. The
   nominated base is the commit that landed teardown without the stretch-failure rule
