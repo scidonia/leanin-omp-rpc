@@ -192,6 +192,30 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "the checks pin what actually ran: the mid-session write failure is deterministic through the public runner, the terminate surfacing rules live in the module contract with the injectability fence stated in the record, and the rates are measured (about 5 percent per cycle pre-fix, 180/180 no-reap reconstruction, 700 post-fix stress cycles) — evidence rows updated to the pinned reality per the determinism-standard steering",
+      "changes": [
+        {
+          "item": "P9",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "tests/transport/run.sh: a teardown stress repetition — consecutive spawn, exercise and terminate cycles — completes with no loop-release guard exception",
+            "tests/transport/run.sh: an injected hook-sequence failure still reaps its child before the loop releases",
+            "tests/transport/run.sh: kill and wait failures surface as typed errors instead of being discarded",
+            "the full gate green on consecutive runs after the fix, where the pre-fix race was observed at roughly one run in five"
+          ],
+          "to": [
+            "tests/transport/run.sh: a teardown stress repetition — consecutive spawn, exercise and terminate cycles — completes with no loop-release guard exception",
+            "tests/transport/run.sh: a deterministic mid-session write failure driven through the public runner returns the typed write failure after reaping the child, with the loop releasing cleanly",
+            "the transport's terminate contract in packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean: wait failures surface as typed errors, kill failures surface beside an unresolved wait, and a kill refusal beside a resolved wait stays silent; tests/transport/run.sh pins terminate after a self-exited child completing without error",
+            "the full gate green on consecutive runs after the fix; the pre-fix loop-release guard refusal measured at about 5% per cycle and 180/180 across the 9-run no-reap reconstruction, and the post-fix instrument is the 100-cycle TX10 stress, green across 700 recorded cycles"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -367,8 +391,13 @@ no further than the values it builds arguments from.
       "id": "P8",
       "title": "0.1.0 documentation",
       "outcome": "The README and AGENTS.md describe the shipped 0.1.0 surface — modules, packages, build, and every recorded check command — each claim verified against a clean checkout of the final tree.",
-      "dependsOn": ["P7"],
-      "ownedPaths": ["README.md", "AGENTS.md"],
+      "dependsOn": [
+        "P7"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/p8-docs",
@@ -382,16 +411,21 @@ no further than the values it builds arguments from.
       "id": "P9",
       "title": "Transport child reaping",
       "outcome": "Every child the transport spawns is killed and awaited on every path — success and error — with kill and wait failures surfaced as typed errors rather than discarded, so releasing the loop never finds a live owned child and the gate passes deterministically across repeated runs.",
-      "dependsOn": ["P7"],
-      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "dependsOn": [
+        "P7"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/transport/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p9-reaping",
       "evidence": [
         "tests/transport/run.sh: a teardown stress repetition — consecutive spawn, exercise and terminate cycles — completes with no loop-release guard exception",
-        "tests/transport/run.sh: an injected hook-sequence failure still reaps its child before the loop releases",
-        "tests/transport/run.sh: kill and wait failures surface as typed errors instead of being discarded",
-        "the full gate green on consecutive runs after the fix, where the pre-fix race was observed at roughly one run in five"
+        "tests/transport/run.sh: a deterministic mid-session write failure driven through the public runner returns the typed write failure after reaping the child, with the loop releasing cleanly",
+        "the transport's terminate contract in packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean: wait failures surface as typed errors, kill failures surface beside an unresolved wait, and a kill refusal beside a resolved wait stays silent; tests/transport/run.sh pins terminate after a self-exited child completing without error",
+        "the full gate green on consecutive runs after the fix; the pre-fix loop-release guard refusal measured at about 5% per cycle and 180/180 across the 9-run no-reap reconstruction, and the post-fix instrument is the 100-cycle TX10 stress, green across 700 recorded cycles"
       ],
       "commit": "fix: reap transport children on every path"
     }
