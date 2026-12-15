@@ -267,26 +267,36 @@ def makeHooks (options : SpawnOptions) :
         match st.process with
         | none => pure (.error "child is not spawned")
         | some process =>
-            writeAll stream (LeanIn.Net.Process.stdin process) bytes 0 1024
+            match LeanIn.Net.Process.stdin process with
+            | some conn => writeAll stream conn bytes 0 1024
+            | none =>
+                pure (.error
+                  "child stdin is not available (inherited descriptor without a managed pipe end)")
     , readLine := fun budget => do
         let st ← ioAct state.get
         match st.process with
         | none => pure (.error "child is not spawned")
         | some process =>
-            let stdout := LeanIn.Net.Process.stdout process
-            let assembly := assembleLine state stream stdout
-            match budget with
-            | none => assembly
-            | some ms =>
-                match ← withTimeoutExcept clock ms assembly with
-                | none => pure (.ok .timedOut)
-                | some result => pure result
+            match LeanIn.Net.Process.stdout process with
+            | some stdout =>
+                let assembly := assembleLine state stream stdout
+                match budget with
+                | none => assembly
+                | some ms =>
+                    match ← withTimeoutExcept clock ms assembly with
+                    | none => pure (.ok .timedOut)
+                    | some result => pure result
+            | none =>
+                pure (.error
+                  "child stdout is not available (inherited descriptor without a managed pipe end)")
     , closeStdin := do
         let st ← ioAct state.get
         match st.process with
         | none => pure ()
         | some process =>
-            stream.close (LeanIn.Net.Process.stdin process)
+            match LeanIn.Net.Process.stdin process with
+            | some conn => stream.close conn
+            | none => pure ()
     , terminate := reapChild state
     }
 
