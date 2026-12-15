@@ -117,8 +117,8 @@ private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
 /-- Build the hooks over default spawn options (program `omp`, new session, default model),
 run the drive program on a single-worker executor, and exit 0 on success or nonzero with a
 diagnostic on any typed failure or outer `IO.Error`. -/
-def main : IO UInt32 := do
-  let hooks ← makeHooks ({} : SpawnOptions)
+def main (args : List String) : IO UInt32 := do
+  let hooks ← makeHooks ({ model := args.head? } : SpawnOptions)
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
     match ← captureError (drive hooks) with
