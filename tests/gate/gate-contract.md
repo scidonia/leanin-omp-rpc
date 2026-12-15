@@ -39,6 +39,9 @@ the build and check areas so the copies do not recurse into the harness.
   repository.
 - **Then:** `lake build` succeeds, every recorded check area (`tests/wire/run.sh`,
   `tests/chunk/run.sh`, `tests/spawn/run.sh`, `tests/engine/run.sh`,
-  `tests/session/run.sh`, `tests/message/run.sh`, `tests/transport/run.sh`) runs and
+  `tests/session/run.sh`, `tests/message/run.sh`, `tests/transport/run.sh`) — where
+  `tests/session/` is the long-lived session driver's area, renamed from
+  `tests/converse/` when the driver became the library's session and the one-shot
+  lifecycle area was retired — runs and
   passes, and the gate exits zero.
 - **Why:** A passing tree builds the library and leaves every check area green.
