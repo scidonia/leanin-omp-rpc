@@ -375,10 +375,13 @@ boundary, given, when, and observable outcome.
   `decodeFrame`; fixture `response_bash_1.jsonl` as the affirmative control.
 - **When:** Each v1-only `ready` frame is fed to `Engine.step` from the same submitted
   state; then the response for the previously submitted id "1" is fed to that same state.
-- **Then:** Each `ready` step returns exactly `.error (.protocolUnsupported [1])`, with
-  no reply emitted. The caller-kept state is unchanged (still `negotiated == false`, with
-  its pending command entry and counter intact) and usable: the affirmative control still
-  correlates the submitted id "1" as `[.correlatedResponse "1" "bash" <frame>]`.
+- **Then:** Each `ready` step returns exactly `.error (.protocolUnsupported [1])`, and the
+  refused step structurally carries no reply — the `Except` error carries no
+  `EngineStep`, so no reply is emitted; the executed check pins this by exact error
+  equality, which cannot hold alongside any reply. The caller-kept state is unchanged
+  (still `negotiated == false`, with its pending command entry and counter intact) and
+  usable: the affirmative control still correlates the submitted id "1" as
+  `[.correlatedResponse "1" "bash" <frame>]`.
 - **Why:** A server offering no version 2 is refused with the exact offered list, and the
   refusal leaves the caller's state intact and able to correlate existing commands.
 
@@ -433,7 +436,11 @@ boundary, given, when, and observable outcome.
   registered (`pendingCommands == [("1", "bash")]`, `nextId == 2`). After the
   no-capability `ready` (which negotiated under id "1"), the rendered frame is exactly
   `Frame.bash (some "2")` with `excludeFromContext := none`, the assigned id "2" showing
-  negotiation consumed the counter, and the entry registers as `("2", "bash")`. After
+  negotiation consumed the counter, and the entry registers as `("2", "bash")`. The
+  preceding `ready` step's replies are exactly
+  `[Frame.negotiate_protocol (some "1") { protocolVersion := 2 }]` with
+  `supportsBashExcludeFromContext == false`, which is what the withheld rendering
+  follows from. After
   the capability-advertising `ready`, the same `some true` request renders
   `Frame.bash (some "2")` with `excludeFromContext := some true` verbatim, and the
   caller-supplied `none` renders `excludeFromContext := none`, never invented to `some`.
