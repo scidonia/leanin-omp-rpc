@@ -1,8 +1,8 @@
 import OmpRpcTransport.LeanIn
 
-/-! Executed behavior checks for `OmpRpcTransport.LeanIn`: the `Env` and `LineBuffer`
-surfaces (environment merging, parent-environment parsing, child-environment assembly over
-the real parent environment, JSONL line assembly), the `Child` hooks and top-level runner
+/-! Executed behavior checks for `OmpRpcTransport.LeanIn`: the `Env` surface
+(environment merging, parent-environment parsing, child-environment assembly over
+the real parent environment), the `Child` hooks and top-level runner
 over the fake child process, direct hook driving (armed reads, post-close drain, write
 refusals), and the live `omp --mode rpc --no-session` handshake driven through those hooks
 without a model call. Every scenario drives a public entry point and exits nonzero on any
@@ -18,9 +18,6 @@ private def bytesStr (bytes : ByteArray) : String :=
   match String.fromUTF8? bytes with
   | some text => reprStr text
   | none => s!"<{bytes.size} bytes: {reprStr bytes.toList}>"
-
-private def lineListStr (lines : List ByteArray) : String :=
-  "[" ++ String.intercalate ", " (lines.map bytesStr) ++ "]"
 
 private def envListStr (entries : List (String × String)) : String :=
   reprStr entries
@@ -113,51 +110,6 @@ private def runTX2 : IO Nat := do
       nonUtf8Assertion ]
   report "TX2" assertions
 
-private def runTX3 : IO Nat := do
-  let empty := LineBuffer.empty
-  let (fragBuf1, fragLines1) := feed empty (utf8 "line")
-  let (fragBuf2, fragLines2) := feed fragBuf1 (utf8 "\n")
-  let (coalBuf, coalLines) := feed empty (utf8 "a\nbb\nccc\n")
-  let (splitBuf1, splitLines1) := feed empty (utf8 "a\nb")
-  let (splitBuf2, splitLines2) := feed splitBuf1 (utf8 "c\nd\n")
-  let (retBuf1, retLines1) := feed empty (utf8 "x")
-  let (retBuf2, retLines2) := feed retBuf1 (utf8 "y")
-  let (emptyChunkBuf, emptyChunkLines) := feed retBuf2 (utf8 "")
-  let (_blankBuf, blankLines) := feed empty (utf8 "a\n\nb\n")
-  let (_crBuf, crLines) := feed empty (utf8 "a\r\nb\n")
-  let drained : List ByteArray := drain ({ remainder := utf8 "abc" } : LineBuffer)
-  let drainedEmpty : List ByteArray := drain LineBuffer.empty
-  let assertions : List Assertion :=
-    [ checkEq "fragmented step1 no lines" fragLines1 ([] : List ByteArray) lineListStr,
-      checkEq "fragmented step1 remainder retained" fragBuf1.remainder (utf8 "line")
-        bytesStr,
-      checkEq "fragmented step2 line returned" fragLines2 [utf8 "line"] lineListStr,
-      checkEq "fragmented step2 remainder empty" fragBuf2.remainder ByteArray.empty
-        bytesStr,
-      checkEq "coalesced lines in order" coalLines [utf8 "a", utf8 "bb", utf8 "ccc"]
-        lineListStr,
-      checkEq "coalesced remainder empty" coalBuf.remainder ByteArray.empty bytesStr,
-      checkEq "split mid-line first line" splitLines1 [utf8 "a"] lineListStr,
-      checkEq "split mid-line first remainder" splitBuf1.remainder (utf8 "b") bytesStr,
-      checkEq "split mid-line reassembled lines" splitLines2 [utf8 "bc", utf8 "d"]
-        lineListStr,
-      checkEq "split mid-line final remainder empty" splitBuf2.remainder ByteArray.empty
-        bytesStr,
-      checkEq "remainder retained step1 no lines" retLines1 ([] : List ByteArray)
-        lineListStr,
-      checkEq "remainder retained step1 bytes" retBuf1.remainder (utf8 "x") bytesStr,
-      checkEq "remainder retained step2 no lines" retLines2 ([] : List ByteArray)
-        lineListStr,
-      checkEq "remainder retained step2 bytes" retBuf2.remainder (utf8 "xy") bytesStr,
-      checkEq "empty chunk no lines" emptyChunkLines ([] : List ByteArray) lineListStr,
-      checkEq "empty chunk buffer unchanged" emptyChunkBuf retBuf2
-        (fun b => bytesStr b.remainder),
-      checkEq "empty lines are lines" blankLines [utf8 "a", utf8 "", utf8 "b"]
-        lineListStr,
-      checkEq "CR is content" crLines [utf8 "a\r", utf8 "b"] lineListStr,
-      checkEq "drain nonempty remainder" drained [utf8 "abc"] lineListStr,
-      checkEq "drain empty remainder" drainedEmpty ([] : List ByteArray) lineListStr ]
-  report "TX3" assertions
 
 private def runTX4 : IO Nat := do
   let delta : List (String × String) := [("OMP_RPC_TXCHECK_XYZ", "1")]
@@ -1046,7 +998,6 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
       let mut failures := 0
       failures := failures + (← runTX1)
       failures := failures + (← runTX2)
-      failures := failures + (← runTX3)
       failures := failures + (← runTX4)
       failures := failures + (← runTX5 fakeChild)
       failures := failures + (← runTX6)
