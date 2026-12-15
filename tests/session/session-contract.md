@@ -45,7 +45,7 @@ boundary, given, when, and observable outcome.
 - **Scope fences:** `writeFailed`, `readFailed`, and `unexpectedEof` are typed surface
   but unpinned; `timedOut` on an unarmed read, close/terminate failures, oversized ready
   frames, and multi-prompt sessions are outside the pinned surface; `Engine` internals
-  stay pinned by EN1–EN16, not re-pinned here.
+  stay pinned by EN1–EN16 and M5–M6, not re-pinned here.
 
 ### Fixtures (exact bytes)
 
@@ -59,7 +59,7 @@ boundary, given, when, and observable outcome.
   `{"id":"2","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
 - `prompt_result_completed_settled_2.jsonl`:
   `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
-- `turn_end.jsonl`: `{"type":"turn_end","message":{},"toolResults":[]}`
+- `turn_end.jsonl`: `{"type":"turn_end","message":{"role":"user","content":"ping","timestamp":0},"toolResults":[]}`
 - `ready_v1_supported.jsonl`: `{"type":"ready","supportedProtocolVersions":[1]}`
 - `malformed.jsonl`: `not json` (invalid JSON text, sanitized)
 

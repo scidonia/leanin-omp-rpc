@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import OmpRpc.Message
 
 /-!
 # Tier-1 protocol values
@@ -12,9 +13,10 @@ The schema's `string` maps to `String`, `boolean` to `Bool`, `number` to `Float`
 `number.integer` to `Int`, and arrays to `List`. Fields marked optional (`?`) are
 `Option`; fields with an absent-as default (`absentAs2`) carry the default value's type,
 with the codec supplying the missing-field default on decode and omitting a field equal
-to that default on encode. Conversation content (`agent_end`'s messages, `turn_end`'s
-message and tool results) and responses outside the tier-1 command set stay raw
-`Lean.Json`.
+to that default on encode. Conversation content values live in `OmpRpc.Message`, which
+this module imports: `agent_end`, `turn_end`, and the `message_start`/`message_update`/
+`message_end` frames carry typed message values. Responses outside the known command
+set stay raw `Lean.Json`.
 -/
 
 /-! ## Modes and state enums -/
@@ -228,37 +230,6 @@ structure ModelPickerResult where
   rows : List ModelPickerRow
   recent : Int
   total : Int
-  deriving BEq, Inhabited
-
-/-! ## Message attachment types -/
-
-/-- Display detail of an inline image (`messageDefs2`). -/
-inductive ImageDetail where
-  | auto
-  | low
-  | high
-  | original
-  deriving BEq, DecidableEq, Inhabited
-
-/-- Inline image, also the shape hosts send with prompts (`messageDefs2`). The wire
-discriminant is `type: "image"`. -/
-structure ImageContent where
-  data : String
-  mimeType : String
-  detail : Option ImageDetail
-  url : Option String
-  providerFile : Option Lean.Json
-  deriving BEq, Inhabited
-
-/-- Inline audio attachment carried in user or tool-result messages
-(`messageDefs2`). The wire discriminant is `type: "audio"`. -/
-structure AudioContent where
-  data : String
-  mimeType : String
-  format : Option String
-  sampleRate : Option Float
-  durationSeconds : Option Float
-  sourcePath : Option String
   deriving BEq, Inhabited
 
 /-! ## Session state types -/
@@ -563,6 +534,14 @@ structure SubagentSnapshot where
 
 /-! ## Response result types -/
 
+/-- One page of transcript messages returned by `get_messages_page` (`stateDefs2`).
+`nextCursor` is absent on the last page. -/
+structure MessagesPage where
+  messages : List AgentMessage
+  totalMessages : Int
+  nextCursor : Option String
+  deriving BEq, Inhabited
+
 /-- Acknowledgement returned by `prompt` (`rpcCommands2`). `agentInvoked := some false`
 means the prompt completed locally and no `prompt_result` follows. -/
 structure PromptAck where
@@ -811,6 +790,13 @@ structure GetModelPickerParams where
   limit : Option Int
   deriving BEq, Inhabited
 
+/-- Parameters of `get_messages_page` (`rpcCommands2`). `cursor` is opaque and
+`limit` is the maximum page size. -/
+structure GetMessagesPageParams where
+  cursor : Option String
+  limit : Option Int
+  deriving BEq, Inhabited
+
 /-- Parameters of `bash` (`rpcCommands2`). Before excluding output, require
 `ready.supportsBashExcludeFromContext` to be true. -/
 structure BashParams where
@@ -832,16 +818,17 @@ structure CancelSubagentParams where
 /-! ## Response data -/
 
 /-- Payload of a `response` frame's `data` member (`rpcCommands2`, `stateDefs2`,
-`modelDefs2`, `frameDefs2`). Each typed constructor carries the result shape its
-command declares; `noData` encodes by omitting `data` on a data-less success or
-failure, and `raw` preserves the result object of a command outside the tier-1 command
-set. `thinkingLevelCycle` and `modelCycle` carry `none` for `cycle_thinking_level`'s
-and `cycle_model`'s nullable `null` results. `bashResult` and `subagents` carry the
-shell and subagent listings. -/
+`modelDefs2`, `messageDefs2`, `frameDefs2`). Each typed constructor carries the result
+shape its command declares; `noData` encodes by omitting `data` on a data-less success
+or failure, and `raw` preserves the result object of a command outside the known
+command set. `thinkingLevelCycle` and `modelCycle` carry `none` for
+`cycle_thinking_level`'s and `cycle_model`'s nullable `null` results. `bashResult`,
+`subagents`, `getMessages`, and `messagesPage` carry the shell, subagent, and message
+listings. -/
 inductive ResponseData where
   /-- A success or failure with no `data` member. -/
   | noData
-  /-- An untyped result object for a command outside the tier-1 set. -/
+  /-- An untyped result object for a command outside the known set. -/
   | raw (json : Lean.Json)
   /-- Result of `negotiate_protocol`. -/
   | negotiateProtocol (protocolVersion : Int)
@@ -903,6 +890,10 @@ inductive ResponseData where
   | bashResult (result : BashResult)
   /-- Result of `get_subagents`. -/
   | subagents (subagents : List SubagentSnapshot)
+  /-- Result of `get_messages`; the response's `messages` member is unwrapped. -/
+  | getMessages (messages : List AgentMessage)
+  /-- Result of `get_messages_page`. -/
+  | messagesPage (page : MessagesPage)
   deriving BEq, Inhabited
 
 /-! ## Frames -/
@@ -930,16 +921,18 @@ structure PromptError where
   code : Option PromptErrorCode
   deriving BEq, Inhabited
 
-/-- One JSONL frame of the omp session RPC protocol's tier 1 (`frameDefs2`,
-`eventDefs2`, `rpcCommands2`).
+/-- One JSONL frame of the omp session RPC protocol (`frameDefs2`, `eventDefs2`,
+`rpcCommands2`).
 
-The first eight constructors are the `ready`, `response`, `prompt_result`, agent
-lifecycle event frames, and the session-settled event frame. The next forty-nine are the
-typed command request frames, each carrying its optional correlation `id` and, where
-`rpcCommands2` declares parameters, its typed parameter structure. Command frames with
-no declared parameters carry only `id`. `rpc_chunk` keeps an oversized frame's chunk
-envelope as raw JSON; `unknown_frame` keeps any frame whose `type` is outside tier 1 as
-raw JSON. -/
+The first eleven constructors are the `ready`, `response`, `prompt_result`, agent
+lifecycle event frames (`agent_start`, `agent_end`, `turn_start`, `turn_end`), the
+streaming message event frames (`message_start`, `message_update`, `message_end`), and
+the session-settled event frame. The next fifty-one are the typed command request
+frames, each carrying its optional correlation `id` and, where `rpcCommands2` declares
+parameters, its typed parameter structure. Command frames with no declared parameters
+carry only `id`. `rpc_chunk` keeps an oversized frame's chunk envelope as raw JSON;
+`unknown_frame` keeps any frame whose `type` is outside the known frame set as raw
+JSON. -/
 inductive Frame where
   /-- The first frame after server startup (`frameDefs2`). The transport fields are
   absent on servers without protocol v2. -/
@@ -970,10 +963,10 @@ inductive Frame where
   /-- A run started (`eventDefs2`). `resumedToolCallIds` lists unpaired assistant-tail
   calls a continued run executes before its first model request. -/
   | agent_start (resumedToolCallIds : Option (List String))
-  /-- A run ended (`eventDefs2`). `messages` is kept as raw JSON; an oversized frame
-  drops a prefix already delivered by `message_end` (see `messageCount`). -/
+  /-- A run ended (`eventDefs2`). An oversized frame drops a prefix already delivered
+  by `message_end` (see `messageCount`); `telemetry` and `coverage` stay raw JSON. -/
   | agent_end
-      (messages : Lean.Json)
+      (messages : List AgentMessage)
       (messageCount : Option Int)
       (isTerminal : Option Bool)
       (yielded : Option Bool)
@@ -982,8 +975,21 @@ inductive Frame where
       (coverage : Option Lean.Json)
   /-- A turn started (`eventDefs2`). -/
   | turn_start
-  /-- A turn ended (`eventDefs2`). `message` and `toolResults` are kept as raw JSON. -/
-  | turn_end (message : Lean.Json) (toolResults : Lean.Json)
+  /-- A turn ended (`eventDefs2`). -/
+  | turn_end (message : AgentMessage) (toolResults : List ToolResultMessage)
+  /-- A message started streaming (`eventDefs2`). `messageId` is shared by the start,
+  updates, and end of one message and unique per process. -/
+  | message_start (message : AgentMessage) (messageId : Option String)
+  /-- A streaming update for one message (`eventDefs2`). `assistantMessageEvent`
+  carries the typed streaming event; `messageId` is shared by the start, updates, and
+  end of one message. -/
+  | message_update
+      (message : AgentMessage)
+      (assistantMessageEvent : AssistantMessageEvent)
+      (messageId : Option String)
+  /-- A message finished streaming (`eventDefs2`). `messageId` is shared by the start,
+  updates, and end of one message and unique per process. -/
+  | message_end (message : AgentMessage) (messageId : Option String)
   /-- The session settled: nothing will wake it again (`frameDefs2`). Counterpart of
   `prompt_result`'s `sessionSettled`. -/
   | session_settled
@@ -1086,9 +1092,13 @@ inductive Frame where
   | get_available_commands (id : Option String)
   /-- `get_session_stats` command request (`rpcCommands2`). -/
   | get_session_stats (id : Option String)
+  /-- `get_messages` command request (`rpcCommands2`). -/
+  | get_messages (id : Option String)
+  /-- `get_messages_page` command request (`rpcCommands2`). -/
+  | get_messages_page (id : Option String) (params : GetMessagesPageParams)
   /-- An oversized-frame chunk envelope, kept as raw JSON (`rpc_chunk`). -/
   | rpc_chunk (raw : Lean.Json)
-  /-- A frame whose `type` is outside tier 1, kept as raw JSON for forward
-  compatibility. -/
+  /-- A frame whose `type` is outside the known frame set, kept as raw JSON for
+  forward compatibility. -/
   | unknown_frame (raw : Lean.Json)
   deriving BEq, Inhabited

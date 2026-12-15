@@ -28,8 +28,15 @@ The intake also reduces the event stream to yield-versus-settled transitions: a
 yielding `agent_end` (`yielded := some true`) yields control, and a `session_settled`
 frame or a `prompt_result` with `sessionSettled := true` settles the session. The
 settled transition is sticky and emitted exactly once; events carrying neither marker
-produce no transition. Other frames whose behavior belongs to later protocol slices are
-handled without a refusal.
+produce no transition. Streaming message frames reduce through the pure
+`AssistantMessageAccumulator` from `OmpRpc.Message`: `message_start` records an
+assistant message, `message_update` applies its typed `AssistantMessageEvent` keyed by
+optional `messageId`, and `message_end` emits `messageDelivered` carrying the frame's
+delivered message and drops the in-flight assembly. When the end frame's message is not
+exactly the assembled assistant message, the engine appends a `messageMismatch`
+observation naming the messageId and the assembly; the end frame stays authoritative and
+the mismatch is never a refusal. Message frames are never refused. Other frames that
+carry no observable transition leave the state unchanged.
 
 Protocol negotiation is decided once from the `ready` frame's advertised versions: the
 offered list is `supportedProtocolVersions` when present, else `[protocolVersion]` when
@@ -86,6 +93,9 @@ structure EngineState where
   /-- Sticky settled flag: once a settlement is observed it stays set and no second
   settled transition is emitted. -/
   settled : Bool := false
+  /-- In-flight assistant message streaming accumulator, keyed by optional wire
+  `messageId`. Fresh in `EngineState.new`. -/
+  messageAssembly : AssistantMessageAccumulator := AssistantMessageAccumulator.new
   deriving BEq, Inhabited
 
 /-- A fresh engine state with the default frame limits, an idle assembler, correlation
@@ -99,7 +109,8 @@ def EngineState.new : EngineState :=
     pendingPrompts := []
     negotiated := false
     supportsBashExcludeFromContext := false
-    settled := false }
+    settled := false
+    messageAssembly := AssistantMessageAccumulator.new }
 
 /-- A host-issued request the engine renders to an outgoing command frame. -/
 inductive EngineRequest where
@@ -132,6 +143,13 @@ inductive EngineOutcome where
   /-- The session settled: the first `session_settled` frame or `prompt_result` with
   `sessionSettled := true`. Emitted at most once per state. -/
   | settled
+  /-- A `message_end` frame delivered its message while an in-flight assembly existed
+  for its `messageId`. `message` is the frame's delivered message. -/
+  | messageDelivered (messageId : Option String) (message : AgentMessage)
+  /-- A `message_end` frame's delivered message was not exactly the in-flight assembly
+  accumulated for its `messageId`; `assembled` is that assembly. This is an observation,
+  not a refusal: the end frame remains authoritative. -/
+  | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
   deriving BEq, Inhabited
 
 /-- What one `Engine.step` observed, what it wants sent, and the next state. -/
@@ -340,6 +358,36 @@ private def handleFrame (state : EngineState) (frame : Frame) :
   | .session_settled => .ok (settle state [])
   | .agent_end _ _ _ (some true) _ _ _ =>
       .ok { outcomes := [.yielded], replies := [], state := state }
+  | .message_start message messageId =>
+      let state' :=
+        match message with
+        | .assistant m =>
+            { state with
+              messageAssembly := state.messageAssembly.apply messageId (.start m) }
+        | _ => state
+      .ok { outcomes := [], replies := [], state := state' }
+  | .message_update _ assistantMessageEvent messageId =>
+      .ok { outcomes := [], replies := []
+            state := { state with
+              messageAssembly :=
+                state.messageAssembly.apply messageId assistantMessageEvent } }
+  | .message_end message messageId =>
+      match state.messageAssembly.assemble? messageId with
+      | none => .ok { outcomes := [], replies := [], state := state }
+      | some assembled =>
+          let delivered := EngineOutcome.messageDelivered messageId message
+          let same :=
+            match message with
+            | .assistant deliveredAssistant => deliveredAssistant == assembled
+            | _ => false
+          let outcomes :=
+            if same then
+              [delivered]
+            else
+              [delivered, .messageMismatch messageId assembled]
+          .ok { outcomes := outcomes, replies := []
+                state := { state with
+                  messageAssembly := state.messageAssembly.forget messageId } }
   | _ => .ok { outcomes := [], replies := [], state := state }
 
 namespace Engine
@@ -357,8 +405,15 @@ A yielding `agent_end` produces the `yielded` transition. A `session_settled` fr
 first settlement only, sticky in `EngineState.settled`. A `ready` frame advertising
 version 2 produces a `negotiate_protocol` reply and records the negotiation; a `ready`
 frame offering no version 2 is refused as `protocolUnsupported`, and a repeat `ready`
-after negotiation as `duplicateReady`. Frames whose observable behavior belongs to later
-protocol slices leave the state unchanged and produce no outcome. -/
+after negotiation as `duplicateReady`. A `message_start` records an assistant message in
+`EngineState.messageAssembly`, a `message_update` applies its assistant message event
+keyed by optional `messageId`, and a `message_end` with an in-flight assembly emits
+`messageDelivered` carrying the delivered message, appends `messageMismatch` naming the
+assembly when the frame's message is not exactly that assembled assistant message, and
+drops the assembly; the end frame remains authoritative and the mismatch is an
+observation, not a refusal. A `message_update` without a prior start seeds from its event
+snapshot; a `message_end` without an in-flight assembly produces no outcome. Other frames
+leave the state unchanged and produce no outcome. -/
 partial def step (state : EngineState) (frame : Frame) :
     Except EngineError EngineStep :=
   match pushChunk state.assembler frame with

@@ -5,10 +5,13 @@ open Lake DSL
 The `omp-rpc` package: a runtime-free model of the omp session RPC protocol for Lean 4.
 
 The `OmpRpc` library is the only default target. Its root module `OmpRpc` re-exports the
-modules under `OmpRpc/`: the tier-1 protocol values live in `OmpRpc.Value`, and the wire
-codecs and engine arrive with the model work. The submodule glob picks each module up as
-it lands. The concrete implementation ships as separate Lake packages under `packages/`,
-so this package's import closure stays free of any runtime.
+modules under `OmpRpc/`: tier-1 protocol values (`OmpRpc.Value`), tier-2 conversation
+content (`OmpRpc.Message`), the JSONL wire codec (`OmpRpc.Wire`), the v2 chunk reassembler
+(`OmpRpc.Chunk`), the spawn-options model (`OmpRpc.Spawn`), the pure session engine
+(`OmpRpc.Engine`), and the session lifecycle driver (`OmpRpc.Session`). The submodule
+glob picks up every module under `OmpRpc/`. The concrete implementation ships as
+separate Lake packages under `packages/`, so this package's import closure stays free of
+any runtime.
 
 The library selects the root module with `.one` and joins the modules under `OmpRpc/`
 with `.submodules`, so `OmpRpc.lean` and its submodules build with the default target.
