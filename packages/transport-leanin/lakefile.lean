@@ -6,8 +6,8 @@ The `omp-transport-leanin` package: the concrete transport over a LeanIn-spawned
 `omp --mode rpc` child for the `omp-rpc` protocol model. The core model stays runtime-free;
 this package owns the process, the pipes and the clock.
 
-The `transport_leanin` library's root module is `OmpRpc.Transport.LeanIn`. Until the
-submodules under `OmpRpc/Transport/LeanIn/` exist, the library declares that root alone.
+The `transport_leanin` library's root module is `OmpRpcTransport.LeanIn`, with every
+submodule under `OmpRpcTransport/LeanIn/` included by the library's globs.
 -/
 
 package «omp-transport-leanin» where
@@ -21,7 +21,7 @@ package «omp-transport-leanin» where
 require «omp-rpc» from "../.."
 require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
 
-/-- The `transport_leanin` library. Its root module is `OmpRpc.Transport.LeanIn`. -/
+/-- The `transport_leanin` library. Its root module is `OmpRpcTransport.LeanIn`. -/
 @[default_target]
 lean_lib «transport_leanin» where
-  roots := #[`OmpRpc.Transport.LeanIn]
+  globs := #[.one `OmpRpcTransport.LeanIn, .submodules `OmpRpcTransport.LeanIn]
