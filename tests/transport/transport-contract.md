@@ -206,7 +206,14 @@ scenario's own section states its actor, boundary, given, when, and observable o
   scope decision. The `SessionError.writeFailed` mapping inside `Session.run` is pinned
   at the `runSession` level by TX11, which drives a deterministic mid-session write
   failure through the public surface; TX8 keeps pinning the hook-level error route (the
-  session area's own fence stays the session area's).
+  session area's own fence stays the session area's). The reap's surfaced-error routes —
+  a `wait` failure, and a `kill` failure beside an unresolved wait — are not deterministically
+  injectable through the public surface: `ProcessWaits.register` never refuses (a wait resolves
+  from the retained terminal state or parks), and the only injectable kill failure is the
+  already-reaped ESRCH, which the terminate contract keeps silent beside a resolved wait. Those
+  routes are pinned by the documented module contract in
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`'s Close and termination section
+  plus review verification of the surfacing branches, not by an executable scenario.
 
 ### TX5 — full lifecycle against the fake child
 
@@ -429,10 +436,15 @@ scenario's own section states its actor, boundary, given, when, and observable o
   and every with-terminate shape was 0/60 or better. The item's own red reconstruction measured a much higher rate at the same base: the no-reap stress fired the guard refusal on 20 of 20 cycles in every one of 9 snapshot runs (180/180 cycles); both rates are quoted, the attribution (caller-side skipped reap) is confirmed by both, and the variance is recorded rather than reconciled. Expected failure: the guard
   refusal observed as TX10's own recorded assertion failure through the per-cycle
   catch.
-- **Bounded-repeat protocol:** up to 6 runs of the 100-cycle stress; the reconstruction observed the refusal on every cycle in every snapshot run, so a single run is expected to fire — if a run completes without a firing, repeat up to the cap and record every count. No cut is constructed and no timeout is
-  used as a red; if the cap is exhausted without a firing, the diagnosis's base
-  measurements plus the three consecutive post-fix suite passes are the recorded
-  evidence.
+- **Bounded-repeat protocol:** the executed reconstruction ran the 20-cycle pre-fix
+  snapshot shape of this stress (the base harness sequence without the terminate step),
+  up to 9 runs at that base, and observed the refusal on 20 of 20 cycles in every one of
+  the 9 runs (180/180) — so a single run is expected to fire; the 100-cycle stress is the
+  post-fix instrument, not the red-reconstruction shape. If a snapshot run completes
+  without a firing, repeat up to the cap and record every count. No cut is constructed
+  and no timeout is used as a red; if the cap is exhausted without a firing, the
+  diagnosis's base measurements plus the three consecutive post-fix suite passes are the
+  recorded evidence.
 - **Mock shape:** the existing `fake_child` with its existing `--drain-eof` flag and
   `fake_drain.jsonl`; no new fixture, no clock beyond the armed read budgets, no
   network, no model call.
