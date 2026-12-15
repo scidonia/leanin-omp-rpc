@@ -234,6 +234,29 @@ no further than the values it builds arguments from.
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#steering",
+      "reason": "P12's manifest probe exposed that both conductor pin bumps gated against stale manifests (manifests pin v0.14.0 ee5be574; lake build materializes the manifest rev); the pin was reverted to v0.14.0 on the collector (177ae80536) and the bump+Option-Conn-fix+adoption moves into P14 as one coherent slice, which must also regenerate the two leanin-pinning manifests",
+      "changes": [
+        {
+          "item": "P14",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin",
+            "tests/transport"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "tests/transport",
+            "packages/transport-leanin/lake-manifest.json",
+            "tests/transport/lake-manifest.json"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -429,8 +452,15 @@ no further than the values it builds arguments from.
       "id": "P10",
       "title": "Mismatch observation fidelity",
       "outcome": "The engine's messageMismatch observation reflects what omp actually emits: the comparison between the reassembled message and the message_end frame's delivered message excludes the metadata fields omp stamps only at completion (completedAt, and any sibling field audited to be end-only), so a reassembly faithful to the streamed deltas no longer reports a mismatch on every completed stream, while a genuine divergence between the stream and the end frame still fires.",
-      "dependsOn": ["P9"],
-      "ownedPaths": ["OmpRpc/Engine.lean", "OmpRpc/Message.lean", "tests/engine/", "tests/message/"],
+      "dependsOn": [
+        "P9"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Message.lean",
+        "tests/engine/",
+        "tests/message/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p10-mismatch",
@@ -446,8 +476,14 @@ no further than the values it builds arguments from.
       "id": "P11",
       "title": "Async long-lived session driver",
       "outcome": "The library provides the wide async driving primitives for a long-lived omp session: the full tier-1 command surface (prompts, steers, follow-ups, aborts, bash, subagent operations) submitted at any time over one child process with an arbitrary session lifetime, each command id-correlated with exactly-once completion and out-of-order safe, with non-blocking submission and observation; settlement stretches stay open across steering activity, teardown waits for the final settle, per-command typed failures leave the session reusable, and abort/cancel semantics hold. The library ships no connector, no workflow, and no driving policy — consumers build those on this substrate.",
-      "dependsOn": ["P10"],
-      "ownedPaths": ["OmpRpc/Converse.lean", "OmpRpc.lean", "tests/converse/"],
+      "dependsOn": [
+        "P10"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Converse.lean",
+        "OmpRpc.lean",
+        "tests/converse/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p11-converse",
@@ -464,8 +500,14 @@ no further than the values it builds arguments from.
       "id": "P12",
       "title": "Two-questions demo",
       "outcome": "A runnable demo program under demo/ spawns one omp child with the default model and, on that single long-lived session through the P11 driver, asks what the capital of France is and what a cow says in sequence, printing each answer as it arrives — the minimal demonstration that the library drives a real multi-prompt omp session end to end. The program is not a gate member: checks never call a model (AGENTS.md), so its evidence is a clean build in the flake plus a reported live run with a sanitized transcript.",
-      "dependsOn": ["P11", "P13"],
-      "ownedPaths": ["demo/", "README.md"],
+      "dependsOn": [
+        "P11",
+        "P13"
+      ],
+      "ownedPaths": [
+        "demo/",
+        "README.md"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/p12-demo",
@@ -480,8 +522,14 @@ no further than the values it builds arguments from.
       "id": "P13",
       "title": "Cross-submit settlement repair",
       "outcome": "The Converse driver's settlement bookkeeping is immune to omp's deferred session_settled twin across submits: after a settled session is re-armed by a new prompt submission, the deferred twin (observed live on omp v19.6.1 — it arrives after the submit and can precede the new prompt's ack) does not settle the brand-new stretch; the new stretch settles only on its own prompt's terminal outcome, and a caller is never told a prompt settled that omp has not started. The cross-submit ordering is pinned by a new CV scenario red at the pre-fix state; all existing CV scenarios and the full gate hold.",
-      "dependsOn": ["P11"],
-      "ownedPaths": ["OmpRpc/Converse.lean", "OmpRpc/Engine.lean", "tests/converse/"],
+      "dependsOn": [
+        "P11"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Converse.lean",
+        "OmpRpc/Engine.lean",
+        "tests/converse/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p13-settle-repair",
@@ -496,8 +544,15 @@ no further than the values it builds arguments from.
       "id": "P14",
       "title": "Scoped spawn adoption",
       "outcome": "The transport's child lifecycle uses leanin v0.17.0's scoped spawn bracket (`Process.withSpawn`/`withSpawnPinned`, contracts SS1–SS4), so kill-and-await on every exit path is guaranteed by leanin rather than hand-verified by the caller: the P9-era caller-side reap scaffolding the bracket subsumes (terminate bookkeeping and typed kill/wait plumbing whose only job was that guarantee) is removed, while the Session hook surface and every TX contract hold unchanged. The conductor bumps the pin to v0.17.0 as its acceptance delta first (our used surface — spawn, kill, wait, stdin, stdout — is unchanged between v0.15.0 and v0.17.0; everything else in the release is additive), and this item adopts the bracket on the bumped pin.",
-      "dependsOn": ["P13"],
-      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "dependsOn": [
+        "P13"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin",
+        "tests/transport",
+        "packages/transport-leanin/lake-manifest.json",
+        "tests/transport/lake-manifest.json"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p14-scoped-spawn",
