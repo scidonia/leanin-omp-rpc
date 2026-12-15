@@ -25,7 +25,7 @@ module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Mess
 (v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model), `OmpRpc.Engine` (the
 pure session engine), and `OmpRpc.Session` (the session lifecycle driver). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
-pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.14.0`.
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.15.0`.
 
 ## Build
 
