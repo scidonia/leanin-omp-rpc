@@ -25,6 +25,20 @@ and carries the model's actions over the child's stdio with LeanIn.
   `omp` and stops at handshake, state, parse recovery and shutdown with no model call. An
   end-to-end prompt against a live model is a reported smoke run, never the gate.
 
+## Next: 0.2.0 — the multi-prompt driver
+
+The driver's stated direction after 0.1.0, recorded at the user's request: a **multi-prompt
+session driver** — one child process, any number of prompts submitted while earlier ones are
+still in flight, each completing exactly once (out of order allowed), teardown only after the
+final settlement — as the foundation for **long-running omp sessions maintained by an HTTP or
+NATS server doing agent work, instructed over its connector**. The engine already carries the
+required substrate (correlation by `id` under out-of-order completion, repeated settlement
+stretches); the 0.1.0 driver is deliberately one-prompt-per-child. 0.2.0 scope decisions this
+direction implies: pending-prompt-id management in the driver, per-prompt completion and
+settlement accounting, mid-flight `steer`/`follow_up`/`abort` contracts, streaming outcome
+delivery to the connector consumer, and reconnect/resume semantics for a server that outlives
+a child process.
+
 ## Items
 
 | Id | Item | Depends on |
