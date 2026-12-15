@@ -26,7 +26,7 @@ module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Mess
 pure session engine), `OmpRpc.Session` (the session lifecycle driver), and `OmpRpc.Converse`
 (the async long-lived session driver core). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
-pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.14.0`.
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.17.0`.
 
 ## Build
 

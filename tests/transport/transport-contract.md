@@ -206,14 +206,15 @@ scenario's own section states its actor, boundary, given, when, and observable o
   scope decision. The `SessionError.writeFailed` mapping inside `Session.run` is pinned
   at the `runSession` level by TX11, which drives a deterministic mid-session write
   failure through the public surface; TX8 keeps pinning the hook-level error route (the
-  session area's own fence stays the session area's). The reap's surfaced-error routes —
-  a `wait` failure, and a `kill` failure beside an unresolved wait — are not deterministically
-  injectable through the public surface: `ProcessWaits.register` never refuses (a wait resolves
-  from the retained terminal state or parks), and the only injectable kill failure is the
-  already-reaped ESRCH, which the terminate contract keeps silent beside a resolved wait. Those
-  routes are pinned by the documented module contract in
-  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`'s Close and termination section
-  plus review verification of the surfacing branches, not by an executable scenario.
+  session area's own fence stays the session area's). Kill-and-await and its
+  already-terminated ESRCH tolerance are owned by LeanIn's scoped spawn bracket, not by
+  the transport (see "Scoped spawn bracket subsumption"); the remaining teardown
+  surface — a bracket settlement that carries an outer `IO.Error` — is not
+  deterministically injectable through the public surface and is pinned by the
+  documented module contract in
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`'s Close and termination
+  section plus review verification of the surfacing branch, not by an executable
+  scenario.
 
 ### TX5 — full lifecycle against the fake child
 
