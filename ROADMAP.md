@@ -46,6 +46,9 @@ driver is deliberately one-prompt-per-child. Deferred to later 0.2.0 work, in th
 successor roadmap: streaming outcome delivery to a consumer, and reconnect/resume semantics
 for a server that outlives a child process.
 
+The demo item P12 rides the same roadmap: after the driver lands, a small program asks the
+two canonical questions on one child and prints the answers — the library's MVP proof.
+
 ## Items
 
 | Id | Item | Depends on |
@@ -449,6 +452,22 @@ no further than the values it builds arguments from.
         "the full gate green, including every previously pinned area (the driver is layered over the engine, session and message surfaces)"
       ],
       "commit": "feat: add the async long-lived session driver"
+    },
+    {
+      "id": "P12",
+      "title": "Two-questions demo",
+      "outcome": "A runnable demo program under demo/ spawns one omp child with the default model and, on that single long-lived session through the P11 driver, asks what the capital of France is and what a cow says in sequence, printing each answer as it arrives — the minimal demonstration that the library drives a real multi-prompt omp session end to end. The program is not a gate member: checks never call a model (AGENTS.md), so its evidence is a clean build in the flake plus a reported live run with a sanitized transcript.",
+      "dependsOn": ["P11"],
+      "ownedPaths": ["demo/", "README.md"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p12-demo",
+      "evidence": [
+        "the demo package builds in the flake (nix develop -c lake build covers the demo target)",
+        "a reported live run: one child, two prompts in sequence, both answers printed, clean drain and exit; transcript sanitized per AGENTS.md before any reference lands",
+        "README gains a short example section pointing at the demo and its run command"
+      ],
+      "commit": "feat: add the two-questions demo"
     },
     {
       "id": "P9",
