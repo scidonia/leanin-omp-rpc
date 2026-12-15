@@ -193,9 +193,11 @@ scenario's own section states its actor, boundary, given, when, and observable o
   session-area check does, and takes the fake-child binary path as its first argument and
   the `omp` path as its second.
 - **Scope fences:** the exact armed-budget value is not externally observable through
-  the public surface (Session.run's budget binding is pinned by SS19 at the driver
-  level; the transport's budget-to-deadline mapping is pinned by TX7's timeout against
-  a provably silent stream and TX8's armed success). Terminate-exactly-once and
+  the public surface (the driver's `Session.handshake`/`send`/`pump`/`teardown` over
+  `SessionHooks`, and `runSession`); the budget binding is pinned by SS19 at the driver
+  level (the session area's teardown-drain scenario). The transport's budget-to-deadline
+  mapping is pinned by TX7's timeout against a provably silent stream and TX8's armed
+  success. Terminate-exactly-once and
   never-terminate-on-spawn-failure are not externally observable through `runSession`
   (the reaping is silent; the discipline is pinned structurally by the cleared child
   handle and by the session area's SS16/SS19 hook-action logs). Partial-accept advance is
@@ -203,10 +205,11 @@ scenario's own section states its actor, boundary, given, when, and observable o
   child transitively proves whole-frame delivery (a truncated write deadlocks the
   exchange and fails the scenario); the zero-accept and over-report refusal branches of
   the write loop are unpinned, and making the stream injectable would be a separate
-  scope decision. The `SessionError.writeFailed` mapping inside `Session.run` is pinned
-  at the `runSession` level by TX11, which drives a deterministic mid-session write
-  failure through the public surface; TX8 keeps pinning the hook-level error route (the
-  session area's own fence stays the session area's). Kill-and-await and its
+  scope decision. The `SessionError.writeFailed` mapping through the driver's
+  hook-driven primitives is pinned at the `runSession` level by TX11, which drives a
+  deterministic mid-session write failure through the public surface; TX8 keeps pinning
+  the hook-level error route (the session area's own fence stays the session area's).
+  Kill-and-await and its
   already-terminated ESRCH tolerance are owned by LeanIn's scoped spawn bracket, not by
   the transport (see "Scoped spawn bracket subsumption"); the remaining teardown
   surface — a bracket settlement that carries an outer `IO.Error` — is not
