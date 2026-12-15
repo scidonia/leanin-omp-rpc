@@ -5,11 +5,12 @@ import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
 
 /-!
-# Two questions
+# Three questions
 
 One executable that drives a real multi-prompt `omp` session through the `OmpRpc` library
-and the LeanIn child transport: one child, one long-lived session, two prompts in sequence,
-each answer printed as its message arrives, followed by a clean drain and typed exit.
+and the LeanIn child transport: one child, one long-lived session, three prompts in
+sequence, each answer printed as its message arrives, followed by a clean drain and typed
+exit.
 
 The demo is not a gate member because running it drives a live model. It lives outside
 `tests/` and outside the default build target; only its build is checked.
