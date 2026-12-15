@@ -1,0 +1,733 @@
+import OmpRpc.Converse
+import OmpRpc.Value
+import OmpRpc.Wire
+
+/-! Executed checks for the pure `OmpRpc.Converse` submission and correlation core.
+Every scenario drives the public `Converse.submit` and `Converse.step` entry points over
+deterministic scripted frames and exits nonzero on any mismatch. Fixtures are
+hand-written sanitized JSONL read by this harness only. -/
+
+private def stripNewline (s : String) : String :=
+  match s.toList.reverse with
+  | '\n' :: rest => String.ofList rest.reverse
+  | _ => s
+
+private def readText (name : String) : IO String := do
+  let s ← IO.FS.readFile (System.FilePath.mk s!"fixtures/{name}")
+  pure (stripNewline s)
+
+private def loadFrame (name : String) : IO Frame := do
+  let text ← readText name
+  match decodeFrame defaultMaxFrameBytes (String.toUTF8 text) with
+  | .ok frame => pure frame
+  | .error err => throw (IO.userError s!"fixture {name} decode failed: {reprStr err}")
+
+private structure Assertion where
+  label : String
+  ok : Bool
+  detail : String
+
+private def checkEq [BEq α] (label : String) (actual expected : α)
+    (render : α → String) : Assertion :=
+  { label := label
+    ok := actual == expected
+    detail := s!"actual={render actual} expected={render expected}" }
+
+private def checkBool (label : String) (ok : Bool) (detail : String) : Assertion :=
+  { label := label, ok := ok, detail := detail }
+
+private def report (id : String) (setupError : Option String)
+    (assertions : List Assertion) : IO Nat := do
+  match setupError with
+  | some message =>
+      IO.println s!"FAIL {id}: setup failure: {message}"
+      pure 1
+  | none =>
+      let failed := assertions.filter (fun a => !a.ok)
+      if failed.isEmpty then
+        IO.println s!"PASS {id}"
+        pure 0
+      else
+        for a in failed do
+          IO.println s!"FAIL {id} {a.label}: {a.detail}"
+        pure failed.length
+
+private def submitOk (state : ConverseState) (request : ConverseRequest) :
+    Except String (Frame × ConverseState) :=
+  match Converse.submit state request with
+  | .ok result => .ok result
+  | .error err => .error s!"submit refused: {reprStr err}"
+
+private def stepOk (state : ConverseState) (frame : Frame) :
+    Except String ConverseStep :=
+  match Converse.step state frame with
+  | .ok result => .ok result
+  | .error err => .error s!"step refused: {reprStr err}"
+
+private def statusStr : SubmissionState → String
+  | .awaiting => "awaiting"
+  | .finished => "finished"
+
+private def submissionsStr (entries : List (String × SubmissionRecord)) : String :=
+  entries.foldl (fun acc (id, record) =>
+    acc ++ s!"({id},{record.command},{statusStr record.status}) ") "(empty)"
+
+private def promptTableStr (entries : List (String × PromptProgress)) : String :=
+  entries.foldl (fun acc (id, progress) =>
+    let label := match progress with
+      | .awaitingResult => "awaitingResult"
+      | .completed => "completed"
+    acc ++ s!"({id},{label}) ") "(empty)"
+
+private def completionStr : PromptCompletion → String
+  | .localAck ack => s!"localAck(agentInvoked={reprStr ack.agentInvoked})"
+  | .result agentInvoked status _error =>
+      let statusLabel := match status with
+        | .completed => "completed"
+        | .aborted => "aborted"
+        | .error => "error"
+      s!"result({agentInvoked},{statusLabel})"
+
+private def eventStr : ConverseEvent → String
+  | .completed id command response =>
+      s!"completed({id},{command},{encodeFrame response})"
+  | .failed command id error code =>
+      s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .staleCompletion id command frame =>
+      s!"staleCompletion({id},{command},{encodeFrame frame})"
+  | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
+  | .promptCompleted id completion => s!"promptCompleted({id},{completionStr completion})"
+  | .promptNotAccepted id error code =>
+      s!"promptNotAccepted({id},{reprStr error},{reprStr code})"
+  | .yielded => "yielded"
+  | .settled => "settled"
+  | .messageDelivered messageId _ => s!"messageDelivered({reprStr messageId})"
+  | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
+
+private def eventsStr (events : List ConverseEvent) : String :=
+  events.foldl (fun acc event => acc ++ eventStr event ++ "; ") "(empty)"
+
+private def completedCount (id : String) (events : List ConverseEvent) : Nat :=
+  (events.filter fun event =>
+    match event with
+    | .completed eventId _ _ => eventId == id
+    | _ => false).length
+
+private def promptCompletedCount (id : String) (events : List ConverseEvent) : Nat :=
+  (events.filter fun event =>
+    match event with
+    | .promptCompleted eventId _ => eventId == id
+    | _ => false).length
+
+private def runCV1 : IO Nat := do
+  let commandFixture ← readText "command_set_label_1.jsonl"
+  let labelParams : SetLabelParams := { entryId := "e1", label := some "bug" }
+  let promptParams : PromptParams :=
+    { message := "hello", images := none, streamingBehavior := none }
+  let bashParams : BashParams := { command := "ls", excludeFromContext := some true }
+  let expectedBashParams : BashParams := { command := "ls", excludeFromContext := none }
+  let result : Except String (List Assertion) := do
+    let (frame1, st1) ← submitOk ConverseState.new (.set_label labelParams)
+    let (frame2, st2) ← submitOk st1 (.prompt promptParams)
+    let (frame3, st3) ← submitOk st2 (.bash bashParams)
+    let expectedLabelFrame : Frame := .set_label (some "1") labelParams
+    let expectedPromptFrame : Frame := .prompt (some "2") promptParams
+    let expectedBashFrame : Frame := .bash (some "3") expectedBashParams
+    pure
+      [ checkEq "set_label frame bytes equal fixture"
+          (encodeFrame frame1) commandFixture (fun s => reprStr s),
+        checkBool "set_label frame equals expected frame"
+          (frame1 == expectedLabelFrame) s!"actual={encodeFrame frame1}",
+        checkEq "prompt frame equals expected encodeFrame"
+          (encodeFrame frame2) (encodeFrame expectedPromptFrame) (fun s => reprStr s),
+        checkEq "bash withholds excludeFromContext before capability"
+          (encodeFrame frame3) (encodeFrame expectedBashFrame) (fun s => reprStr s),
+        checkEq "nextId advances across all submissions" st3.engine.nextId 4 toString,
+        checkEq "pendingCommands holds all correlation entries"
+          st3.engine.pendingCommands
+          [("1", "set_label"), ("2", "prompt"), ("3", "bash")]
+          (fun entries => reprStr entries),
+        checkEq "pendingPrompts registers the prompt"
+          st3.engine.pendingPrompts [("2", .awaitingResult)] promptTableStr,
+        checkEq "submissions registered awaiting"
+          st3.submissions
+          [("1", { command := "set_label", status := .awaiting }),
+           ("2", { command := "prompt", status := .awaiting }),
+           ("3", { command := "bash", status := .awaiting })]
+          submissionsStr,
+        checkBool "submission queues no events" st3.events.isEmpty
+          s!"events={eventsStr st3.events}" ]
+  match result with
+  | .ok assertions => report "CV1" none assertions
+  | .error message => report "CV1" (some message) []
+
+private def cv2Core (abort2 getState3 steer1 : Frame) : Except String (List Assertion) := do
+  let steerParams : SteerParams := { message := "go", images := none }
+  let (_, st1) ← submitOk ConverseState.new (.steer steerParams)
+  let (_, st2) ← submitOk st1 .abort
+  let (_, st3) ← submitOk st2 .get_state
+  let step1 ← stepOk st3 abort2
+  let step2 ← stepOk step1.state getState3
+  let step3 ← stepOk step2.state steer1
+  let expectedEvents : List ConverseEvent :=
+    [ .completed "2" "abort" abort2,
+      .completed "3" "get_state" getState3,
+      .completed "1" "steer" steer1 ]
+  pure
+    [ checkEq "first response correlates to abort id 2"
+        step1.events [.completed "2" "abort" abort2] eventsStr,
+      checkEq "pendingCommands drops only the responded id"
+        step1.state.engine.pendingCommands
+        [("1", "steer"), ("3", "get_state")] (fun entries => reprStr entries),
+      checkEq "second response correlates to get_state id 3"
+        step2.events [.completed "3" "get_state" getState3] eventsStr,
+      checkEq "third response correlates to steer id 1"
+        step3.events [.completed "1" "steer" steer1] eventsStr,
+      checkEq "queued events keep emission order"
+        step3.state.events expectedEvents eventsStr,
+      checkBool "each id completed exactly once"
+        (completedCount "1" step3.state.events == 1
+          && completedCount "2" step3.state.events == 1
+          && completedCount "3" step3.state.events == 1)
+        (eventsStr step3.state.events),
+      checkEq "all submissions finished" step3.state.submissions
+        [("1", { command := "steer", status := .finished }),
+         ("2", { command := "abort", status := .finished }),
+         ("3", { command := "get_state", status := .finished })]
+        submissionsStr,
+      checkEq "pendingCommands empty after all responses"
+        step3.state.engine.pendingCommands []
+        (fun entries => reprStr entries) ]
+
+private def runCV2 : IO Nat := do
+  let abort2 ← loadFrame "response_abort_2.jsonl"
+  let getState3 ← loadFrame "response_get_state_3.jsonl"
+  let steer1 ← loadFrame "response_steer_1.jsonl"
+  match cv2Core abort2 getState3 steer1 with
+  | .ok assertions => report "CV2" none assertions
+  | .error message => report "CV2" (some message) []
+
+private def cv3Core (abort1 : Frame) : Except String (List Assertion) := do
+  let (_, st1) ← submitOk ConverseState.new .abort
+  let step1 ← stepOk st1 abort1
+  let step2 ← stepOk step1.state abort1
+  pure
+    [ checkEq "first terminator completes"
+        step1.events [.completed "1" "abort" abort1] eventsStr,
+      checkEq "duplicate terminator surfaces stale"
+        step2.events [.staleCompletion "1" "abort" abort1] eventsStr,
+      checkBool "duplicate terminator is not a second success"
+        (completedCount "1" step2.state.events == 1)
+        s!"completedCount={completedCount "1" step2.state.events} events={eventsStr step2.state.events}",
+      checkEq "queue keeps completion then stale"
+        step2.state.events
+        [.completed "1" "abort" abort1, .staleCompletion "1" "abort" abort1]
+        eventsStr ]
+
+private def runCV3 : IO Nat := do
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  match cv3Core abort1 with
+  | .ok assertions => report "CV3" none assertions
+  | .error message => report "CV3" (some message) []
+
+private def cv4Core (failure abort2 : Frame) : Except String (List Assertion) := do
+  let steerParams : SteerParams := { message := "go", images := none }
+  let (_, st1) ← submitOk ConverseState.new (.steer steerParams)
+  let failedStep ← stepOk st1 failure
+  let (_, st2) ← submitOk failedStep.state .abort
+  let nextStep ← stepOk st2 abort2
+  pure
+    [ checkEq "failure surfaces as typed failure for steer id 1"
+        failedStep.events
+        [.failed "steer" "1" (some "busy") (some "session_busy")]
+        eventsStr,
+      checkEq "next command completes after failure"
+        nextStep.events [.completed "2" "abort" abort2] eventsStr,
+      checkEq "submissions record failure terminal and next finished"
+        nextStep.state.submissions
+        [("1", { command := "steer", status := .finished }),
+         ("2", { command := "abort", status := .finished })]
+        submissionsStr,
+      checkEq "session has no pending commands after recovery"
+        nextStep.state.engine.pendingCommands []
+        (fun entries => reprStr entries),
+      checkEq "queued events are failure then completion"
+        nextStep.state.events
+        [.failed "steer" "1" (some "busy") (some "session_busy"),
+         .completed "2" "abort" abort2]
+        eventsStr ]
+
+private def runCV4 : IO Nat := do
+  let failure ← loadFrame "response_steer_failure_1.jsonl"
+  let abort2 ← loadFrame "response_abort_2.jsonl"
+  match cv4Core failure abort2 with
+  | .ok assertions => report "CV4" none assertions
+  | .error message => report "CV4" (some message) []
+
+private def cv5Core (ack promptResult : Frame) : Except String (List Assertion) := do
+  let promptParams : PromptParams :=
+    { message := "hello", images := none, streamingBehavior := none }
+  let (frame1, st1) ← submitOk ConverseState.new (.prompt promptParams)
+  let ackStep ← stepOk st1 ack
+  let resultStep ← stepOk ackStep.state promptResult
+  let duplicateStep ← stepOk resultStep.state promptResult
+  pure
+    [ checkEq "prompt renders under id 1"
+        (encodeFrame frame1) (encodeFrame (Frame.prompt (some "1") promptParams))
+        (fun s => reprStr s),
+      checkEq "prompt response completes once"
+        ackStep.events [.completed "1" "prompt" ack] eventsStr,
+      checkEq "prompt_result surfaces promptCompleted"
+        resultStep.events
+        [.promptCompleted "1" (.result true .completed none)]
+        eventsStr,
+      checkEq "duplicate prompt_result surfaces stale"
+        duplicateStep.events [.staleCompletion "1" "prompt" promptResult] eventsStr,
+      checkBool "one completion and one promptCompleted"
+        (completedCount "1" duplicateStep.state.events == 1
+          && promptCompletedCount "1" duplicateStep.state.events == 1)
+        (eventsStr duplicateStep.state.events),
+      checkEq "queue keeps all three observations"
+        duplicateStep.state.events
+        [ .completed "1" "prompt" ack,
+          .promptCompleted "1" (.result true .completed none),
+          .staleCompletion "1" "prompt" promptResult ]
+        eventsStr ]
+
+private def runCV5 : IO Nat := do
+  let ack ← loadFrame "response_prompt_ack_1.jsonl"
+  let promptResult ← loadFrame "prompt_result_completed_1.jsonl"
+  match cv5Core ack promptResult with
+  | .ok assertions => report "CV5" none assertions
+  | .error message => report "CV5" (some message) []
+
+private def frameType : Frame → String
+  | .ready _ _ _ _ _ => "ready"
+  | .response _ _ _ _ _ _ => "response"
+  | .prompt_result _ _ _ _ _ => "prompt_result"
+  | .agent_start _ => "agent_start"
+  | .agent_end _ _ _ _ _ _ _ => "agent_end"
+  | .turn_start => "turn_start"
+  | .turn_end _ _ => "turn_end"
+  | .message_start _ _ => "message_start"
+  | .message_update _ _ _ => "message_update"
+  | .message_end _ _ => "message_end"
+  | .session_settled => "session_settled"
+  | .negotiate_protocol _ _ => "negotiate_protocol"
+  | .prompt _ _ => "prompt"
+  | .steer _ _ => "steer"
+  | .follow_up _ _ => "follow_up"
+  | .remove_queued_message _ _ => "remove_queued_message"
+  | .promote_queued_message _ _ => "promote_queued_message"
+  | .abort _ => "abort"
+  | .abort_and_prompt _ _ => "abort_and_prompt"
+  | .abort_and_restore_queue _ => "abort_and_restore_queue"
+  | .abort_and_deliver_queue _ => "abort_and_deliver_queue"
+  | .resume _ => "resume"
+  | .bash _ _ => "bash"
+  | .abort_bash _ => "abort_bash"
+  | .get_state _ => "get_state"
+  | .set_fast_mode _ _ => "set_fast_mode"
+  | .set_slow_mode _ _ => "set_slow_mode"
+  | .set_steering_mode _ _ => "set_steering_mode"
+  | .set_follow_up_mode _ _ => "set_follow_up_mode"
+  | .set_interrupt_mode _ _ => "set_interrupt_mode"
+  | .set_auto_compaction _ _ => "set_auto_compaction"
+  | .set_cache_warming _ _ => "set_cache_warming"
+  | .set_auto_retry _ _ => "set_auto_retry"
+  | .abort_retry _ => "abort_retry"
+  | .set_thinking_level _ _ => "set_thinking_level"
+  | .cycle_thinking_level _ => "cycle_thinking_level"
+  | .get_available_thinking_levels _ => "get_available_thinking_levels"
+  | .set_ask_dialog _ _ => "set_ask_dialog"
+  | .new_session _ _ => "new_session"
+  | .open_session _ _ => "open_session"
+  | .switch_session _ _ => "switch_session"
+  | .clear_context _ => "clear_context"
+  | .set_session_name _ _ => "set_session_name"
+  | .get_session_lease _ _ => "get_session_lease"
+  | .get_subagents _ => "get_subagents"
+  | .steer_subagent _ _ => "steer_subagent"
+  | .cancel_subagent _ _ => "cancel_subagent"
+  | .goal _ _ => "goal"
+  | .set_todos _ _ => "set_todos"
+  | .set_label _ _ => "set_label"
+  | .set_event_filter _ _ => "set_event_filter"
+  | .set_host_tools _ _ => "set_host_tools"
+  | .set_host_uri_schemes _ _ => "set_host_uri_schemes"
+  | .set_subagent_subscription _ _ => "set_subagent_subscription"
+  | .set_model _ _ => "set_model"
+  | .cycle_model _ => "cycle_model"
+  | .get_available_models _ => "get_available_models"
+  | .get_model_picker _ _ => "get_model_picker"
+  | .get_available_commands _ => "get_available_commands"
+  | .get_session_stats _ => "get_session_stats"
+  | .get_messages _ => "get_messages"
+  | .get_messages_page _ _ => "get_messages_page"
+  | .rpc_chunk _ => "rpc_chunk"
+  | .unknown_frame _ => "unknown_frame"
+
+private def frameId? : Frame → Option String
+  | .response id _ _ _ _ _ => id
+  | .prompt_result id _ _ _ _ => id
+  | .negotiate_protocol id _ => id
+  | .prompt id _ => id
+  | .steer id _ => id
+  | .follow_up id _ => id
+  | .remove_queued_message id _ => id
+  | .promote_queued_message id _ => id
+  | .abort id => id
+  | .abort_and_prompt id _ => id
+  | .abort_and_restore_queue id => id
+  | .abort_and_deliver_queue id => id
+  | .resume id => id
+  | .bash id _ => id
+  | .abort_bash id => id
+  | .get_state id => id
+  | .set_fast_mode id _ => id
+  | .set_slow_mode id _ => id
+  | .set_steering_mode id _ => id
+  | .set_follow_up_mode id _ => id
+  | .set_interrupt_mode id _ => id
+  | .set_auto_compaction id _ => id
+  | .set_cache_warming id _ => id
+  | .set_auto_retry id _ => id
+  | .abort_retry id => id
+  | .set_thinking_level id _ => id
+  | .cycle_thinking_level id => id
+  | .get_available_thinking_levels id => id
+  | .set_ask_dialog id _ => id
+  | .new_session id _ => id
+  | .open_session id _ => id
+  | .switch_session id _ => id
+  | .clear_context id => id
+  | .set_session_name id _ => id
+  | .get_session_lease id _ => id
+  | .get_subagents id => id
+  | .steer_subagent id _ => id
+  | .cancel_subagent id _ => id
+  | .goal id _ => id
+  | .set_todos id _ => id
+  | .set_label id _ => id
+  | .set_event_filter id _ => id
+  | .set_host_tools id _ => id
+  | .set_host_uri_schemes id _ => id
+  | .set_subagent_subscription id _ => id
+  | .set_model id _ => id
+  | .cycle_model id => id
+  | .get_available_models id => id
+  | .get_model_picker id _ => id
+  | .get_available_commands id => id
+  | .get_session_stats id => id
+  | .get_messages id => id
+  | .get_messages_page id _ => id
+  | _ => none
+
+private def surfacePairs : List (ConverseRequest × Frame) :=
+  let promptParams : PromptParams :=
+    { message := "prompt-msg", images := none, streamingBehavior := none }
+  let steerParams : SteerParams := { message := "steer-msg", images := none }
+  let followUpParams : FollowUpParams := { message := "follow-msg", images := none }
+  let removeParams : RemoveQueuedMessageParams :=
+    { message := "rm-msg", queue := .steering }
+  let promoteParams : PromoteQueuedMessageParams := { message := "promote-msg" }
+  let aapParams : AbortAndPromptParams := { message := "aap-msg", images := none }
+  let bashParams : BashParams := { command := "echo hi", excludeFromContext := none }
+  let fastParams : SetFastModeParams := { enabled := true }
+  let slowParams : SetSlowModeParams := { enabled := false }
+  let steeringParams : SetSteeringModeParams := { mode := .all }
+  let followModeParams : SetFollowUpModeParams := { mode := .oneAtATime }
+  let interruptParams : SetInterruptModeParams := { mode := .immediate }
+  let compactionParams : SetAutoCompactionParams := { enabled := true }
+  let warmingParams : SetCacheWarmingParams := { mode := .streaming }
+  let retryParams : SetAutoRetryParams := { enabled := true }
+  let thinkingParams : SetThinkingLevelParams := { level := .effort .high }
+  let askParams : SetAskDialogParams := { enabled := true }
+  let newSessionParams : NewSessionParams :=
+    { parentSession := some "parent-1", sessionId := some "session-1" }
+  let openSessionParams : OpenSessionParams :=
+    { sessionDir := some "dir-1", sessionId := some "session-2",
+      provider := some "provider-1", modelId := some "model-1" }
+  let switchParams : SwitchSessionParams :=
+    { sessionPath := some "path-1", sessionId := some "session-3",
+      provider := some "provider-2", modelId := some "model-2" }
+  let nameParams : SetSessionNameParams := { name := "session-name" }
+  let leaseParams : GetSessionLeaseParams := { sessionIds := ["lease-1", "lease-2"] }
+  let steerSubagentParams : SteerSubagentParams :=
+    { subagentId := "sub-1", message := "sub-msg" }
+  let cancelSubagentParams : CancelSubagentParams := { subagentId := "sub-2" }
+  let goalParams : GoalParams :=
+    { op := .create, objective := some "objective-1", tokenBudget := some 1000 }
+  let todosParams : SetTodosParams :=
+    { phases := [{ name := "phase-1",
+                   tasks := [{ content := "task-1", status := .pending,
+                               details := none, notes := none }] }] }
+  let labelParams : SetLabelParams := { entryId := "entry-1", label := some "label-1" }
+  let filterParams : SetEventFilterParams := { events := some ["agent_start"] }
+  let hostToolsParams : SetHostToolsParams :=
+    { tools := [{ name := "tool-1", label := some "Tool 1", description := "desc-1",
+                  parameters := Lean.Json.mkObj [], hidden := none, loadMode := none,
+                  readsSkillUris := none }] }
+  let uriSchemesParams : SetHostUriSchemesParams :=
+    { schemes := [{ scheme := "scheme-1", description := some "desc-2",
+                    writable := some true, immutable := some false }] }
+  let subscriptionParams : SetSubagentSubscriptionParams := { level := .progress }
+  let setModelParams : SetModelParams :=
+    { provider := "provider-3", modelId := "model-3",
+      thinkingLevel := some .auto, role := some "role-1" }
+  let pickerParams : GetModelPickerParams := { query := some "query-1", limit := some 5 }
+  let pageParams : GetMessagesPageParams := { cursor := some "cursor-1", limit := some 10 }
+  [ (.prompt promptParams, .prompt (some "1") promptParams),
+    (.steer steerParams, .steer (some "1") steerParams),
+    (.follow_up followUpParams, .follow_up (some "1") followUpParams),
+    (.remove_queued_message removeParams,
+      .remove_queued_message (some "1") removeParams),
+    (.promote_queued_message promoteParams,
+      .promote_queued_message (some "1") promoteParams),
+    (.abort, .abort (some "1")),
+    (.abort_and_prompt aapParams, .abort_and_prompt (some "1") aapParams),
+    (.abort_and_restore_queue, .abort_and_restore_queue (some "1")),
+    (.abort_and_deliver_queue, .abort_and_deliver_queue (some "1")),
+    (.resume, .resume (some "1")),
+    (.bash bashParams, .bash (some "1") bashParams),
+    (.abort_bash, .abort_bash (some "1")),
+    (.get_state, .get_state (some "1")),
+    (.set_fast_mode fastParams, .set_fast_mode (some "1") fastParams),
+    (.set_slow_mode slowParams, .set_slow_mode (some "1") slowParams),
+    (.set_steering_mode steeringParams,
+      .set_steering_mode (some "1") steeringParams),
+    (.set_follow_up_mode followModeParams,
+      .set_follow_up_mode (some "1") followModeParams),
+    (.set_interrupt_mode interruptParams,
+      .set_interrupt_mode (some "1") interruptParams),
+    (.set_auto_compaction compactionParams,
+      .set_auto_compaction (some "1") compactionParams),
+    (.set_cache_warming warmingParams,
+      .set_cache_warming (some "1") warmingParams),
+    (.set_auto_retry retryParams, .set_auto_retry (some "1") retryParams),
+    (.abort_retry, .abort_retry (some "1")),
+    (.set_thinking_level thinkingParams,
+      .set_thinking_level (some "1") thinkingParams),
+    (.cycle_thinking_level, .cycle_thinking_level (some "1")),
+    (.get_available_thinking_levels, .get_available_thinking_levels (some "1")),
+    (.set_ask_dialog askParams, .set_ask_dialog (some "1") askParams),
+    (.new_session newSessionParams, .new_session (some "1") newSessionParams),
+    (.open_session openSessionParams, .open_session (some "1") openSessionParams),
+    (.switch_session switchParams, .switch_session (some "1") switchParams),
+    (.clear_context, .clear_context (some "1")),
+    (.set_session_name nameParams, .set_session_name (some "1") nameParams),
+    (.get_session_lease leaseParams, .get_session_lease (some "1") leaseParams),
+    (.get_subagents, .get_subagents (some "1")),
+    (.steer_subagent steerSubagentParams,
+      .steer_subagent (some "1") steerSubagentParams),
+    (.cancel_subagent cancelSubagentParams,
+      .cancel_subagent (some "1") cancelSubagentParams),
+    (.goal goalParams, .goal (some "1") goalParams),
+    (.set_todos todosParams, .set_todos (some "1") todosParams),
+    (.set_label labelParams, .set_label (some "1") labelParams),
+    (.set_event_filter filterParams, .set_event_filter (some "1") filterParams),
+    (.set_host_tools hostToolsParams, .set_host_tools (some "1") hostToolsParams),
+    (.set_host_uri_schemes uriSchemesParams,
+      .set_host_uri_schemes (some "1") uriSchemesParams),
+    (.set_subagent_subscription subscriptionParams,
+      .set_subagent_subscription (some "1") subscriptionParams),
+    (.set_model setModelParams, .set_model (some "1") setModelParams),
+    (.cycle_model, .cycle_model (some "1")),
+    (.get_available_models, .get_available_models (some "1")),
+    (.get_model_picker pickerParams, .get_model_picker (some "1") pickerParams),
+    (.get_available_commands, .get_available_commands (some "1")),
+    (.get_session_stats, .get_session_stats (some "1")),
+    (.get_messages, .get_messages (some "1")),
+    (.get_messages_page pageParams, .get_messages_page (some "1") pageParams) ]
+
+private def checkSurfaceEntry (request : ConverseRequest) (expected : Frame) :
+    Except String (List Assertion) := do
+  let (frame, state) ← submitOk ConverseState.new request
+  let wire := frameType expected
+  pure
+    [ checkBool s!"frame equality for {wire}"
+        (frame == expected)
+        s!"actual={encodeFrame frame} expected={encodeFrame expected}",
+      checkEq s!"pendingCommands for {wire}"
+        state.engine.pendingCommands [("1", wire)] (fun entries => reprStr entries),
+      checkEq s!"submissions for {wire}"
+        state.submissions [("1", { command := wire, status := .awaiting })]
+        submissionsStr,
+      checkEq s!"events empty for {wire}" state.events [] eventsStr,
+      checkEq s!"frame id for {wire}" (frameId? frame) (some "1")
+        (fun o => reprStr o) ]
+
+private partial def sweepSurface :
+    List (ConverseRequest × Frame) → Except String (List Assertion)
+  | [] => .ok []
+  | (request, expected) :: rest => do
+      let here ← checkSurfaceEntry request expected
+      let there ← sweepSurface rest
+      pure (here ++ there)
+
+private def runCV6 : IO Nat :=
+  match sweepSurface surfacePairs with
+  | .ok assertions => report "CV6" none assertions
+  | .error message => report "CV6" (some message) []
+
+private def cv7Core (unknown99 noId abort1 : Frame) : Except String (List Assertion) := do
+  let (_, st1) ← submitOk ConverseState.new .abort
+  let step1 ← stepOk st1 unknown99
+  let step2 ← stepOk step1.state noId
+  let step3 ← stepOk step2.state abort1
+  pure
+    [ checkEq "unknown id response passes through"
+        step1.events [.uncorrelatedFrame unknown99] eventsStr,
+      checkEq "response without id passes through"
+        step2.events [.uncorrelatedFrame noId] eventsStr,
+      checkBool "no fabricated completion before real response"
+        (completedCount "1" step2.state.events == 0
+          && completedCount "99" step2.state.events == 0)
+        (eventsStr step2.state.events),
+      checkEq "registry still awaiting the real command"
+        step2.state.submissions
+        [("1", { command := "abort", status := .awaiting })] submissionsStr,
+      checkEq "real completion lands after noise"
+        step3.events [.completed "1" "abort" abort1] eventsStr,
+      checkEq "queued events keep noise then completion"
+        step3.state.events
+        [ .uncorrelatedFrame unknown99,
+          .uncorrelatedFrame noId,
+          .completed "1" "abort" abort1 ]
+        eventsStr ]
+
+private def runCV7 : IO Nat := do
+  let unknown99 ← loadFrame "response_unknown_99.jsonl"
+  let noId ← loadFrame "response_noid_steer.jsonl"
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  match cv7Core unknown99 noId abort1 with
+  | .ok assertions => report "CV7" none assertions
+  | .error message => report "CV7" (some message) []
+
+private def cv8Core (failure getState2 : Frame) : Except String (List Assertion) := do
+  let promptParams : PromptParams :=
+    { message := "hello", images := none, streamingBehavior := none }
+  let (_, st1) ← submitOk ConverseState.new (.prompt promptParams)
+  let failStep ← stepOk st1 failure
+  let (frame2, st2) ← submitOk failStep.state .get_state
+  let nextStep ← stepOk st2 getState2
+  pure
+    [ checkEq "failed prompt surfaces promptNotAccepted only"
+        failStep.events
+        [.promptNotAccepted "1" (some "rejected") (some "context_full")]
+        eventsStr,
+      checkBool "failed prompt emits no generic failed event"
+        ((failStep.events.filter fun event =>
+          match event with
+          | .failed _ _ _ _ => true
+          | _ => false).isEmpty)
+        (eventsStr failStep.events),
+      checkEq "pendingPrompts dropped after failure"
+        failStep.state.engine.pendingPrompts [] promptTableStr,
+      checkEq "prompt submission recorded finished"
+        failStep.state.submissions
+        [("1", { command := "prompt", status := .finished })] submissionsStr,
+      checkEq "next command mints id 2" (frameId? frame2) (some "2")
+        (fun o => reprStr o),
+      checkEq "next command completes after failed prompt"
+        nextStep.events [.completed "2" "get_state" getState2] eventsStr,
+      checkBool "no prompt completion for failed prompt and one completion for next"
+        (promptCompletedCount "1" nextStep.state.events == 0
+          && completedCount "2" nextStep.state.events == 1)
+        (eventsStr nextStep.state.events) ]
+
+private def runCV8 : IO Nat := do
+  let failure ← loadFrame "response_prompt_failure_1.jsonl"
+  let getState2 ← loadFrame "response_get_state_2.jsonl"
+  match cv8Core failure getState2 with
+  | .ok assertions => report "CV8" none assertions
+  | .error message => report "CV8" (some message) []
+
+private def cv9Core (ack promptResult : Frame) : Except String (List Assertion) := do
+  let params : AbortAndPromptParams := { message := "aap-msg", images := none }
+  let (frame1, st1) ← submitOk ConverseState.new (.abort_and_prompt params)
+  let ackStep ← stepOk st1 ack
+  let resultStep ← stepOk ackStep.state promptResult
+  let dupStep ← stepOk resultStep.state promptResult
+  pure
+    [ checkBool "abort_and_prompt frame equals expected"
+        (frame1 == Frame.abort_and_prompt (some "1") params)
+        s!"actual={encodeFrame frame1}",
+      checkEq "abort_and_prompt registers pending prompt"
+        st1.engine.pendingPrompts [("1", .awaitingResult)] promptTableStr,
+      checkEq "abort_and_prompt registers pending command"
+        st1.engine.pendingCommands [("1", "abort_and_prompt")]
+        (fun entries => reprStr entries),
+      checkEq "response completes abort_and_prompt"
+        ackStep.events [.completed "1" "abort_and_prompt" ack] eventsStr,
+      checkEq "prompt_result completes through prompt table"
+        resultStep.events
+        [.promptCompleted "1" (.result true .completed none)]
+        eventsStr,
+      checkEq "duplicate prompt_result stale names submitted command"
+        dupStep.events [.staleCompletion "1" "abort_and_prompt" promptResult]
+        eventsStr,
+      checkBool "one completion and one promptCompleted"
+        (completedCount "1" dupStep.state.events == 1
+          && promptCompletedCount "1" dupStep.state.events == 1)
+        (eventsStr dupStep.state.events) ]
+
+private def runCV9 : IO Nat := do
+  let ack ← loadFrame "response_abort_and_prompt_1.jsonl"
+  let promptResult ← loadFrame "prompt_result_aap_1.jsonl"
+  match cv9Core ack promptResult with
+  | .ok assertions => report "CV9" none assertions
+  | .error message => report "CV9" (some message) []
+
+private def cv10Core (ready getState2 : Frame) : Except String (List Assertion) := do
+  let fresh := ConverseState.new
+  let readyStep ← stepOk fresh ready
+  let expectedReply : Frame :=
+    Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
+  let refusedOk :=
+    match Converse.step readyStep.state ready with
+    | .error err => err == .engineFailed .duplicateReady
+    | .ok _ => false
+  let (frame2, st2) ← submitOk readyStep.state .get_state
+  let responseStep ← stepOk st2 getState2
+  pure
+    [ checkEq "ready reply is negotiate_protocol under id 1"
+        readyStep.replies [expectedReply] (fun replies =>
+          replies.foldl (fun acc frame => acc ++ encodeFrame frame ++ "; ") "(empty)"),
+      checkEq "ready emits no events" readyStep.events [] eventsStr,
+      checkBool "duplicate ready surfaces typed engine refusal"
+        refusedOk "expected error(.engineFailed .duplicateReady)",
+      checkEq "pre-refusal state mints id 2 after refusal"
+        (frameId? frame2) (some "2") (fun o => reprStr o),
+      checkEq "state nextId reflects refusal not consuming an id"
+        readyStep.state.engine.nextId 2 toString,
+      checkEq "get_state completes after refusal"
+        responseStep.events [.completed "2" "get_state" getState2] eventsStr ]
+
+private def runCV10 : IO Nat := do
+  let ready ← loadFrame "ready_v2_capability.jsonl"
+  let getState2 ← loadFrame "response_get_state_2.jsonl"
+  match cv10Core ready getState2 with
+  | .ok assertions => report "CV10" none assertions
+  | .error message => report "CV10" (some message) []
+
+private def run : IO UInt32 := do
+  let mut failures := 0
+  failures := failures + (← runCV1)
+  failures := failures + (← runCV2)
+  failures := failures + (← runCV3)
+  failures := failures + (← runCV4)
+  failures := failures + (← runCV5)
+  failures := failures + (← runCV6)
+  failures := failures + (← runCV7)
+  failures := failures + (← runCV8)
+  failures := failures + (← runCV9)
+  failures := failures + (← runCV10)
+  if failures == 0 then
+    IO.println "converse checks: all passed"
+    pure 0
+  else
+    IO.println s!"converse checks: {failures} failure(s)"
+    pure 1
+
+def main : IO UInt32 := run
