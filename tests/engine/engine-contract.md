@@ -4,9 +4,9 @@ The behavior checks under `tests/engine/` drive the public `EngineState.new`,
 `Engine.submit`, `Engine.step`, `EngineOutcome`, `EngineRequest`, and `EngineError`
 surface of `OmpRpc.Engine`. They are deterministic, call no network or model, use
 hand-written sanitized JSONL fixtures from `tests/engine/fixtures/` decoded through the
-public `decodeFrame`, and build frames in Lean from typed values where a fixture would be
-noise. `tests/engine/run.sh` builds the library and check executable and exits nonzero on
-any mismatch.
+public `decodeFrame`, and build expected frames and request parameters in Lean from typed
+values where a fixture would be noise. `tests/engine/run.sh` builds the library and check
+executable and exits nonzero on any mismatch.
 
 ## Decision record
 
@@ -22,13 +22,15 @@ boundary, given, when, and observable outcome.
   `promptCompleted`, `stalePromptCompletion`, `uncorrelatedFrame`, `EngineRequest`,
   `EngineOutcome`, and `EngineStep` finds no match. Affirmative control for the same
   detector: it finds `decodeFrame` and `encodeFrame` in `OmpRpc/Wire.lean`, `pushChunk`
-  in `OmpRpc/Chunk.lean`, and the `Frame` constructors in `OmpRpc/Value.lean`; the only
-  "engine" occurrences are prose mentions in `ROADMAP.md` and `README.md`. No cut is
+  in `OmpRpc/Chunk.lean`, and the `Frame` constructors in `OmpRpc/Value.lean`; the
+  "engine" occurrences are prose and doc-comment mentions in `ROADMAP.md`, `README.md`,
+  `AGENTS.md`, `OmpRpc.lean`, and `lakefile.lean`. No cut is
   constructed: the contract runs green against the current tree bytes.
 - **Mock shape:** none. Every scenario drives pure library functions
   (`EngineState.new`, `Engine.submit`, `Engine.step`) over frames decoded from
-  hand-written sanitized JSONL fixtures through the public `decodeFrame` or built in Lean
-  from typed values. No scenario reaches a network, model, clock, or other external
+  hand-written sanitized JSONL fixtures through the public `decodeFrame`, with expected
+  frames and request parameters built in Lean from typed values. No scenario reaches a
+  network, model, clock, or other external
   system; the only filesystem input is the suite's own fixtures.
 - **Repository paths:** subject `OmpRpc/Engine.lean`; check source
   `tests/engine/EngineCheck.lean`; fixtures `tests/engine/fixtures/` (16 hand-written
@@ -39,7 +41,7 @@ boundary, given, when, and observable outcome.
 - **Scope fences:** every E1 scenario submits `BashParams` with
   `excludeFromContext := none`; gated-field rendering is E3's boundary and is not pinned
   here. Nothing is pinned about `ready` frames' outcomes or replies. Scenario ids are
-  `EN`-prefixed to stay distinct from ledger ids.
+  `EN`-prefixed.
 
 ### EN1 — Out-of-order correlation by id
 
@@ -222,8 +224,7 @@ boundary, given, when, and observable outcome.
 - **Focused command (runs all of EN1–EN11 in one suite):** `nix develop "path:$PWD" -c
   tests/engine/run.sh` from the worktree root; exits nonzero on any scenario mismatch.
 - **Scope fences:** nothing is pinned about `ready` frames (E3 owns them); `yielded` and
-  `settled` are pinned nullary outcomes. Scenario ids are `EN`-prefixed to stay distinct
-  from ledger ids.
+  `settled` are pinned nullary outcomes. Scenario ids are `EN`-prefixed.
 
 ### EN8 — Yielding agent_end yields control, other lifecycle events emit nothing
 
@@ -329,8 +330,9 @@ boundary, given, when, and observable outcome.
   contract runs green against the current tree bytes.
 - **Mock shape:** none. Every scenario drives pure library functions
   (`EngineState.new`, `Engine.submit`, `Engine.step`) over frames decoded from
-  hand-written sanitized JSONL fixtures through the public `decodeFrame` or built in Lean
-  from typed values. No scenario reaches a network, model, clock, or other external
+  hand-written sanitized JSONL fixtures through the public `decodeFrame`, with expected
+  frames and request parameters built in Lean from typed values. No scenario reaches a
+  network, model, clock, or other external
   system; the only filesystem input is the suite's own fixtures.
 - **Repository paths:** subject `OmpRpc/Engine.lean` (E3 delta); check source
   `tests/engine/EngineCheck.lean`; fixtures `tests/engine/fixtures/` (5 new hand-written
@@ -343,7 +345,7 @@ boundary, given, when, and observable outcome.
 - **Scope fences:** the earlier fences are consumed. `ready` behavior is pinned here,
   and `submit`'s bash `excludeFromContext` rendering is pinned in both the withheld and
   rendered cases; the `yielded` and `settled` nullary outcomes remain as pinned. Scenario
-  ids are `EN`-prefixed to stay distinct from ledger ids.
+  ids are `EN`-prefixed.
 
 ### EN12 — Negotiation emitted when ready advertises v2
 
