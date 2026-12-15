@@ -43,8 +43,12 @@ its correlation id and is not a settlement event; it never closes a stretch itse
 stretch closes only on the settlement observation — a `prompt_result` with `status`
 aborted and `sessionSettled := true` (as the engine emits `promptCompleted` then
 `settled`), or a following `session_settled` — so an aborted prompt's terminal result
-and any deferred settlement are still observed. An aborted prompt's `prompt_result`
-with `sessionSettled := false` leaves the stretch open until the settlement arrives.
+and any deferred settlement are still observed. While a prompt still awaits its
+terminal result, a bare `session_settled` frame is the deferred twin of an earlier
+settlement: the engine swallows it before any outcome reaches the driver, so a stretch
+re-armed by a new prompt closes only on its own opener's terminal outcome. An aborted
+prompt's `prompt_result` with `sessionSettled := false` leaves the stretch open until
+the settlement arrives.
 Aborts leave `stretchOpeners` untouched: an abort is not an opener failure, and the
 opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 `abort_and_*` family, and `cancel_subagent` submit and complete under the same
@@ -370,10 +374,13 @@ private def registerSubmission (state : ConverseState) (id command : String) :
 
 /-- Open a settlement stretch if none is open, re-arming the engine's sticky settlement
 observation through its public `settled` field so the new stretch's settle is observed
-too, then record `id` as an outstanding stretch opener. A second opener under an already
-open stretch is additional settleable work, not a re-arm: the stretch stays open, the
-engine's settled flag is untouched, and the id is appended. Steering activity never
-calls this, so an open stretch is neither closed nor re-armed by a steer or follow-up. -/
+too, then record `id` as an outstanding stretch opener. The re-arm clears only
+`settled`: a deferred `session_settled` twin arriving after it while the new opener
+still awaits its terminal result is swallowed engine-side before any outcome reaches
+the driver. A second opener under an already open stretch is additional settleable
+work, not a re-arm: the stretch stays open, the engine's settled flag is untouched, and
+the id is appended. Steering activity never calls this, so an open stretch is neither
+closed nor re-armed by a steer or follow-up. -/
 private def openStretch (state : ConverseState) (id : String) : ConverseState :=
   let base :=
     if state.stretchOpen then

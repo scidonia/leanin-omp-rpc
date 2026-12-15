@@ -2465,6 +2465,153 @@ private def runCV26 : IO Nat := do
   let (assertions, st) := runScript program script
   report "CV26" st.setupError assertions
 
+private def runCV27 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResult2Bytes ← readBytes "prompt_result_settled_2.jsonl"
+  let sessionSettledBytes ← readBytes "session_settled.jsonl"
+  let promptAck3Bytes ← readBytes "response_prompt_ack_3.jsonl"
+  let promptAck3 ← loadFrame "response_prompt_ack_3.jsonl"
+  let promptResult3Bytes ← readBytes "prompt_result_settled_3.jsonl"
+  let promptP1 := messageParams "first"
+  let promptP2 := messageParams "second"
+  let promptFrame2 : Frame := .prompt (some "2") promptP1
+  let promptFrame3 : Frame := .prompt (some "3") promptP2
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .read (.ok (.line promptResult2Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line sessionSettledBytes)),
+      .read (.ok (.line promptAck3Bytes)),
+      .read (.ok (.line promptResult3Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame2),
+      .readLine none,
+      .readLine none,
+      .write (writeBytes promptFrame3),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+          fun (out2, s2) =>
+          withOk "pump first settlement succeeds"
+            (Converse.pump scriptHooks s2) fun (out3, s3) =>
+            withOk "send second prompt re-arms the stretch"
+              (Converse.send scriptHooks s3 (.prompt promptP2)) fun s4 =>
+              withOk "pump deferred twin succeeds"
+                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                withOk "pump second prompt ack succeeds"
+                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  withOk "pump second settlement succeeds"
+                    (Converse.pump scriptHooks s6) fun (out7, s7) =>
+                    withOk "teardown after final settle succeeds"
+                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      let current ← get
+                      pure
+                        [ checkBool "prompt submission opens the stretch"
+                            (s1.stretchOpen && !s1.engine.settled
+                              && s1.stretchOpeners == ["2"])
+                            s!"stretchOpen={s1.stretchOpen} settled={s1.engine.settled} openers={reprStr s1.stretchOpeners}",
+                          checkEq "prompt ack completes the prompt command"
+                            out2 (.line [.completed "2" "prompt" promptAck2] [])
+                            pumpStr,
+                          checkEq "first settlement closes the stretch"
+                            out3
+                            (.line
+                              [.promptCompleted "2" (.result true .completed none),
+                               .settled] [])
+                            pumpStr,
+                          checkBool "first settlement closes stretch and sets engine settled"
+                            (!s3.stretchOpen && s3.engine.settled
+                              && s3.stretchOpeners == [])
+                            s!"stretchOpen={s3.stretchOpen} settled={s3.engine.settled} openers={reprStr s3.stretchOpeners}",
+                          checkBool "second prompt re-arms the stretch"
+                            (s4.stretchOpen && !s4.engine.settled
+                              && s4.stretchOpeners == ["3"])
+                            s!"stretchOpen={s4.stretchOpen} settled={s4.engine.settled} openers={reprStr s4.stretchOpeners}",
+                          checkEq "re-arm binds the pending-prompt gate operand"
+                            s4.engine.pendingPrompts
+                            [("2", .completed), ("3", .awaitingResult)] promptTableStr,
+                          checkEq "deferred twin pump emits no event"
+                            out5 (.line [] []) pumpStr,
+                          checkBool "twin leaves the re-armed stretch open and unsettled"
+                            (s5.stretchOpen && !s5.engine.settled
+                              && s5.stretchOpeners == ["3"])
+                            s!"stretchOpen={s5.stretchOpen} settled={s5.engine.settled} openers={reprStr s5.stretchOpeners}",
+                          checkEq "twin-stage pending-prompt table binds the awaiting gate"
+                            s5.engine.pendingPrompts
+                            [("2", .completed), ("3", .awaitingResult)] promptTableStr,
+                          checkEq "twin leaves settledCount at one"
+                            (settledCount s5.events) 1 toString,
+                          checkEq "second prompt ack completes the prompt command"
+                            out6 (.line [.completed "3" "prompt" promptAck3] [])
+                            pumpStr,
+                          checkBool "ack leaves re-armed stretch open and unsettled"
+                            (s6.stretchOpen && !s6.engine.settled
+                              && s6.stretchOpeners == ["3"]
+                              && settledCount s6.events == 1)
+                            s!"stretchOpen={s6.stretchOpen} settled={s6.engine.settled} openers={reprStr s6.stretchOpeners} events={eventsStr s6.events}",
+                          checkEq "second settlement closes the re-armed stretch"
+                            out7
+                            (.line
+                              [.promptCompleted "3" (.result true .completed none),
+                               .settled] [])
+                            pumpStr,
+                          checkBool "second settlement closes stretch and sets engine settled"
+                            (!s7.stretchOpen && s7.engine.settled
+                              && s7.stretchOpeners == [])
+                            s!"stretchOpen={s7.stretchOpen} settled={s7.engine.settled} openers={reprStr s7.stretchOpeners}",
+                          checkBool "each prompt completed once and two settles across the session"
+                            (completedCount "2" s7.events == 1
+                              && completedCount "3" s7.events == 1
+                              && promptCompletedCount "2" s7.events == 1
+                              && promptCompletedCount "3" s7.events == 1
+                              && settledCount s7.events == 2)
+                            (eventsStr s7.events),
+                          checkEq "queued events keep emission order"
+                            s7.events
+                            [ .completed "1" "negotiate_protocol" negotiateResp,
+                              .completed "2" "prompt" promptAck2,
+                              .promptCompleted "2" (.result true .completed none),
+                              .settled,
+                              .completed "3" "prompt" promptAck3,
+                              .promptCompleted "3" (.result true .completed none),
+                              .settled ]
+                            eventsStr,
+                          checkBool "teardown succeeds after the re-armed stretch settles"
+                            (torn.tornDown && !torn.stretchOpen)
+                            s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                          checkEq "action log" current.log expectedLog actionsStr,
+                          checkEq "closeStdin called once"
+                            (closeStdinCount current.log) 1 toString,
+                          checkEq "terminate called once"
+                            (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV27" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← runCV1)
@@ -2493,6 +2640,7 @@ private def run : IO UInt32 := do
   failures := failures + (← runCV24)
   failures := failures + (← runCV25)
   failures := failures + (← runCV26)
+  failures := failures + (← runCV27)
   if failures == 0 then
     IO.println "converse checks: all passed"
     pure 0
