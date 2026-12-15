@@ -3,11 +3,13 @@ import OmpRpcTransport.LeanIn
 /-! Executed behavior checks for `OmpRpcTransport.LeanIn`: the `Env` and `LineBuffer`
 surfaces (environment merging, parent-environment parsing, child-environment assembly over
 the real parent environment, JSONL line assembly), the `Child` hooks and top-level runner
-over the fake child process, and direct hook driving (armed reads, post-close drain, write
-refusals). Every scenario drives a public entry point and exits nonzero on any mismatch.
-No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child`
-executable over hand-written sanitized JSONL fixtures and use live-clock armed deadlines
-for the drain scenarios, while TX4 reads `/proc/self/environ`. -/
+over the fake child process, direct hook driving (armed reads, post-close drain, write
+refusals), and the live `omp --mode rpc --no-session` handshake driven through those hooks
+without a model call. Every scenario drives a public entry point and exits nonzero on any
+mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the
+`fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
+armed deadlines for the drain scenarios, TX9 spawns the real `omp` binary on PATH without a
+prompt frame, and TX4 reads `/proc/self/environ`. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -434,12 +436,361 @@ private def runTX8 (fakeChild : String) : IO Nat := do
         [ checkBool "fixture has three frame lines" false
             s!"line count {lines.length}" ]
 
-private def run (fakeChild : Option String) : IO UInt32 := do
-  match fakeChild with
-  | none =>
+private structure LiveResults where
+  spawn : Except String Unit
+  ready : Except String (Frame × Nat × List String)
+  writeNegotiate : Except String Unit
+  negotiateResponse : Except String (Frame × Nat × List String)
+  writeGetState : Except String Unit
+  getStateResponse : Except String (Frame × Nat × List String)
+  writeGarbage : Except String Unit
+  parseFailure : Except String (Frame × Nat × List String)
+  drain : Except String (Nat × List String)
+  writes : List ByteArray
+
+private def decodeWrittenOutgoing (bytes : ByteArray) : Except WireError Frame :=
+  let line :=
+    if bytes.size > 0 && bytes.get! (bytes.size - 1) == 10 then
+      bytes.extract 0 (bytes.size - 1)
+    else
+      bytes
+  decodeFrame defaultMaxFrameBytes line
+
+private def frameKind (frame : Frame) : String :=
+  match frame with
+  | .ready .. => "ready"
+  | .response id command success _ _ _ =>
+      s!"response(id={reprStr id},command={reprStr command},success={success})"
+  | .unknown_frame _ => "unknown_frame"
+  | _ => "event"
+
+private def briefFrame (frame : Frame) : String :=
+  match frame with
+  | .ready protocolVersion supported maxFrameBytes maxReassembledFrameBytes supportsBash =>
+      s!"ready(protocolVersion={reprStr protocolVersion},supportedProtocolVersions={reprStr supported},maxFrameBytes={reprStr maxFrameBytes},maxReassembledFrameBytes={reprStr maxReassembledFrameBytes},supportsBashExcludeFromContext={reprStr supportsBash})"
+  | .response id command success data error code =>
+      let dataStr :=
+        match data with
+        | .noData => "noData"
+        | .negotiateProtocol version => s!"negotiateProtocol({version})"
+        | .sessionState state =>
+            s!"sessionState(modelPresent={state.model.isSome})"
+        | .raw _ => "raw"
+        | _ => "other"
+      s!"response(id={reprStr id},command={reprStr command},success={success},data={dataStr},error={reprStr error},code={reprStr code})"
+  | .negotiate_protocol id params =>
+      s!"negotiate_protocol(id={reprStr id},protocolVersion={params.protocolVersion})"
+  | .get_state id => s!"get_state(id={reprStr id})"
+  | .prompt id _ => s!"prompt(id={reprStr id})"
+  | .unknown_frame _ => "unknown_frame"
+  | _ => "event"
+
+private def outgoingWriteStr (bytes : ByteArray) : String :=
+  match decodeWrittenOutgoing bytes with
+  | .ok frame => briefFrame frame
+  | .error err => s!"undecodable({reprStr err}) raw={bytesStr bytes}"
+
+private def writesListStr (writes : List ByteArray) : String :=
+  "[" ++ String.intercalate ", " (writes.map outgoingWriteStr) ++ "]"
+
+private def exceptUnitStr : Except String Unit → String
+  | .ok () => "ok"
+  | .error detail => s!"error({detail})"
+
+private def liveReadStr
+    (result : Except String (Frame × Nat × List String)) : String :=
+  match result with
+  | .error detail => s!"error({detail})"
+  | .ok (frame, skipped, labels) =>
+      s!"ok(frame={briefFrame frame}, skipped={skipped}, skippedKinds={reprStr labels})"
+
+private def drainStr (result : Except String (Nat × List String)) : String :=
+  match result with
+  | .error detail => s!"error({detail})"
+  | .ok (skipped, labels) =>
+      s!"ok(eof reached, skipped={skipped}, skippedKinds={reprStr labels})"
+
+private def isPromptFrame : Frame → Bool
+  | .prompt .. => true
+  | _ => false
+
+private def isReadyFrame : Frame → Bool
+  | .ready .. => true
+  | _ => false
+
+private def readyAdvertisesV2 : Frame → Bool
+  | .ready protocolVersion supported _ _ _ =>
+      match supported with
+      | some versions => versions.contains 2
+      | none => protocolVersion == some 2
+  | _ => false
+
+private def isNegotiateRequest : Frame → Bool
+  | .negotiate_protocol (some "1") params => params.protocolVersion == 2
+  | _ => false
+
+private def isGetStateRequest : Frame → Bool
+  | .get_state (some "2") => true
+  | _ => false
+
+private def isNegotiateResponse : Frame → Bool
+  | .response id command success data _ _ =>
+      id == some "1" && command == "negotiate_protocol" && success &&
+        match data with
+        | .negotiateProtocol version => version == 2
+        | _ => false
+  | _ => false
+
+private def isGetStateResponse : Frame → Bool
+  | .response id command success data _ _ =>
+      id == some "2" && command == "get_state" && success &&
+        match data with
+        | .sessionState _ => true
+        | _ => false
+  | _ => false
+
+private def isParseFailure : Frame → Bool
+  | .response _ command success _ (some error) _ =>
+      command == "parse" && !success && error != ""
+  | _ => false
+
+private def liveNegotiateFrame : Frame :=
+  .negotiate_protocol (some "1") { protocolVersion := 2 }
+
+private def liveGetStateFrame : Frame :=
+  .get_state (some "2")
+
+private def liveGarbageLine : String := "garbage-not-json"
+
+private def ioLift {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def recordWrite (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+    (writes : IO.Ref (List ByteArray)) (bytes : ByteArray) :
+    LeanIn.Task.EAsync IO.Error (Except String Unit) := do
+  let _ ← ioLift (writes.modify (fun existing => existing ++ [bytes]))
+  hooks.write bytes
+
+private partial def readLiveUntil
+    (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+    (budget : Option Nat) (accept : Frame → Bool) :
+    Nat → Nat → List String →
+    LeanIn.Task.EAsync IO.Error (Except String (Frame × Nat × List String))
+  | 0, skipped, _ =>
+      pure (.error s!"no matching frame after {skipped} skipped line(s)")
+  | fuel + 1, skipped, labels => do
+      match ← hooks.readLine budget with
+      | .error detail => pure (.error s!"readLine failed: {detail}")
+      | .ok .eof =>
+          pure (.error s!"eof before matching frame after {skipped} skipped line(s)")
+      | .ok .timedOut =>
+          pure (.error s!"timedOut before matching frame after {skipped} skipped line(s)")
+      | .ok (.line bytes) =>
+          match decodeFrame defaultMaxFrameBytes bytes with
+          | .error err =>
+              pure (.error s!"decode failed after {skipped} skipped line(s): {reprStr err}")
+          | .ok frame =>
+              if accept frame then
+                pure (.ok (frame, skipped, labels))
+              else
+                readLiveUntil hooks budget accept fuel (skipped + 1)
+                  (labels ++ [frameKind frame])
+
+private partial def drainLiveToEof
+    (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+    (budget : Nat) :
+    Nat → Nat → List String →
+    LeanIn.Task.EAsync IO.Error (Except String (Nat × List String))
+  | 0, skipped, _ =>
+      pure (.error s!"drain did not reach eof after {skipped} line(s)")
+  | fuel + 1, skipped, labels => do
+      match ← hooks.readLine (some budget) with
+      | .error detail =>
+          pure (.error s!"drain readLine failed after {skipped} line(s): {detail}")
+      | .ok .eof => pure (.ok (skipped, labels))
+      | .ok .timedOut =>
+          pure (.error s!"drain timedOut after {skipped} line(s) with budget {budget} ms")
+      | .ok (.line bytes) =>
+          match decodeFrame defaultMaxFrameBytes bytes with
+          | .error err =>
+              pure (.error s!"drain decode failed after {skipped} line(s): {reprStr err}")
+          | .ok frame =>
+              drainLiveToEof hooks budget fuel (skipped + 1) (labels ++ [frameKind frame])
+
+private def liveSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+    LeanIn.Task.EAsync IO.Error LiveResults := do
+  let writesRef ← ioLift (IO.mkRef ([] : List ByteArray))
+  let spawn ← hooks.spawn
+  let ready ←
+    match spawn with
+    | .error detail => pure (.error s!"spawn failed: {detail}")
+    | .ok () => readLiveUntil hooks none isReadyFrame 16 0 []
+  let negotiatePayload := utf8 (encodeFrame liveNegotiateFrame ++ "\n")
+  let writeNegotiate ←
+    match ready with
+    | .error _ => pure (.error "write negotiate_protocol not reached")
+    | .ok _ => recordWrite hooks writesRef negotiatePayload
+  let negotiateResponse ←
+    match writeNegotiate with
+    | .error detail => pure (.error s!"write negotiate_protocol failed: {detail}")
+    | .ok () => readLiveUntil hooks none isNegotiateResponse 16 0 []
+  let getStatePayload := utf8 (encodeFrame liveGetStateFrame ++ "\n")
+  let writeGetState ←
+    match negotiateResponse with
+    | .error _ => pure (.error "write get_state not reached")
+    | .ok _ => recordWrite hooks writesRef getStatePayload
+  let getStateResponse ←
+    match writeGetState with
+    | .error detail => pure (.error s!"write get_state failed: {detail}")
+    | .ok () => readLiveUntil hooks none isGetStateResponse 16 0 []
+  let garbagePayload := utf8 (liveGarbageLine ++ "\n")
+  let writeGarbage ←
+    match getStateResponse with
+    | .error _ => pure (.error "write parse-recovery garbage line not reached")
+    | .ok _ => recordWrite hooks writesRef garbagePayload
+  let parseFailure ←
+    match writeGarbage with
+    | .error detail => pure (.error s!"write garbage line failed: {detail}")
+    | .ok () => readLiveUntil hooks none isParseFailure 16 0 []
+  let _ ← hooks.closeStdin
+  let drain ←
+    match parseFailure with
+    | .error _ => pure (.error "drain not reached")
+    | .ok _ => drainLiveToEof hooks 10000 16 0 []
+  hooks.terminate
+  let writes ← ioLift writesRef.get
+  pure
+    { spawn := spawn
+      ready := ready
+      writeNegotiate := writeNegotiate
+      negotiateResponse := negotiateResponse
+      writeGetState := writeGetState
+      getStateResponse := getStateResponse
+      writeGarbage := writeGarbage
+      parseFailure := parseFailure
+      drain := drain
+      writes := writes }
+
+private def runTX9 (ompPath : String) : IO Nat := do
+  let options : SpawnOptions :=
+    { program := ompPath, session := .withoutSession }
+  IO.println
+    s!"TX9 transcript: options program={reprStr ompPath} session=.withoutSession envDelta=[] extraArgs=[]"
+  match render options with
+  | .ok rendered =>
+      IO.println
+        s!"TX9 transcript: rendered argv={reprStr rendered.argv} env={reprStr rendered.env} (env is a delta over inherited /proc/self/environ)"
+  | .error err =>
+      IO.println s!"TX9 transcript: render error={reprStr err}"
+  let hooks ← makeHooks options
+  let sequence ← runHooksAsync (liveSequence hooks)
+  match sequence with
+  | .error _ =>
+      IO.println "TX9 transcript: outer IO error"
+      report "TX9"
+        [ checkBool "live hook sequence completed" false "outer IO error" ]
+  | .ok results =>
+      IO.println s!"TX9 transcript: spawn={exceptUnitStr results.spawn}"
+      IO.println s!"TX9 transcript: ready={liveReadStr results.ready}"
+      IO.println
+        s!"TX9 transcript: write negotiate_protocol frame={reprStr (encodeFrame liveNegotiateFrame)} result={exceptUnitStr results.writeNegotiate}"
+      IO.println
+        s!"TX9 transcript: negotiate_response={liveReadStr results.negotiateResponse}"
+      IO.println
+        s!"TX9 transcript: write get_state frame={reprStr (encodeFrame liveGetStateFrame)} result={exceptUnitStr results.writeGetState}"
+      IO.println
+        s!"TX9 transcript: get_state_response={liveReadStr results.getStateResponse}"
+      IO.println
+        s!"TX9 transcript: write garbage line={reprStr liveGarbageLine} result={exceptUnitStr results.writeGarbage}"
+      IO.println s!"TX9 transcript: parse_failure={liveReadStr results.parseFailure}"
+      IO.println "TX9 transcript: closeStdin=closed"
+      IO.println s!"TX9 transcript: drain={drainStr results.drain} budget=10000"
+      IO.println "TX9 transcript: terminate=done"
+      IO.println s!"TX9 transcript: outgoing_writes={writesListStr results.writes}"
+      let readyAssertion : Assertion :=
+        match results.ready with
+        | .error detail =>
+            checkBool "ready frame received and advertises v2" false detail
+        | .ok (frame, skipped, labels) =>
+            checkBool "ready frame received and advertises v2"
+              (isReadyFrame frame && readyAdvertisesV2 frame)
+              s!"frame={briefFrame frame} skipped={skipped} kinds={reprStr labels}"
+      let negotiateAssertion : Assertion :=
+        match results.negotiateResponse with
+        | .error detail =>
+            checkBool "negotiate_protocol n1 correlated success v2" false detail
+        | .ok (frame, skipped, labels) =>
+            checkBool "negotiate_protocol n1 correlated success v2"
+              (isNegotiateResponse frame)
+              s!"frame={briefFrame frame} skipped={skipped} kinds={reprStr labels}"
+      let getStateAssertion : Assertion :=
+        match results.getStateResponse with
+        | .error detail =>
+            checkBool "get_state s1 correlated success with typed state" false detail
+        | .ok (frame, skipped, labels) =>
+            checkBool "get_state s1 correlated success with typed state"
+              (isGetStateResponse frame)
+              s!"frame={briefFrame frame} skipped={skipped} kinds={reprStr labels}"
+      let parseFailureAssertion : Assertion :=
+        match results.parseFailure with
+        | .error detail =>
+            checkBool "garbage line yields typed parse failure response" false detail
+        | .ok (frame, skipped, labels) =>
+            checkBool "garbage line yields typed parse failure response"
+              (isParseFailure frame)
+              s!"frame={briefFrame frame} skipped={skipped} kinds={reprStr labels}"
+      let drainAssertion : Assertion :=
+        match results.drain with
+        | .error detail =>
+            checkBool "armed drain after closeStdin reaches eof" false detail
+        | .ok (skipped, labels) =>
+            checkBool "armed drain after closeStdin reaches eof" true
+              s!"skipped={skipped} kinds={reprStr labels}"
+      let writesAssertion : Assertion :=
+        match results.writes with
+        | [negotiateBytes, getStateBytes, garbageBytes] =>
+            let negotiateOk :=
+              match decodeWrittenOutgoing negotiateBytes with
+              | .ok frame => isNegotiateRequest frame
+              | .error _ => false
+            let getStateOk :=
+              match decodeWrittenOutgoing getStateBytes with
+              | .ok frame => isGetStateRequest frame
+              | .error _ => false
+            let garbageOk :=
+              match decodeWrittenOutgoing garbageBytes with
+              | .ok frame => !isPromptFrame frame && false
+              | .error _ => true
+            checkBool
+              "outgoing writes are exactly negotiate_protocol id 1, get_state id 2, and garbage (no prompt frame)"
+              (negotiateOk && getStateOk && garbageOk)
+              s!"writes={reprStr (results.writes.map outgoingWriteStr)} negotiateOk={negotiateOk} getStateOk={getStateOk} garbageOk={garbageOk}"
+        | other =>
+            checkBool
+              "outgoing writes are exactly negotiate_protocol id 1, get_state id 2, and garbage (no prompt frame)"
+              false
+              s!"write count {other.length} writes={reprStr (other.map outgoingWriteStr)}"
+      report "TX9"
+        [ checkUnitOk "spawn succeeds" results.spawn,
+          readyAssertion,
+          checkUnitOk "write negotiate_protocol succeeds" results.writeNegotiate,
+          negotiateAssertion,
+          checkUnitOk "write get_state succeeds" results.writeGetState,
+          getStateAssertion,
+          checkUnitOk "write garbage line succeeds" results.writeGarbage,
+          parseFailureAssertion,
+          drainAssertion,
+          writesAssertion ]
+
+private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt32 := do
+  match fakeChild, ompPath with
+  | none, _ =>
       IO.println "FAIL setup: transport_check requires the fake_child binary path as its first argument"
       pure 2
-  | some fakeChild =>
+  | some _, none =>
+      IO.println "FAIL setup: transport_check requires the omp binary path as its second argument"
+      pure 2
+  | some fakeChild, some ompPath =>
       let mut failures := 0
       failures := failures + (← runTX1)
       failures := failures + (← runTX2)
@@ -449,6 +800,7 @@ private def run (fakeChild : Option String) : IO UInt32 := do
       failures := failures + (← runTX6)
       failures := failures + (← runTX7 fakeChild)
       failures := failures + (← runTX8 fakeChild)
+      failures := failures + (← runTX9 ompPath)
       if failures == 0 then
         IO.println "transport checks: all passed"
         pure 0
@@ -458,5 +810,6 @@ private def run (fakeChild : Option String) : IO UInt32 := do
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | fakeChild :: _ => run (some fakeChild)
-  | [] => run none
+  | fakeChild :: ompPath :: _ => run (some fakeChild) (some ompPath)
+  | fakeChild :: [] => run (some fakeChild) none
+  | [] => run none none

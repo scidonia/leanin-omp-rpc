@@ -280,3 +280,95 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Why:** pins armed-read success, the post-close drain assembly, closeStdin's EOF
   delivery (observable as the child's exit ending the stream), and the hook-level
   write-failure and not-spawned refusal routes.
+
+## S4 decision record (TX9)
+
+Slice S4 covers the live `omp --mode rpc` handshake driven through the public
+`SessionHooks` surface of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
+scenario's own section states its actor, boundary, given, when, and observable outcome.
+
+### Shared fields (TX9)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `df827a01ed9437ccfac522f63b678a5c6f7e5c48`: no `packages/transport-leanin/`, no
+  `tests/transport/` area, and no `OmpRpcTransport.*` or `OmpRpc.Transport.*` module
+  exists under any name — the child hooks and top-level runner boundaries are absent.
+  Affirmative control for the same search at that revision: it finds the consumed core
+  surfaces present — `SessionHooks`, `Session.run`, `Spawn.render`, `RenderedSpawn`,
+  `encodeFrame`, `decodeFrame`, `Frame.get_state`. No cut is constructed; the contract
+  runs green against the final bytes.
+- **Mock/fake shape:** the child is the REAL `omp` binary, located by `run.sh` with
+  `command -v omp`; its absence is a loud named setup failure
+  (`FAIL setup: … 'omp' is not on PATH`, exit 2), never a silent skip — an unobservable
+  check is reported. No network, no model call (bound by the outgoing-write assertion
+  below). Armed deadlines use the real live clock with budget 10000 per read (D8). An
+  outer `timeout 120` wraps the check as a belt-and-braces guard on top of the armed
+  reads. **No fixture files:** the live child's frames are never captured into the
+  repository (AGENTS.md sanitization rule; the transcript prints decoded constructors
+  only, and the probe's identifiers never land in the repo).
+- **Relational assertions:** every expected frame binds by decoded `Frame` structure
+  through dedicated predicates (`readyAdvertisesV2`, `isNegotiateResponse`,
+  `isGetStateResponse`, `isParseFailure`; first match within a bounded skip loop of 16
+  frames); spontaneous interleaved frames are recorded by constructor only and never
+  content-pinned (D7 version tolerance); the outgoing-write list binds by decoded
+  frames, not byte counts. The transcript names the constructed flags and environment
+  (AGENTS.md: the check names what it constructs) — rendered argv and the (empty) env
+  delta are printed before the handshake.
+- **Repository paths:** subject `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`
+  (unchanged in S4 — the scenario exercises the same public hook surface); check source
+  `tests/transport/TransportCheck.lean` (TX9 added; TX1–TX8 untouched); scenario record
+  `tests/transport/transport-contract.md` (S4 section appended); runner
+  `tests/transport/run.sh` (locates `omp`, passes its resolved path as
+  `transport_check`'s second argument, wraps the run in `timeout 120`).
+- **Focused command (runs TX1–TX9 in one suite):** `nix develop "path:$PWD" -c
+  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch, exit 2
+  on a named setup failure (missing `omp`, missing binary-path arguments).
+- **Scope fences:** the child's exit status is not observable through the public hook
+  surface — clean shutdown is observable as `.eof` within the bound after `closeStdin`
+  plus no error; spontaneous frame content is unpinned; the get_state snapshot's
+  CONTENTS are unpinned (the typed `sessionState` data shape is bound, its fields are
+  not); budget generosity is by construction (determinism comes from the child's
+  observable behavior — a response already on the wire, or a provably silent stream —
+  not from clock tightness); the exact armed-budget value stays fenced per the S3
+  record.
+
+### TX9 — live omp handshake without a model call
+
+- **Actor:** a check caller driving the `makeHooks` hook record directly against the
+  real `omp --mode rpc` child (the same boundary action as TX8, now against the real
+  binary).
+- **Boundary:** the public `SessionHooks` record over the real child; each hook's
+  result and the recorded outgoing-write list are the observable.
+- **Given:** `SpawnOptions` with `program := <omp path resolved by run.sh>` and
+  `session := .withoutSession` (rendered argv `[omp, --mode, rpc, --no-session]`, empty
+  env delta — both named in the transcript); correlation ids `"1"` and `"2"`.
+- **When / Then (in order):**
+  1. `hooks.spawn` → `.ok ()`;
+  2. ready via the bounded skip loop: `Frame.ready` advertising v2
+     (`supportedProtocolVersions` contains 2, or `protocolVersion == 2` when the list
+     is absent) — bound to what the engine needs, never omp-internal fields;
+  3. `hooks.write` (encoded `Frame.negotiate_protocol (some "1") { protocolVersion := 2 }`)
+     → `.ok ()`;
+  4. negotiate response via the bounded skip loop: `.response` with id `"1"`, command
+     `negotiate_protocol`, success true, data `negotiateProtocol 2`;
+  5. `hooks.write` (encoded `Frame.get_state (some "2")`) → `.ok ()`;
+  6. get_state response via the bounded skip loop: `.response` with id `"2"`, command
+     `get_state`, success true, data the typed session-state shape (contents unpinned);
+  7. `hooks.write` (the garbage line, not valid JSON) → `.ok ()`;
+  8. parse-failure response via the bounded skip loop: `.response` with command
+     `parse`, success false, nonempty error — id and data wildcards (the child's typed
+     parse-failure recovery point per D7; no `WireError` assertion exists in this
+     scenario);
+  9. `hooks.closeStdin` → `()`;
+  10. armed drain loop (budget 10000 per read, bounded 16): every non-eof line must
+      decode (spontaneous frames recorded by constructor), any `timedOut` is a
+      mismatch, terminal observable is `.eof` within the bound;
+  11. `hooks.terminate` → `()` exactly once, after the drain;
+  12. outgoing-write binding: the recorded write list is exactly the three writes —
+      decoded `negotiate_protocol` id `"1"` v2, decoded `get_state` id `"2"`, and the
+      undecodable garbage line — so no prompt frame was ever sent and no model call
+      occurred.
+- **Why:** the transport carries a REAL omp handshake end to end — ready, negotiate
+  protocol v2, `get_state`, typed parse-failure recovery, stdin-close drain to EOF —
+  with independent read and write paths over the child's stdio and clean shutdown, and
+  provably no model call.
