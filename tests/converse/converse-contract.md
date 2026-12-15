@@ -1,18 +1,18 @@
 # Converse behavior checks
 
 The behavior checks under `tests/converse/` drive the public entry points of
-`OmpRpc.Converse` — the pure `Converse.submit` and `Converse.step` core, and the
-hook-driven `Converse.handshake`, `Converse.send`, and `Converse.pump` driver — over
-deterministic scripted frames and hand-written sanitized JSONL fixtures. They call no
-network, model, clock, or real child process, and use no callbacks — observations are
-the typed event lists and recorded hook-action logs the entry points return.
-`tests/converse/run.sh` builds the library and check executable and exits nonzero on any
-mismatch.
+`OmpRpc.Converse` — the pure `Converse.submit` and `Converse.step` core, the hook-driven
+`Converse.handshake`, `Converse.send`, and `Converse.pump` driver, and the
+precondition-guarded `Converse.teardown` — over deterministic scripted frames and
+hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
+process, and use no callbacks — observations are the typed event lists and recorded
+hook-action logs the entry points return. `tests/converse/run.sh` builds the library and
+check executable and exits nonzero on any mismatch.
 
 This file is the planner-owned decision record (L1: the pure submission/correlation
-core; L2: the driver over injected hooks). The scenarios CV1–CV16 and fixtures below are
-the contract surface it approves; the red/green observation against the base is the
-contract-runner's report, recorded on the run, not here.
+core; L2: the driver over injected hooks; L3: teardown). The scenarios CV1–CV20 and
+fixtures below are the contract surface it approves; the red/green observation against
+the base is the contract-runner's report, recorded on the run, not here.
 
 ## Decision record (shared by CV1–CV10; each scenario's section states its given, when, then, and why)
 
@@ -66,14 +66,13 @@ contract-runner's report, recorded on the run, not here.
   `prompt_result` correlates. `negotiate_protocol` is excluded from `ConverseRequest`:
   the handshake owns it as an engine reply. `abort_retry` is in the surface under the
   full-tier-1 mandate (planner scope decision, logged).
-- **Scope fences (updated when L2 landed):** the hook-driven intake walk, the stretch
-  lifecycle, and `ConverseError.spawnFailed`/`writeFailed`/`readFailed` are pinned by
-  CV11–CV16 below. Teardown, the closeStdin/terminate hooks, and
-  `ConverseError.teardownWithOpenStretch` remain typed surface but unpinned here — L3
-  pins them at its own boundary. A follow-up's own run after settle (whether omp opens a
-  new settlement stretch for it) is a fence: CV13 pins the follow-up completing exactly
-  once after the in-flight prompt and nothing more. Engine internals stay pinned by
-  EN1–EN18 and M5–M6, the session driver by SE1–SE5; nothing here re-pins them.
+- **Scope fences (updated when L3 landed):** every `ConverseError` constructor is now
+  pinned — hook failures and EOF by CV16, engine refusals by CV10/CV16/CV20, the
+  teardown refusals and the drain deadline by CV17–CV20. The L2 follow-up settlement
+  fence is resolved by the observed ruling in the L3 record below: the first settle is
+  the final settle, and CV18 pins the drain delivering the queued follow-up's response.
+  Remaining fences: engine internals stay pinned by EN1–EN18 and M5–M6, the session
+  driver by SE1–SE5; nothing here re-pins them.
 
 ## L2 decision record (driver over injected hooks; shared by CV11–CV16)
 
@@ -118,6 +117,64 @@ contract-runner's report, recorded on the run, not here.
   source, record, fixtures, runner, and package files as the L1 record lists; 8 new
   fixtures.
 - **Focused command (runs CV1–CV16 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+## L3 decision record (teardown; shared by CV17–CV20)
+
+- **Source:** user's initial message
+  (/home/maren/.omp/agent/retro-journal/2026-12-15-sc-omp-rpc-lean-dag-0-1-0-1309-p11.request.md#user:1)
+  "teardown waits for the final settle" — and, from the same record's evidence bar,
+  "tests/converse/run.sh: teardown after the final settle only — a teardown attempt
+  before the final settle is a typed refusal".
+- **Settlement ruling (observed basis):** the live-omp smoke recorded as run-journal
+  entry J008 (omp v19.6.1, a reported run with no model call) shows that with a
+  follow-up queued mid-run, omp emits exactly one settlement pair — `prompt_result`
+  with `sessionSettled: true` for the original prompt id, then `session_settled` —
+  after the queued follow-up drains inside the same agent cycle; the follow-up receives
+  only its response ack, no `prompt_result` of its own. Ruling: the stretch closing at
+  the first settle is correct — that settle IS the final settle under omp deferred
+  settlement; no re-arm on follow_up; teardown at settle cannot interrupt queued work,
+  because the drain after closeStdin delivers the queued follow-up's response (pinned by
+  CV18).
+- **Reachability: `new surface` for each of CV17–CV20.** Base observation at revision
+  `7aebba1` (the L3 slice's pre-item-start revision, the L2 commit; extracted with
+  `git archive 7aebba1 | tar -x -C <fresh temporary directory outside the repository>`):
+  the teardown boundary is absent under any name — a detector scanning that tree finds
+  no `Converse.teardown`, no `drainToEof` within `OmpRpc/Converse.lean`, no
+  `ConverseError.shutdownDeadlineExpired`, no `teardownAfterTeardown`, and no write or
+  match of `tornDown := true`. Two declarations reserved by the L1 surface exist there
+  but carry no boundary: `teardownWithOpenStretch` is declared on `ConverseError`
+  (OmpRpc/Converse.lean:95 at `7aebba1`) yet never constructed and never matched by any
+  code, and the `tornDown` field is declared (Converse.lean:226) and read only by
+  `Converse.submit`'s post-teardown refusal guard (Converse.lean:361) — nothing sets it
+  true, because no teardown route exists to raise or record either. The absence is the
+  route, not the identifiers.
+  Equivalent-exposure check, named: `Session.run` at that revision walks spawn,
+  intake, closeStdin, armed drain, terminate and surfaces
+  `SessionError.shutdownDeadlineExpired` (SE4), but it is the one-prompt lifecycle — no
+  caller-held state, no precondition gates on caller state, no post-teardown refusal
+  semantics — so it is not the same boundary under another name. Affirmative control for
+  the detector, with the runner's anchors: it finds `Session.run`
+  (Session.lean:208), `SessionError.shutdownDeadlineExpired` (Session.lean:66),
+  `SessionHooks` (Session.lean:89), and `Converse.handshake` (Converse.lean:546),
+  `Converse.send` (:555), `Converse.pump` (:569) at that revision (the L2 surface). No
+  cut is constructed: the contract runs green against the current tree bytes.
+- **Mock shape (extends the L2 mock):** the closeStdin and terminate hooks are now
+  scripted and recorded actions; the harness counts them (`closeStdinCount`,
+  `terminateCount`) so exactly-once terminate and zero-hook refusals assert by count
+  beside the exact action log. Drain reads record their armed budget (`some budget`).
+  No real child, network, model, clock, or callback.
+- **Relational assertions (extends the L2 forms):** refusal scenarios assert the exact
+  typed constructor, an action log identical to the pre-call log (zero hooks), and
+  unchanged caller state across every bookkeeping field (`stretchOpen`, `tornDown`,
+  `engine.settled`, pending tables, events); the success scenario asserts the exact
+  drain action log — closeStdin once, armed reads at `some budget` in order, terminate
+  exactly once — beside the drained state's events, parse errors, and `tornDown` flag;
+  the post-teardown refusals assert with the action log unchanged by them.
+- **Repository paths:** subject `OmpRpc/Converse.lean` (the teardown section); check
+  source, record, fixtures, runner, and package files as the L1 record lists; no new
+  fixtures.
+- **Focused command (runs CV1–CV20 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
 
 ## Fixtures (exact bytes)
@@ -462,3 +519,74 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** every hook and engine refusal surfaces as the typed `ConverseError` naming
   the failing path, EOF is a caller-decided terminal with state unchanged, and the
   action log pins that a refused step performs no further hooks.
+
+### CV17 — Teardown with an open stretch refuses typed and changes nothing
+
+- **Actor:** a converse caller driving `Converse.teardown` from `converse_check` over
+  the scripted `SessionHooks` monad.
+- **Boundary:** `Converse.teardown` on the public driver surface; the typed refusal,
+  the recorded hook-action log, and the caller-held state are the external boundary the
+  scenario observes.
+- **Given:** after the handshake, a `.prompt` (id 2) sent while its stretch is open
+  (`stretchOpen` true, `settled` false); no further scripted hook results exist.
+- **When:** `Converse.teardown scriptHooks 5000 <state>`.
+- **Then:** the result is exactly `.error .teardownWithOpenStretch`; the action log is
+  byte-identical to the pre-call log — zero closeStdin and zero terminate calls (the
+  count controls); the caller-held state is unchanged in every bookkeeping field:
+  `stretchOpen` still true, `tornDown` false, `engine.settled` false, the prompt still
+  registered in `pendingCommands`, the event queue untouched.
+- **Why:** a teardown attempt before the final settle is a typed refusal that performs
+  no hook and changes nothing; the exhausted script would fail loudly if any hook ran.
+
+### CV18 — Teardown after the final settle: close, armed drain, exactly-once terminate
+
+- **Actor / boundary:** as CV17, over the full handshake→prompt→settle→teardown path.
+- **Given:** after the handshake: send `.prompt` (id 2); pump →
+  `response_prompt_ack_2`; send `.follow_up` (id 3); pump → `prompt_result_settled_2`
+  (the stretch closes — the settle that is final per the ruling above); then teardown
+  with budget 5000 over a drain script: read `response_follow_up_3`, read `malformed`,
+  read EOF.
+- **When:** `Converse.teardown scriptHooks 5000 <settled state>`, then the
+  post-teardown refusals.
+- **Then:** the stretch is closed before the call; teardown returns `.ok` with
+  `tornDown` true and `stretchOpen` false; the drain processed the queued follow-up's
+  response so its completion lands exactly once (`completedCount "3" == 1`) after the
+  settle — the ruling's "teardown at settle cannot interrupt queued work"; the drain
+  parse error is accumulated; the action log is exactly: (handshake and caller writes as
+  scripted) closeStdin; readLine (some 5000) ×3; terminate — `closeStdinCount == 1`,
+  `terminateCount == 1`; after it, `Converse.submit` and `Converse.send` both refuse
+  exactly `.error .submissionAfterTeardown` and a second teardown refuses exactly
+  `.error .teardownAfterTeardown` — each with the action log unchanged by the refusal.
+- **Why:** teardown after the final settle closes stdin, drains to EOF under the armed
+  budget — completing in-flight submissions exactly once as their lines arrive — and
+  terminates exactly once, after which every mutating entry point refuses typed.
+
+### CV19 — Timed-out armed drain surfaces typed, terminates once, state retryable
+
+- **Actor / boundary:** as CV17, over the settled path with a draining drain.
+- **Given:** after the handshake, prompt ack, and settlement (stretch closed), teardown
+  with budget 5000 over a drain script whose first armed read returns `timedOut`.
+- **When:** `Converse.teardown scriptHooks 5000 <settled state>`.
+- **Then:** the result is exactly `.error .shutdownDeadlineExpired`; the action log is
+  exactly: (handshake and caller writes) closeStdin; readLine (some 5000); terminate —
+  `terminateCount == 1` and no read after the timed-out one; the caller-held state is
+  unchanged: settled, stretch closed, `tornDown` false (the failed attempt is retryable
+  from the caller's state).
+- **Why:** an expired armed drain deadline surfaces as the typed
+  `shutdownDeadlineExpired` after exactly one terminate, mirroring the session driver's
+  drain rule, and leaves the caller's state honest for a retry.
+
+### CV20 — Fatal drain outcomes surface typed and still terminate exactly once
+
+- **Actor / boundary:** as CV17, over three small drain scripts.
+- **Given:** three teardowns from a closed-stretch state: drain read error "read broke";
+  drain line whose engine reply write fails ("reply write failed"); drain line that is a
+  duplicate `ready` frame from a post-ready state (engine refusal).
+- **When:** each `Converse.teardown scriptHooks 5000 <state>`.
+- **Then:** the read failure is exactly `.error (.readFailed "read broke")`; the reply
+  write failure is exactly `.error (.writeFailed "reply write failed")`; the engine
+  refusal is exactly `.error (.engineFailed .duplicateReady)`; each action log ends
+  closeStdin, the armed reads actually made, terminate — `terminateCount == 1` in all
+  three; no outcome after the fatal one.
+- **Why:** every fatal drain outcome surfaces typed and still terminates the child
+  exactly once — no path leaves an unreaped child or an untyped failure.

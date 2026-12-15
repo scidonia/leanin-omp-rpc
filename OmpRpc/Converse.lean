@@ -39,8 +39,15 @@ non-blockingly (`Converse.send`), and admits one incoming line per caller-driven
 `Converse.pump` call. Every incoming line is decoded under the state's advertised frame
 limit and stepped through `Converse.step`; engine replies are written immediately as one
 encoded JSONL line including its trailing newline, recoverable decode failures
-accumulate in `ConverseState.parseErrors`, and engine refusals surface typed. The library
-ships no connector, no workflow, and no driving policy.
+accumulate in `ConverseState.parseErrors`, and engine refusals surface typed.
+
+Teardown is precondition-guarded, never internally polling toward settlement:
+`Converse.teardown` refuses typed while a settlement stretch is open or after teardown
+completed, with no hook call. After the final settle it closes stdin, drains the
+remaining lines to EOF under the caller's armed read budget, terminates the child
+exactly once (also after a fatal drain outcome), and marks the state torn down so every
+further submission is refused typed. The library ships no connector, no workflow, and no
+driving policy.
 -/
 
 /-- Lifecycle of one submission in the driver-side completion registry. -/
@@ -95,12 +102,16 @@ inductive ConverseError where
   | teardownWithOpenStretch
   /-- A submission arrived after teardown completed. -/
   | submissionAfterTeardown
+  /-- A teardown attempt arrived after teardown already completed. -/
+  | teardownAfterTeardown
   /-- The spawn hook failed to start the child. -/
   | spawnFailed (detail : String)
   /-- The write hook failed to write a frame. -/
   | writeFailed (detail : String)
   /-- The read hook failed. -/
   | readFailed (detail : String)
+  /-- A drain read armed with the shutdown deadline reported `timedOut`. -/
+  | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
   deriving BEq, Repr, Inhabited
@@ -585,5 +596,58 @@ def pump [Monad m] (hooks : SessionHooks m) (state : ConverseState) :
               | .error error => pure (.error error)
               | .ok () =>
                   pure (.ok (.line stepped.events stepped.replies, stepped.state))
+
+/-- Drain the stream with each read armed with `budget`: EOF completes the drain,
+`timedOut` fails with the shutdown deadline error, and lines are decoded, stepped, and
+answered like intake (recoverable decode failures accumulate; engine questions surface
+typed). -/
+private partial def drainToEof [Monad m] (hooks : SessionHooks m) (budget : Nat)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  match ← hooks.readLine (some budget) with
+  | .error detail => pure (.error (.readFailed detail))
+  | .ok .eof => pure (.ok state)
+  | .ok .timedOut => pure (.error .shutdownDeadlineExpired)
+  | .ok (.line bytes) =>
+      match decodeFrame state.engine.maxFrameBytes bytes with
+      | .error error =>
+          drainToEof hooks budget
+            { state with parseErrors := state.parseErrors ++ [error] }
+      | .ok frame =>
+          match step state frame with
+          | .error error => pure (.error error)
+          | .ok stepped =>
+              match ← writeFrames hooks stepped.replies with
+              | .error error => pure (.error error)
+              | .ok () => drainToEof hooks budget stepped.state
+
+/-- Tear down the child once the final settlement stretch has closed.
+
+Precondition-guarded: a state already torn down refuses with
+`ConverseError.teardownAfterTeardown`, and a state with an open settlement stretch
+refuses with `ConverseError.teardownWithOpenStretch`; both refusals run no hook and
+return no next state, leaving the caller's state unchanged.
+
+On the normal path, close stdin, drain the remaining lines to EOF with each read armed
+with `budget` (decoded under the advertised frame limit, stepped through
+`Converse.step`, engine replies written immediately, recoverable decode failures
+accumulated, in-flight submissions completed as their lines arrive), then terminate the
+child exactly once and mark the returned state torn down so further submission is
+refused typed. A fatal drain outcome surfaces typed and still terminates the child
+exactly once; `tornDown` is set only on the success path. -/
+partial def teardown [Monad m] (hooks : SessionHooks m) (budget : Nat)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  if state.tornDown then
+    pure (.error .teardownAfterTeardown)
+  else if state.stretchOpen then
+    pure (.error .teardownWithOpenStretch)
+  else
+    hooks.closeStdin
+    match ← drainToEof hooks budget state with
+    | .error error =>
+        hooks.terminate
+        pure (.error error)
+    | .ok drained =>
+        hooks.terminate
+        pure (.ok { drained with tornDown := true })
 
 end Converse

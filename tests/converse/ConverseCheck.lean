@@ -726,16 +726,22 @@ private inductive ScriptEntry where
   | spawn (result : Except String Unit)
   | write (result : Except String Unit)
   | read (result : Except String SessionRead)
+  | closeStdin
+  | terminate
 
 private def scriptEntryName : ScriptEntry → String
   | .spawn _ => "spawn"
   | .write _ => "write"
   | .read _ => "readLine"
+  | .closeStdin => "closeStdin"
+  | .terminate => "terminate"
 
 private inductive ScriptAction where
   | spawn
   | write (bytes : ByteArray)
   | readLine (budget : Option Nat)
+  | closeStdin
+  | terminate
   deriving BEq
 
 private structure ScriptState where
@@ -795,12 +801,28 @@ private def scriptReadLine (budget : Option Nat) :
       pure (.ok .eof)
   | none => pure (.ok .eof)
 
+private def scriptCloseStdin : ScriptM Unit := do
+  recordAction .closeStdin
+  match ← takeEntry "closeStdin" with
+  | some .closeStdin => pure ()
+  | some entry =>
+      failSetup s!"closeStdin hook expected a closeStdin script entry, got {scriptEntryName entry}"
+  | none => pure ()
+
+private def scriptTerminate : ScriptM Unit := do
+  recordAction .terminate
+  match ← takeEntry "terminate" with
+  | some .terminate => pure ()
+  | some entry =>
+      failSetup s!"terminate hook expected a terminate script entry, got {scriptEntryName entry}"
+  | none => pure ()
+
 private def scriptHooks : SessionHooks ScriptM :=
   { spawn := scriptSpawn
     write := scriptWrite
     readLine := scriptReadLine
-    closeStdin := pure ()
-    terminate := pure () }
+    closeStdin := scriptCloseStdin
+    terminate := scriptTerminate }
 
 private def runScript {α : Type} (program : ScriptM α)
     (script : List ScriptEntry) : α × ScriptState :=
@@ -821,9 +843,23 @@ private def actionStr : ScriptAction → String
   | .write bytes => s!"write({reprStr (String.fromUTF8? bytes)})"
   | .readLine none => "readLine none"
   | .readLine (some budget) => s!"readLine (some {budget})"
+  | .closeStdin => "closeStdin"
+  | .terminate => "terminate"
 
 private def actionsStr (actions : List ScriptAction) : String :=
   actions.foldl (fun acc action => acc ++ actionStr action ++ "; ") "(empty)"
+
+private def closeStdinCount (actions : List ScriptAction) : Nat :=
+  (actions.filter fun action =>
+    match action with
+    | .closeStdin => true
+    | _ => false).length
+
+private def terminateCount (actions : List ScriptAction) : Nat :=
+  (actions.filter fun action =>
+    match action with
+    | .terminate => true
+    | _ => false).length
 
 private def pumpStr : ConversePump → String
   | .line events replies =>
@@ -832,7 +868,7 @@ private def pumpStr : ConversePump → String
   | .eof => "eof"
 
 private def stateBrief (state : ConverseState) : String :=
-  s!"stretchOpen={state.stretchOpen} settled={state.engine.settled} nextId={state.engine.nextId} pending={reprStr state.engine.pendingCommands} events={eventsStr state.events} parseErrors={reprStr state.parseErrors}"
+  s!"stretchOpen={state.stretchOpen} tornDown={state.tornDown} settled={state.engine.settled} nextId={state.engine.nextId} pending={reprStr state.engine.pendingCommands} events={eventsStr state.events} parseErrors={reprStr state.parseErrors}"
 
 private def converseResultStr (result : Except ConverseError ConverseState) : String :=
   match result with
@@ -1367,6 +1403,325 @@ private def runCV16 : IO Nat := do
   report "CV16" (mergeSetupErrors [st1, st2, st3, st4, st5, st6, st7, st8])
     assertions
 
+private def runCV17 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptP := messageParams "hello"
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()) ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame) ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        let before ← get
+        match ← Converse.teardown scriptHooks budget s1 with
+        | .error err =>
+            let after ← get
+            let refusedTyped :=
+              match err with
+              | .teardownWithOpenStretch => true
+              | _ => false
+            pure
+              [ checkBool "teardown with open stretch refuses typed"
+                  refusedTyped (converseResultStr (.error err)),
+                checkEq "refusal performs no hook calls" after.log before.log actionsStr,
+                checkEq "refusal action log has no closeStdin or terminate"
+                  after.log expectedLog actionsStr,
+                checkEq "closeStdin not called during refusal"
+                  (closeStdinCount after.log) 0 toString,
+                checkEq "terminate not called during refusal"
+                  (terminateCount after.log) 0 toString,
+                checkBool "state unchanged: stretch open, not torn down, unsettled"
+                  (s1.stretchOpen && !s1.tornDown && !s1.engine.settled)
+                  s!"stretchOpen={s1.stretchOpen} tornDown={s1.tornDown} settled={s1.engine.settled}",
+                checkEq "state unchanged: pending prompt still registered"
+                  s1.engine.pendingCommands [("2", "prompt")]
+                  (fun entries => reprStr entries),
+                checkEq "state unchanged: events untouched"
+                  s1.events [.completed "1" "negotiate_protocol" negotiateResp]
+                  eventsStr ]
+        | .ok _ =>
+            pure [checkBool "teardown with open stretch must refuse" false
+              "got ok state"]
+  let (assertions, st) := runScript program script
+  report "CV17" st.setupError assertions
+
+private def runCV18 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck ← loadFrame "response_prompt_ack_2.jsonl"
+  let followRespBytes ← readBytes "response_follow_up_3.jsonl"
+  let followResp ← loadFrame "response_follow_up_3.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let malformedBytes ← readBytes "malformed.jsonl"
+  let promptP := messageParams "first"
+  let followP : FollowUpParams := { message := "second", images := none }
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let followFrame : Frame := .follow_up (some "3") followP
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAckBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptResultBytes)),
+      .closeStdin,
+      .read (.ok (.line followRespBytes)),
+      .read (.ok (.line malformedBytes)),
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame),
+      .readLine none,
+      .write (writeBytes followFrame),
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .readLine (some budget),
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+          fun (_, s2) =>
+          withOk "send follow-up succeeds"
+            (Converse.send scriptHooks s2 (.follow_up followP)) fun s3 =>
+            withOk "pump prompt settlement succeeds" (Converse.pump scriptHooks s3)
+              fun (_, s4) =>
+              withOk "teardown after settle succeeds"
+                (Converse.teardown scriptHooks budget s4) fun torn => do
+                let secondResult ← Converse.teardown scriptHooks budget torn
+                let secondRefused :=
+                  match secondResult with
+                  | .error (.teardownAfterTeardown) => true
+                  | _ => false
+                let submitRefused :=
+                  match Converse.submit torn .get_state with
+                  | .error (.submissionAfterTeardown) => true
+                  | _ => false
+                let sendResult ← Converse.send scriptHooks torn .get_state
+                let sendRefused :=
+                  match sendResult with
+                  | .error (.submissionAfterTeardown) => true
+                  | _ => false
+                let current ← get
+                let parseErrorsOk :=
+                  torn.parseErrors.length == 1 && torn.parseErrors.all isMalformedJson
+                pure
+                  [ checkBool "stretch closed before teardown"
+                      (!s4.stretchOpen && s4.engine.settled)
+                      s!"stretchOpen={s4.stretchOpen} settled={s4.engine.settled}",
+                    checkBool "teardown returns torn down state"
+                      (torn.tornDown && !torn.stretchOpen)
+                      s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                    checkEq "drain line processed and follow-up completed once"
+                      torn.events
+                      [ .completed "1" "negotiate_protocol" negotiateResp,
+                        .completed "2" "prompt" promptAck,
+                        .promptCompleted "2" (.result true .completed none),
+                        .settled,
+                        .completed "3" "follow_up" followResp ]
+                      eventsStr,
+                    checkEq "follow-up completion counted exactly once"
+                      (completedCount "3" torn.events) 1 toString,
+                    checkBool "drain parse error accumulated"
+                      parseErrorsOk s!"parseErrors={reprStr torn.parseErrors}",
+                    checkEq "action log closes stdin, drains armed, terminates"
+                      current.log expectedLog actionsStr,
+                    checkEq "closeStdin called once" (closeStdinCount current.log) 1
+                      toString,
+                    checkEq "terminate called exactly once" (terminateCount current.log) 1
+                      toString,
+                    checkBool "second teardown refused typed with no hook call"
+                      secondRefused (converseResultStr secondResult),
+                    checkBool "submit after teardown refused typed" submitRefused
+                      "expected error(submissionAfterTeardown)",
+                    checkBool "send after teardown refused typed" sendRefused
+                      (converseResultStr sendResult),
+                    checkEq "action log unchanged by refusals"
+                      current.log expectedLog actionsStr ]
+  let (assertions, st) := runScript program script
+  report "CV18" st.setupError assertions
+
+private def runCV19 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let promptP := messageParams "hello"
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAckBytes)),
+      .read (.ok (.line promptResultBytes)),
+      .closeStdin,
+      .read (.ok .timedOut),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame),
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+          fun (_, s2) =>
+          withOk "pump prompt settlement succeeds" (Converse.pump scriptHooks s2)
+            fun (_, s3) => do
+            match ← Converse.teardown scriptHooks budget s3 with
+            | .error err =>
+                let current ← get
+                let timedOutTyped :=
+                  match err with
+                  | .shutdownDeadlineExpired => true
+                  | _ => false
+                pure
+                  [ checkBool "armed drain timeout surfaces typed"
+                      timedOutTyped (converseResultStr (.error err)),
+                    checkEq "timeout action log closes stdin, drains armed, terminates"
+                      current.log expectedLog actionsStr,
+                    checkEq "terminate called exactly once on timeout"
+                      (terminateCount current.log) 1 toString,
+                    checkBool "caller state unchanged: settled, not torn down"
+                      (!s3.stretchOpen && s3.engine.settled && !s3.tornDown)
+                      s!"stretchOpen={s3.stretchOpen} settled={s3.engine.settled} tornDown={s3.tornDown}" ]
+            | .ok _ =>
+                pure [checkBool "drain timeout must fail" false "got ok state"]
+  let (assertions, st) := runScript program script
+  report "CV19" st.setupError assertions
+
+private def runCV20 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let readyFrame ← loadFrame "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateBytes :=
+    writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })
+  let budget := 5000
+
+  let scriptA : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .closeStdin,
+      .read (.error "read broke"),
+      .terminate ]
+  let programA : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 => do
+      match ← Converse.teardown scriptHooks budget s0 with
+      | .error err =>
+          let readFailedOk :=
+            match err with
+            | .readFailed "read broke" => true
+            | _ => false
+          pure [checkBool "drain read failure surfaces readFailed" readFailedOk
+            (converseResultStr (.error err))]
+      | .ok _ =>
+          pure [checkBool "drain read failure must fail" false "got ok state"]
+  let (assertionsA, stA) := runScript programA scriptA
+
+  let scriptB : List ScriptEntry :=
+    [ .closeStdin,
+      .read (.ok (.line readyBytes)),
+      .write (.error "reply write failed"),
+      .terminate ]
+  let programB : ScriptM (List Assertion) := do
+    match ← Converse.teardown scriptHooks budget ConverseState.new with
+    | .error err =>
+        let writeFailedOk :=
+          match err with
+          | .writeFailed "reply write failed" => true
+          | _ => false
+        pure [checkBool "drain reply write failure surfaces writeFailed" writeFailedOk
+          (converseResultStr (.error err))]
+    | .ok _ =>
+        pure [checkBool "drain reply write failure must fail" false "got ok state"]
+  let (assertionsB, stB) := runScript programB scriptB
+
+  let postReady : ConverseState :=
+    match Converse.step ConverseState.new readyFrame with
+    | .ok stepped => stepped.state
+    | .error _ => ConverseState.new
+  let scriptC : List ScriptEntry :=
+    [ .closeStdin,
+      .read (.ok (.line readyBytes)),
+      .terminate ]
+  let programC : ScriptM (List Assertion) := do
+    match ← Converse.teardown scriptHooks budget postReady with
+    | .error err =>
+        let engineFailedOk :=
+          match err with
+          | .engineFailed .duplicateReady => true
+          | _ => false
+        pure [checkBool "drain engine refusal surfaces engineFailed"
+          engineFailedOk (converseResultStr (.error err))]
+    | .ok _ =>
+        pure [checkBool "drain engine refusal must fail" false "got ok state"]
+  let (assertionsC, stC) := runScript programC scriptC
+
+  let logA : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write negotiateBytes,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let logB : List ScriptAction :=
+    [ .closeStdin,
+      .readLine (some budget),
+      .write negotiateBytes,
+      .terminate ]
+  let logC : List ScriptAction :=
+    [ .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  report "CV20" (mergeSetupErrors [stA, stB, stC])
+    (assertionsA ++ assertionsB ++ assertionsC ++
+      [ checkEq "fatal drain read action log" stA.log logA actionsStr,
+        checkEq "fatal drain write action log" stB.log logB actionsStr,
+        checkEq "fatal drain engine action log" stC.log logC actionsStr,
+        checkEq "terminate once on read failure" (terminateCount stA.log) 1 toString,
+        checkEq "terminate once on write failure" (terminateCount stB.log) 1 toString,
+        checkEq "terminate once on engine failure" (terminateCount stC.log) 1 toString ])
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← runCV1)
@@ -1385,6 +1740,10 @@ private def run : IO UInt32 := do
   failures := failures + (← runCV14)
   failures := failures + (← runCV15)
   failures := failures + (← runCV16)
+  failures := failures + (← runCV17)
+  failures := failures + (← runCV18)
+  failures := failures + (← runCV19)
+  failures := failures + (← runCV20)
   if failures == 0 then
     IO.println "converse checks: all passed"
     pure 0
