@@ -827,6 +827,132 @@ private def runScript {α : Type} (program : ScriptM α)
     (script : List ScriptEntry) : α × ScriptState :=
   program.run { pending := script }
 
+private def recordActionIO (ref : IO.Ref ScriptState) (action : ScriptAction) :
+    IO Unit := do
+  let st ← ref.get
+  ref.set { st with log := st.log ++ [action] }
+
+private def failSetupIO (ref : IO.Ref ScriptState) (message : String) : IO Unit := do
+  let st ← ref.get
+  match st.setupError with
+  | some _ => pure ()
+  | none => ref.set { st with setupError := some message }
+
+private def takeEntryIO (ref : IO.Ref ScriptState) (label : String) :
+    IO (Option ScriptEntry) := do
+  let st ← ref.get
+  match st.pending with
+  | [] =>
+      ref.set { st with
+        setupError := some
+          s!"script exhausted: {label} hook was called with no scripted result" }
+      pure none
+  | entry :: rest =>
+      ref.set { st with pending := rest }
+      pure (some entry)
+
+private def scriptInterface (ref : IO.Ref ScriptState) : HookInterface where
+  spawnFn := fun resume _fail => do
+    recordActionIO ref .spawn
+    match ← takeEntryIO ref "spawn" with
+    | some (.spawn result) => resume result
+    | some entry =>
+        failSetupIO ref
+          s!"spawn hook expected a spawn script entry, got {scriptEntryName entry}"
+        resume (.error "script mismatch")
+    | none => resume (.error "script exhausted")
+  writeFn := fun bytes resume _fail => do
+    recordActionIO ref (.write bytes)
+    match ← takeEntryIO ref "write" with
+    | some (.write result) => resume result
+    | some entry =>
+        failSetupIO ref
+          s!"write hook expected a write script entry, got {scriptEntryName entry}"
+        resume (.error "script mismatch")
+    | none => resume (.error "script exhausted")
+  readLineFn := fun budget resume _fail => do
+    recordActionIO ref (.readLine budget)
+    match ← takeEntryIO ref "readLine" with
+    | some (.read result) => resume result
+    | some entry =>
+        failSetupIO ref
+          s!"readLine hook expected a read script entry, got {scriptEntryName entry}"
+        resume (.ok .eof)
+    | none => resume (.ok .eof)
+  closeStdinFn := fun resume _fail => do
+    recordActionIO ref .closeStdin
+    match ← takeEntryIO ref "closeStdin" with
+    | some .closeStdin => resume ()
+    | some entry =>
+        failSetupIO ref
+          s!"closeStdin hook expected a closeStdin script entry, got {scriptEntryName entry}"
+        resume ()
+    | none => resume ()
+  terminateFn := fun resume _fail => do
+    recordActionIO ref .terminate
+    match ← takeEntryIO ref "terminate" with
+    | some .terminate => resume ()
+    | some entry =>
+        failSetupIO ref
+          s!"terminate hook expected a terminate script entry, got {scriptEntryName entry}"
+        resume ()
+    | none => resume ()
+
+private def machineRun {R : Type} (ref : IO.Ref ScriptState)
+    (hooks : HookInterface)
+    (machine : HookInterface →
+      LeanIn.Async.CompletionOf SessionError R → IO Unit) :
+    IO (Except SessionError R × ScriptState) := do
+  let result ← IO.mkRef (none : Option (Except SessionError R))
+  let completion : LeanIn.Async.CompletionOf SessionError R :=
+    { done := fun value => result.set (some (.ok value)),
+      fail := fun error => result.set (some (.error error)) }
+  machine hooks completion
+  let outcome ← result.get
+  let state ← ref.get
+  match outcome with
+  | some value => pure (value, state)
+  | none =>
+      throw (IO.userError
+        "machine returned without invoking its completion synchronously")
+
+private def machineSubstrateSmoke : IO Nat := do
+  let ref ← IO.mkRef
+    ({ pending :=
+        [ .spawn (.ok ()),
+          .read (.ok (.line (String.toUTF8 "ok"))) ] } : ScriptState)
+  let hooks := scriptInterface ref
+  let spawnResult ← IO.mkRef (none : Option (Except String Unit))
+  hooks.spawnFn
+    (fun result => spawnResult.set (some result))
+    (fun error => throw error)
+  let spawnOk ←
+    match ← spawnResult.get with
+    | some (.ok ()) => pure true
+    | _ => pure false
+  let readResult ← IO.mkRef (none : Option (Except String SessionRead))
+  hooks.readLineFn none
+    (fun result => readResult.set (some result))
+    (fun error => throw error)
+  let readOk ←
+    match ← readResult.get with
+    | some (.ok (.line bytes)) => pure (bytes == String.toUTF8 "ok")
+    | _ => pure false
+  let (completionResult, finalState) ← machineRun ref hooks
+    (fun _ completion => completion.done (7 : Nat))
+  let completionOk :=
+    match completionResult with
+    | .ok value => value == 7
+    | .error _ => false
+  let logOk := finalState.log == [.spawn, .readLine none]
+  let stateOk := finalState.setupError.isNone && finalState.pending.isEmpty
+  if spawnOk && readOk && completionOk && logOk && stateOk then
+    pure 0
+  else
+    IO.println
+      s!"FAIL substrate: spawnOk={spawnOk} readOk={readOk} completionOk={completionOk} logOk={logOk} stateOk={stateOk}"
+    pure 1
+
 private def withOk {α : Type} (label : String)
     (action : ScriptM (Except SessionError α))
     (k : α → ScriptM (List Assertion)) : ScriptM (List Assertion) := do
@@ -2613,6 +2739,7 @@ private def runSS27 : IO Nat := do
 
 private def run : IO UInt32 := do
   let mut failures := 0
+  failures := failures + (← machineSubstrateSmoke)
   failures := failures + (← runSS1)
   failures := failures + (← runSS2)
   failures := failures + (← runSS3)

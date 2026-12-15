@@ -5,7 +5,8 @@ The behavior checks under `tests/session/` drive the public entry points of
 `Session.handshake`, `Session.send`, and `Session.pump` driver, and the
 precondition-guarded `Session.teardown` — over deterministic scripted frames and
 hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
-process, and use no callbacks — observations are the typed event lists and recorded
+process; the hook callbacks of the machine-form mock are served synchronously in-process
+by the scripted substrate — observations are the typed event lists and recorded
 hook-action logs the entry points return. `tests/session/run.sh` builds the library and
 check executable and exits nonzero on any mismatch.
 
@@ -33,9 +34,11 @@ base are run records, not recorded here.
   `Frame` constructors, and `SessionHooks` at that revision. No cut is constructed: the
   contract runs green against the current tree bytes.
 - **Mock shape:** no external system is reached. Inputs are typed values built in Lean
-  and frames decoded from hand-written sanitized JSONL fixtures read by this harness only
-  (its sole `IO` use, alongside printing); there is no clock, child, network, model, or
-  callback. Determinism comes from pure entry points over scripted frames.
+  and frames decoded from hand-written sanitized JSONL fixtures read by this harness only;
+  the harness's `IO` use is reading those fixtures, printing, and serving the scripted
+  machine-form hook substrate described in the driver record below. There is no clock,
+  child, network, or model. Determinism comes from pure entry points over scripted
+  frames.
 - **Relational assertions:** a returned frame asserts by exact equality against the
   expected public `Frame` constructor call built from the same params; the completion
   registry's command name asserts against the wire name derived from the expected frame
@@ -96,13 +99,19 @@ base are run records, not recorded here.
   and `Converse.step` at that revision (the pure-core surface as it stood). No cut is
   constructed: the
   contract runs green against the current tree bytes.
-- **Mock shape (extends the pure-core mock):** the scripted pure monad (`ScriptM`) over a
-  queue of scripted hook results and a recorded action log; an exhausted script is a
-  loud setup failure. The log records spawn, every write with its exact bytes, and
-  every read with its armed budget (always `none` in SS11–SS16). The closeStdin and
-  terminate hooks are unscripted stubs — unpinned until the teardown scenarios landed.
-  No real child, network,
-  model, clock, or callback.
+- **Mock shape (extends the pure-core mock):** the CPS entries run over the scripted
+  pure monad (`ScriptM`) over a queue of scripted hook results and a recorded action
+  log; an exhausted script is a loud setup failure. The machine-form entries' mock is
+  the same `ScriptEntry` script served from an `IO.Ref ScriptState` through
+  `HookInterface` callbacks (scripted results, the same `ScriptAction` log, and
+  setup-error capture), driven synchronously by `machineRun`: the generated machine's
+  `run hooks args (completion : LeanIn.Async.CompletionOf SessionError R)` delivers its
+  result or typed raise into `IO.Ref` cells with no executor, and the final state is
+  read back from the `IO.Ref`. Both substrates record spawn, every write with its exact
+  bytes, and every read with its armed budget (always `none` in SS11–SS16); closeStdin
+  and terminate are scripted and recorded once the teardown scenarios landed. No real
+  child, network, model, or clock; the hook callbacks are served synchronously by the
+  scripted mock.
 - **Relational assertions (extends the pure-core forms):** the action log asserts exact
   order
   and exact write bytes — `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` — so
@@ -193,7 +202,9 @@ base are run records, not recorded here.
   scripted and recorded actions; the harness counts them (`closeStdinCount`,
   `terminateCount`) so exactly-once terminate and zero-hook refusals assert by count
   beside the exact action log. Drain reads record their armed budget (`some budget`).
-  No real child, network, model, clock, or callback.
+  The IO-Ref-backed `HookInterface` substrate records the same scripted actions
+  and results as the `ScriptM` substrate for the machine-form entries. No real child,
+  network, model, or clock.
 - **Relational assertions (extends the driver forms):** refusal scenarios assert the exact
   typed constructor, an action log identical to the pre-call log (zero hooks), and
   unchanged caller state across every bookkeeping field (`stretchOpen`, `tornDown`,
@@ -266,8 +277,10 @@ base are run records, not recorded here.
   failing is what the cut reaching the pinned behavior looks like. The contaminating
   outcomes the condition rejects are changes to scenarios that do not drive the cut
   behavior. The green side runs on the current tree.
-- **Mock shape:** unchanged from the teardown record — scripted pure monad, recorded
-  actions including closeStdin and terminate, counted predicates beside exact logs.
+- **Mock shape:** unchanged from the teardown record — `ScriptM` for the CPS entries
+  and the IO-Ref-backed scripted `HookInterface` substrate for the machine-form
+  entries, recorded actions including closeStdin and terminate, counted predicates
+  beside exact logs.
 - **Relational assertions:** as the prior records — exact event lists binding
   correlation id, command name, and full frame; counted exactly-once predicates; exact
   action logs binding write bytes and armed budgets to their positions; stretch
@@ -312,10 +325,11 @@ base are run records, not recorded here.
   directory outside the repository>`; the scenario's assertions are base-compatible and
   run verbatim there. Deterministic: pure entry points over scripted frames, no clock
   or thread.
-- **Mock shape:** unchanged from the teardown and abort records — scripted pure monad
-  over a queue of scripted hook results and a recorded action log; closeStdin and
-  terminate scripted and counted; exhausted script is a loud setup failure. No real
-  child, network, model, clock, or callback.
+- **Mock shape:** unchanged from the teardown and abort records — `ScriptM` for the CPS
+  entries and the IO-Ref-backed scripted `HookInterface` substrate with the
+  synchronous machine runner for the machine-form entries; scripted hook results and a
+  recorded action log; closeStdin and terminate scripted and counted; exhausted script
+  is a loud setup failure. No real child, network, model, or clock.
 - **Relational assertions:** as the prior records — exact event lists binding
   correlation id, command name, and full frame; the twin stage asserts the exact empty
   event list beside `stretchOpen`, `stretchOpeners`, `engine.settled`,

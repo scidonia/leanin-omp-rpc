@@ -25,8 +25,12 @@ package «omp-rpc» where
   licenseFiles := #["LICENSE", "NOTICE"]
   fixedToolchain := true
 
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
+
 /-- The `OmpRpc` library. Its root module `OmpRpc` is selected with `.one` and the
 submodules under `OmpRpc/` with `.submodules`; test modules stay out of this target. -/
 @[default_target]
 lean_lib OmpRpc where
   globs := #[.one `OmpRpc, .submodules `OmpRpc]
+  precompileLibrary := true
+  precompileImports := true

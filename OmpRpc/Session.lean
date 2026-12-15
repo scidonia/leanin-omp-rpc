@@ -1,6 +1,7 @@
 import OmpRpc.Engine
 import OmpRpc.Value
 import OmpRpc.Wire
+import LeanIn.Async
 
 /-!
 # Async long-lived session driver core
@@ -72,6 +73,9 @@ driving policy.
 
 `SessionDriverState` is the driver's running state; `SessionState` (in `OmpRpc.Value`) is
 the protocol's `get_state` snapshot.
+
+The driver layer compiles to `async def` machines over the injected hook interface with
+a typed raise channel whose raise type is `SessionError`.
 -/
 
 /-- One result of a hook read: a complete JSONL line's bytes without its trailing
@@ -84,6 +88,36 @@ inductive SessionRead where
   /-- An armed read's deadline expired before a line arrived. -/
   | timedOut
   deriving BEq, Inhabited
+
+/-- The machine route's injected hook callbacks, each an IO-grounded CPS operation over a
+value continuation and an outer IO failure continuation. -/
+structure HookInterface where
+  spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  writeFn :
+    ByteArray → (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  readLineFn :
+    Option Nat → (Except String SessionRead → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  closeStdinFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  terminateFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+
+/-- The typed operation GADT for `HookInterface`; each constructor carries its hook's
+value-channel result type. -/
+private inductive HookOp : Type → Type where
+  | spawn : HookOp (Except String Unit)
+  | write : ByteArray → HookOp (Except String Unit)
+  | readLine : Option Nat → HookOp (Except String SessionRead)
+  | closeStdin : HookOp Unit
+  | terminate : HookOp Unit
+
+/-- Awaitable classification for the hook operations, routing each `HookOp` to its
+callback on the injected `HookInterface`. -/
+private instance : LeanIn.Async.Machine.Awaitable HookInterface (HookOp α) α where
+  await
+    | ops, .spawn, resume, fail => ops.spawnFn resume fail
+    | ops, .write bytes, resume, fail => ops.writeFn bytes resume fail
+    | ops, .readLine budget, resume, fail => ops.readLineFn budget resume fail
+    | ops, .closeStdin, resume, fail => ops.closeStdinFn resume fail
+    | ops, .terminate, resume, fail => ops.terminateFn resume fail
 
 /-- The injected hooks through which the driver performs every process effect. -/
 structure SessionHooks (m : Type → Type) [Monad m] where
@@ -163,7 +197,39 @@ inductive SessionError where
   | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
+  /-- The raw machine-level failure carrier for an `IO.Error` entering the raise
+  channel through `IntoRaise`. -/
+  | hookFailed (detail : String)
   deriving BEq, Repr, Inhabited
+
+/-- Map every raw `IO.Error` entering a session machine's raise channel exactly once to
+`SessionError.hookFailed`, keeping the failure message. -/
+instance : LeanIn.Runtime.IntoRaise SessionError where
+  ofIOError e := .hookFailed (toString e)
+
+/-- Render a session raise leaving an IO boundary uncaught to an `IO.Error`, naming its
+constructor in the message. -/
+instance : LeanIn.Runtime.OutOfRaise SessionError where
+  toIOError error :=
+    match error with
+    | .teardownWithOpenStretch =>
+        IO.userError "SessionError.teardownWithOpenStretch"
+    | .submissionAfterTeardown =>
+        IO.userError "SessionError.submissionAfterTeardown"
+    | .teardownAfterTeardown =>
+        IO.userError "SessionError.teardownAfterTeardown"
+    | .spawnFailed detail =>
+        IO.userError s!"SessionError.spawnFailed {detail}"
+    | .writeFailed detail =>
+        IO.userError s!"SessionError.writeFailed {detail}"
+    | .readFailed detail =>
+        IO.userError s!"SessionError.readFailed {detail}"
+    | .shutdownDeadlineExpired =>
+        IO.userError "SessionError.shutdownDeadlineExpired"
+    | .engineFailed error =>
+        IO.userError s!"SessionError.engineFailed {reprStr error}"
+    | .hookFailed detail =>
+        IO.userError s!"SessionError.hookFailed {detail}"
 
 /-- One caller-facing tier-1 command request. Every constructor renders to its public
 `Frame` constructor with an engine-assigned correlation id. `negotiate_protocol` is
