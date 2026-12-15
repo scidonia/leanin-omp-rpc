@@ -45,8 +45,8 @@ builds the library and check executable and exits nonzero on any mismatch.
   frames splitting `hello world`, `text_end`, `thinking_start`, two `thinking_delta`
   frames, `thinking_end`, `toolcall_start`, `toolcall_delta`, and `toolcall_end`); and
   one `message_end` delivering the final assistant message.
-- **When:** Each line is decoded, re-encoded, and decoded again; each
-  `message_update` event is applied to a fresh `AssistantMessageAccumulator` under its
+- **When:** Each line is decoded, re-encoded, and decoded again; the `message_update`
+  events are applied in order to a fresh `AssistantMessageAccumulator` under their
   `messageId`; and at `message_end` the accumulator is assembled under the delivered
   `messageId` and compared with the delivered assistant message.
 - **Then:** Every line decodes as a typed frame and its encode-decode round-trip is

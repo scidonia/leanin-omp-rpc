@@ -45,7 +45,7 @@ boundary, given, when, and observable outcome.
 - **Scope fences:** `writeFailed`, `readFailed`, and `unexpectedEof` are typed surface
   but unpinned; `timedOut` on an unarmed read, close/terminate failures, oversized ready
   frames, and multi-prompt sessions are outside the pinned surface; `Engine` internals
-  stay pinned by EN1–EN16, not re-pinned here.
+  stay pinned by EN1–EN16 and M5–M6, not re-pinned here.
 
 ### Fixtures (exact bytes)
 

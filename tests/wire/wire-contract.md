@@ -11,7 +11,7 @@ mismatch.
 - **Actor:** A protocol client exchanging one tier-1 frame with an omp server.
 - **Boundary:** `encodeFrame` renders a `Frame` as one JSON line; `decodeFrame` reads that
   line back to a `Frame`.
-- **Given:** A value for every tier-1 frame constructor — ready, response (every
+- **Given:** A value for every tier-1 frame constructor — ready, response (every typed
   `ResponseData` shape), prompt_result, agent lifecycle events, every census command
   request, `rpc_chunk`, and the unknown-frame envelope — plus the tier-2 message frames
   (`message_start`, `message_update`, `message_end`), the `get_messages` and

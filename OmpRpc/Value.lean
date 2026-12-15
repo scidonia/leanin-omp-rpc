@@ -15,7 +15,7 @@ The schema's `string` maps to `String`, `boolean` to `Bool`, `number` to `Float`
 with the codec supplying the missing-field default on decode and omitting a field equal
 to that default on encode. Conversation content values live in `OmpRpc.Message`, which
 this module imports: `agent_end`, `turn_end`, and the `message_start`/`message_update`/
-`message_end` frames carry typed message values. Responses outside the tier-1 command
+`message_end` frames carry typed message values. Responses outside the known command
 set stay raw `Lean.Json`.
 -/
 
@@ -820,7 +820,7 @@ structure CancelSubagentParams where
 /-- Payload of a `response` frame's `data` member (`rpcCommands2`, `stateDefs2`,
 `modelDefs2`, `messageDefs2`, `frameDefs2`). Each typed constructor carries the result
 shape its command declares; `noData` encodes by omitting `data` on a data-less success
-or failure, and `raw` preserves the result object of a command outside the tier-1
+or failure, and `raw` preserves the result object of a command outside the known
 command set. `thinkingLevelCycle` and `modelCycle` carry `none` for
 `cycle_thinking_level`'s and `cycle_model`'s nullable `null` results. `bashResult`,
 `subagents`, `getMessages`, and `messagesPage` carry the shell, subagent, and message
@@ -828,7 +828,7 @@ listings. -/
 inductive ResponseData where
   /-- A success or failure with no `data` member. -/
   | noData
-  /-- An untyped result object for a command outside the tier-1 set. -/
+  /-- An untyped result object for a command outside the known set. -/
   | raw (json : Lean.Json)
   /-- Result of `negotiate_protocol`. -/
   | negotiateProtocol (protocolVersion : Int)
