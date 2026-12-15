@@ -9,23 +9,17 @@ process, and use no callbacks — observations are the typed event lists and rec
 hook-action logs the entry points return. `tests/converse/run.sh` builds the library and
 check executable and exits nonzero on any mismatch.
 
-This file is the planner-owned decision record (L1: the pure submission/correlation
-core; L2: the driver over injected hooks; L3: teardown and stretch-failure bookkeeping).
-The scenarios CV1–CV22 and fixtures below are the contract surface it approves; the
-red/green observation against the base is the contract-runner's report, recorded on the
-run, not here.
+This file is the check area's decision record, maintained with the check area. It
+carries three record sections — the pure submission/correlation core (CV1–CV10), the
+hook-driven driver (CV11–CV16), and teardown with stretch-failure bookkeeping
+(CV17–CV22). The scenarios and fixtures below are the pinned contract surface; the
+observed red and green results against each base are run records, not recorded here.
 
 ## Decision record (shared by CV1–CV10; each scenario's section states its given, when, then, and why)
 
-- **Source:** user's initial message
-  (/home/maren/.omp/agent/retro-journal/2026-12-15-sc-omp-rpc-lean-dag-0-1-0-1309-p11.request.md#user:1)
-  "the full tier-1 command surface (prompts, steers, follow-ups, aborts, bash, subagent
-  operations) submitted at any time over one child process with an arbitrary session
-  lifetime, each command id-correlated with exactly-once completion and out-of-order
-  safe, with non-blocking submission and observation" — and, for CV4/CV8's reuse
-  assertions, "per-command typed failures leave the session reusable" (same record).
 - **Reachability: `new surface`.** Base observation at revision
-  `7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297` (the item base, extracted with
+  `7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297` (the base revision the check area was
+  created against, extracted with
   `git archive 7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297 | tar -x -C <fresh temporary
   directory outside the repository>`): `OmpRpc/Converse.lean` and `tests/converse/` are
   absent, and no async driver boundary exists under any name — the engine correlates
@@ -57,35 +51,32 @@ run, not here.
   `tests/converse/lake-manifest.json`.
 - **Focused command (runs CV1–CV10 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
-- **Design decisions pinned here:** (D-L1-1) one terminal failure observation per
-  correlation id — a failed response under a prompt-like command (`prompt` or
-  `abort_and_prompt`) surfaces as `promptNotAccepted` only (no generic `failed` event);
-  `failed` is the class for every other command. Generalized from prompt-only when the
-  L3 drift resolution D-L3-1 landed (see the L3 record). `prompt` and `bash` render through `Engine.submit` so the engine
+- **Design decisions pinned here:** one terminal failure observation per correlation id
+  — a failed response under a prompt-like command (`prompt` or `abort_and_prompt`)
+  surfaces as `promptNotAccepted` only (no generic `failed` event); `failed` is the
+  class for every other command. Generalized from prompt-only when the stretch-failure
+  rule in the teardown record section landed (see below). `prompt` and `bash` render
+  through `Engine.submit` so the engine
   owns the prompt table and the bash capability withholding; every other command renders
   from its public `Frame` constructor with the id from `EngineState.nextId`.
   `abort_and_prompt` additionally registers in the pending-prompt table so its terminal
   `prompt_result` correlates. `negotiate_protocol` is excluded from `ConverseRequest`:
   the handshake owns it as an engine reply. `abort_retry` is in the surface under the
-  full-tier-1 mandate (planner scope decision, logged).
-- **Scope fences (updated when L3 landed):** every `ConverseError` constructor is now
+  full-tier-1 command mandate.
+- **Scope fences (updated as the record grew):** every `ConverseError` constructor is now
   pinned — hook failures and EOF by CV16, engine refusals by CV10/CV16/CV20, the
-  teardown refusals and the drain deadline by CV17–CV20. The L2 follow-up settlement
-  fence is resolved by the observed ruling in the L3 record below: the first settle is
+  teardown refusals and the drain deadline by CV17–CV20. The follow-up settlement fence
+  from the driver record is resolved by the observed ruling in the teardown record
+  below: the first settle is
   the final settle, and CV18 pins the drain delivering the queued follow-up's response.
   Remaining fences: engine internals stay pinned by EN1–EN18 and M5–M6, the session
   driver by SE1–SE5; nothing here re-pins them.
 
-## L2 decision record (driver over injected hooks; shared by CV11–CV16)
+## Decision record — hook-driven driver (shared by CV11–CV16)
 
-- **Source:** user's initial message
-  (/home/maren/.omp/agent/retro-journal/2026-12-15-sc-omp-rpc-lean-dag-0-1-0-1309-p11.request.md#user:1)
-  "settlement stretches stay open across steering activity" — and, for CV12/CV13's
-  wire-side assertions, "a steer submitted while a prompt is in flight keeps the
-  settlement stretch open and reaches the model; a follow-up submitted before settle
-  completes exactly once after the in-flight prompt" (same record's evidence bar).
 - **Reachability: `new surface` for each of CV11–CV16.** Base observation at revision
-  `716fe35` (the L2 slice's pre-item-start revision, the L1 commit; extracted with
+  `716fe35` (the revision before the driver was introduced — the commit that landed the
+  pure core; extracted with
   `git archive 716fe35 | tar -x -C <fresh temporary directory outside the repository>`):
   the driver boundary is absent under any name — a detector scanning that tree for
   `Converse.handshake`, `Converse.send`, `Converse.pump`, `ConversePump`,
@@ -95,19 +86,23 @@ run, not here.
   spawn/write/read failures and parse-error accumulation (SE3), but it is the
   one-prompt-per-child driver — no send/pump decomposition, no caller-driven command
   surface, no stretch bookkeeping — so it is not the same boundary under another name;
-  (2) `ConverseState.stretchOpen` exists at `716fe35` as an L1 field but no code ever
+  (2) `ConverseState.stretchOpen` exists at `716fe35` as a pure-core field but no code
+  ever
   sets it true or reads it for settlement semantics, and the pure `settled` passthrough
   is single-shot sticky — no stretch boundary exists. Affirmative control for the
   detector: it finds `Session.run`, `SessionHooks`, `Engine.step`, `Converse.submit`,
-  and `Converse.step` at that revision (the L1 surface). No cut is constructed: the
+  and `Converse.step` at that revision (the pure-core surface as it stood). No cut is
+  constructed: the
   contract runs green against the current tree bytes.
-- **Mock shape (extends the L1 mock):** the scripted pure monad (`ScriptM`) over a
+- **Mock shape (extends the pure-core mock):** the scripted pure monad (`ScriptM`) over a
   queue of scripted hook results and a recorded action log; an exhausted script is a
   loud setup failure. The log records spawn, every write with its exact bytes, and
   every read with its armed budget (always `none` in CV11–CV16). The closeStdin and
-  terminate hooks are unscripted stubs — unpinned until L3. No real child, network,
+  terminate hooks are unscripted stubs — unpinned until the teardown scenarios landed.
+  No real child, network,
   model, clock, or callback.
-- **Relational assertions (extends the L1 forms):** the action log asserts exact order
+- **Relational assertions (extends the pure-core forms):** the action log asserts exact
+  order
   and exact write bytes — `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` — so
   "replies written immediately" and "the steer reaches the wire while the prompt is in
   flight" bind the operand frame to its log position; per-stage state assertions
@@ -116,18 +111,14 @@ run, not here.
   (`settledCount`, `completedCount`, `promptCompletedCount`) across the accumulated
   queue.
 - **Repository paths:** subject `OmpRpc/Converse.lean` (the driver section); check
-  source, record, fixtures, runner, and package files as the L1 record lists; 8 new
+  source, record, fixtures, runner, and package files as the first record section lists;
+  8 new
   fixtures.
 - **Focused command (runs CV1–CV16 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
 
-## L3 decision record (teardown and stretch-failure bookkeeping; shared by CV17–CV22)
+## Decision record — teardown and stretch-failure bookkeeping (shared by CV17–CV22)
 
-- **Source:** user's initial message
-  (/home/maren/.omp/agent/retro-journal/2026-12-15-sc-omp-rpc-lean-dag-0-1-0-1309-p11.request.md#user:1)
-  "teardown waits for the final settle" — and, from the same record's evidence bar,
-  "tests/converse/run.sh: teardown after the final settle only — a teardown attempt
-  before the final settle is a typed refusal".
 - **Settlement ruling (observed basis):** the live-omp smoke recorded as run-journal
   entry J008 (omp v19.6.1, a reported run with no model call) shows that with a
   follow-up queued mid-run, omp emits exactly one settlement pair — `prompt_result`
@@ -140,12 +131,14 @@ run, not here.
   CV18).
 - **Reachability: `new surface` for CV17–CV20; `red` for CV21–CV22.** For CV17–CV20,
   base observation at revision
-  `7aebba1` (the L3 slice's pre-item-start revision, the L2 commit; extracted with
+  `7aebba1` (the revision before teardown was introduced — the commit that landed the
+  hook-driven driver; extracted with
   `git archive 7aebba1 | tar -x -C <fresh temporary directory outside the repository>`):
   the teardown boundary is absent under any name — a detector scanning that tree finds
   no `Converse.teardown`, no `drainToEof` within `OmpRpc/Converse.lean`, no
   `ConverseError.shutdownDeadlineExpired`, no `teardownAfterTeardown`, and no write or
-  match of `tornDown := true`. Two declarations reserved by the L1 surface exist there
+  match of `tornDown := true`. Two declarations reserved by the pure-core surface exist
+  there
   but carry no boundary: `teardownWithOpenStretch` is declared on `ConverseError`
   (OmpRpc/Converse.lean:95 at `7aebba1`) yet never constructed and never matched by any
   code, and the `tornDown` field is declared (Converse.lean:226) and read only by
@@ -157,27 +150,30 @@ run, not here.
   `SessionError.shutdownDeadlineExpired` (SE4), but it is the one-prompt lifecycle — no
   caller-held state, no precondition gates on caller state, no post-teardown refusal
   semantics — so it is not the same boundary under another name. Affirmative control for
-  the detector, with the runner's anchors: it finds `Session.run`
+  the detector, with these anchors: it finds `Session.run`
   (Session.lean:208), `SessionError.shutdownDeadlineExpired` (Session.lean:66),
   `SessionHooks` (Session.lean:89), and `Converse.handshake` (Converse.lean:546),
-  `Converse.send` (:555), `Converse.pump` (:569) at that revision (the L2 surface). No
+  `Converse.send` (:555), `Converse.pump` (:569) at that revision (the driver surface as
+  it stood). No
   cut is constructed: the contract runs green against the current tree bytes.
   For CV21–CV22 the classification is `red`, reproducing an existing defect. The
-  nominated base is the L3 slice commit — the pre-fix state, committed before the D-L3-1
-  correction lands — not `7aebba1`, where CV21/CV22 cannot run because teardown does not
-  exist there. At that pre-fix revision the drift checker verified the defect: the
+  nominated base is the commit that landed teardown without the stretch-failure rule
+  (`fe4f949`) — the defect state — not `7aebba1`, where CV21/CV22 cannot run because
+  teardown does not exist there. At that revision code inspection verified the defect:
+  the
   `promptNotAccepted` path produces its event without touching the stretch bookkeeping,
   while the rejected prompt's submission opened the stretch, so `stretchOpen` stays true
   forever and `Converse.teardown` refuses indefinitely — a session whose only prompt was
   rejected can never settle and can never be torn down, conflicting with the outcome's
   "per-command typed failures leave the session reusable" and "teardown waits for the
-  final settle". The runner reconstructs the base with `git archive <L3 slice commit> |
+  final settle". The red is reconstructed with `git archive fe4f949 |
   tar -x -C <fresh temporary directory outside the repository>` and expects CV21/CV22 to
   fail at their own `Then` — the teardown-succeeds assertions — then runs green on the
-  corrected worktree.
-  Authorized port (prerequisite-blocked resolution): the verbatim port does not compile
-  at the pre-fix base because `ConverseState.stretchOpeners` is introduced by the fix
-  itself, so the runner runs an authorized base-compatible port of fe4f949 that omits
+  corrected tree.
+  Base-compatible port (prerequisite-blocked resolution): the verbatim port does not
+  compile at the defect-state base because `ConverseState.stretchOpeners` is introduced
+  by the correction itself, so the red runs on a base-compatible port of fe4f949 that
+  omits
   exactly the `stretchOpeners` conjuncts and their diagnostic renderers — CV21's
   post-failure conjunct reduces to `!stretchOpen`; CV22's stage conjuncts reduce to
   `stretchOpen` alone at the B-rejection, steer-failure, and pre-close stages, and to
@@ -188,15 +184,15 @@ run, not here.
   closeStdin/armed-read/terminate action log, exactly-once counts, and the
   post-teardown `submissionAfterTeardown` refusal). At fe4f949 the retained
   assertions fail on the defect itself — the stretch never closes, so the final
-  teardowns refuse — which is the assertion-level red; the report states which revision
-  each command used (fe4f949 for the red, the corrected worktree for the green) and the
-  dropped conjuncts.
-- **Mock shape (extends the L2 mock):** the closeStdin and terminate hooks are now
+  teardowns refuse — which is the assertion-level red; the run record states which
+  revision each command used (fe4f949 for the red, the corrected tree for the green) and
+  the dropped conjuncts.
+- **Mock shape (extends the driver mock):** the closeStdin and terminate hooks are now
   scripted and recorded actions; the harness counts them (`closeStdinCount`,
   `terminateCount`) so exactly-once terminate and zero-hook refusals assert by count
   beside the exact action log. Drain reads record their armed budget (`some budget`).
   No real child, network, model, clock, or callback.
-- **Relational assertions (extends the L2 forms):** refusal scenarios assert the exact
+- **Relational assertions (extends the driver forms):** refusal scenarios assert the exact
   typed constructor, an action log identical to the pre-call log (zero hooks), and
   unchanged caller state across every bookkeeping field (`stretchOpen`, `tornDown`,
   `engine.settled`, pending tables, events); the success scenario asserts the exact
@@ -204,11 +200,11 @@ run, not here.
   exactly once — beside the drained state's events, parse errors, and `tornDown` flag;
   the post-teardown refusals assert with the action log unchanged by them.
 - **Repository paths:** subject `OmpRpc/Converse.lean` (the teardown and stretch-failure
-  sections); check source, record, fixtures, runner, and package files as the L1 record
+  sections); check   source, record, fixtures, runner, and package files as the first record section
   lists; three fixtures added for CV21/CV22 (26 total).
 - **Focused command (runs CV1–CV22 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
-- **Stretch-failure rule (D-L3-1, the L3 drift-checker resolution):** a settlement
+- **Stretch-failure rule:** a settlement
   stretch exists to keep the session open while submitted work can still produce
   settlement. `ConverseState.stretchOpeners` records the correlation ids of
   stretch-opening submissions (`prompt`, `abort_and_prompt`) outstanding in the current
@@ -217,7 +213,8 @@ run, not here.
   list, the id is removed, and when the list empties the stretch closes exactly as a
   settle closes it — the engine's settlement was already re-armed at open, so the
   failure-closed stretch needs no settle. Failures for non-stretch-opening commands
-  leave the stretch untouched. Companion: D-L1-1 generalized to prompt-like commands. The
+  leave the stretch untouched. Companion: the one-terminal-failure rule in the core
+  record generalized to prompt-like commands. The
   teardown gates are unchanged — the open stretch remains the only gate, and the rule
   makes the gate honest for a session whose only prompt was rejected.
 
@@ -403,7 +400,8 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   submitted (id 2) and `response_get_state_2` stepped.
 - **When:** the two submit/step rounds above.
 - **Then:** the failure step's events are exactly `[.promptNotAccepted "1" (some
-  "rejected") (some "context_full")]` — no `failed` event (D-L1-1); the engine's
+  "rejected") (some "context_full")]` — no `failed` event (one terminal failure
+  observation per id); the engine's
   pending-prompt entry is dropped (`pendingPrompts == []`); the registry records the
   prompt `finished`; `promptCompletedCount "1" == 0` (a dropped prompt owes no
   completion); the next command completes exactly once
@@ -642,12 +640,12 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Why:** every fatal drain outcome surfaces typed and still terminates the child
   exactly once — no path leaves an unreaped child or an untyped failure.
 
-### CV21 (isolated-copy port) — red reconstruction note
+### CV21 (base-compatible port) — red reconstruction note
 
-In the authorized base-compatible port of fe4f949 (see the Reachability field), CV21's
+In the base-compatible port of fe4f949 (see the Reachability field), CV21's
 `stretchOpeners` conjunct is omitted and the post-failure assertion is
 `!s2.stretchOpen`; every other Then clause runs unchanged, and the failing clause at
-the pre-fix base is the final teardown-succeeds assertion.
+the defect-state base is the final teardown-succeeds assertion.
 
 ### CV21 — A rejected sole prompt closes the stretch; teardown then succeeds
 
@@ -659,7 +657,7 @@ the pre-fix base is the final teardown-succeeds assertion.
   `.error .teardownWithOpenStretch` with zero hook calls and the action log unchanged
   (the affirmative control that the gate still fires when it should); the failure pump
   produces exactly `[.promptNotAccepted "2" (some "rejected") (some "context_full")]`
-  (D-L1-1: no generic `failed` event) and closes the stretch — `stretchOpen == false`,
+  (no generic `failed` event) and closes the stretch — `stretchOpen == false`,
   `stretchOpeners == []`, `engine.settled == false`; the second teardown succeeds:
   `.ok` with `tornDown == true`, action log exactly closeStdin; readLine (some 5000);
   terminate, `closeStdinCount == 1`, `terminateCount == 1`; post-teardown `submit`
@@ -668,12 +666,12 @@ the pre-fix base is the final teardown-succeeds assertion.
   exactly as a settle closes it — the session whose only prompt was rejected is
   reusable right up to and including teardown.
 
-### CV22 (isolated-copy port) — red reconstruction note
+### CV22 (base-compatible port) — red reconstruction note
 
-In the authorized base-compatible port of fe4f949, CV22's `stretchOpeners` conjuncts
+In the base-compatible port of fe4f949, CV22's `stretchOpeners` conjuncts
 are omitted: the B-rejection, steer-failure, and pre-close stage assertions reduce to
 `stretchOpen` alone, the post-A-rejection assertion to `!stretchOpen`; every other Then
-clause runs unchanged, and the failing clauses at the pre-fix base are the
+clause runs unchanged, and the failing clauses at the defect-state base are the
 post-A-rejection stretch-closed conjunct and the final teardown-succeeds assertions.
 
 ### CV22 — Only the last outstanding opener's failure closes the stretch
