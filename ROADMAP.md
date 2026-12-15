@@ -25,19 +25,26 @@ and carries the model's actions over the child's stdio with LeanIn.
   `omp` and stops at handshake, state, parse recovery and shutdown with no model call. An
   end-to-end prompt against a live model is a reported smoke run, never the gate.
 
-## Next: 0.2.0 — the multi-prompt driver
+## The 0.2.0 direction: async long-lived session substrate
 
-The driver's stated direction after 0.1.0, recorded at the user's request: a **multi-prompt
-session driver** — one child process, any number of prompts submitted while earlier ones are
-still in flight, each completing exactly once (out of order allowed), teardown only after the
-final settlement — as the foundation for **long-running omp sessions maintained by an HTTP or
-NATS server doing agent work, instructed over its connector**. The engine already carries the
-required substrate (correlation by `id` under out-of-order completion, repeated settlement
-stretches); the 0.1.0 driver is deliberately one-prompt-per-child. 0.2.0 scope decisions this
-direction implies: pending-prompt-id management in the driver, per-prompt completion and
-settlement accounting, mid-flight `steer`/`follow_up`/`abort` contracts, streaming outcome
-delivery to the connector consumer, and reconnect/resume semantics for a server that outlives
-a child process.
+P11 enters this roadmap while 0.1.0 finishes. The library provides the **wide async driving
+primitives for a long-lived omp session** — the full tier-1 command surface (prompts, steers,
+follow-ups, aborts, bash, subagent operations) submitted at any time over one child process
+with an arbitrary session lifetime, id-correlated with exactly-once completion and
+out-of-order safe, with non-blocking submission and observation so callers decide threading
+and queuing. The protocol's hard interactions are pinned as contracts: settlement stretches
+stay open across steering activity, teardown waits for the final settle, per-command typed
+failures leave the session reusable, and abort/cancel semantics hold.
+
+**The library stops at the substrate.** It ships no connector, no workflow, and no driving
+policy: no HTTP or NATS server, no "when to prompt" logic, no reconnect/resume. Another
+project depends on this library, wires its own transport, and builds the driving logic that
+makes sense for it — including the long-running-server scenarios (an HTTP or NATS server
+maintaining an omp session for agent work, instructed over its connector) that motivated the
+direction. The engine already carries the correlation and settlement substrate; the 0.1.0
+driver is deliberately one-prompt-per-child. Deferred to later 0.2.0 work, in this or a
+successor roadmap: streaming outcome delivery to a consumer, and reconnect/resume semantics
+for a server that outlives a child process.
 
 ## Items
 
@@ -424,6 +431,24 @@ no further than the values it builds arguments from.
         "the full gate green after the fix"
       ],
       "commit": "fix: compare reassembly against what omp streams, not what it stamps"
+    },
+    {
+      "id": "P11",
+      "title": "Async long-lived session driver",
+      "outcome": "The library provides the wide async driving primitives for a long-lived omp session: the full tier-1 command surface (prompts, steers, follow-ups, aborts, bash, subagent operations) submitted at any time over one child process with an arbitrary session lifetime, each command id-correlated with exactly-once completion and out-of-order safe, with non-blocking submission and observation; settlement stretches stay open across steering activity, teardown waits for the final settle, per-command typed failures leave the session reusable, and abort/cancel semantics hold. The library ships no connector, no workflow, and no driving policy — consumers build those on this substrate.",
+      "dependsOn": ["P10"],
+      "ownedPaths": ["OmpRpc/Converse.lean", "OmpRpc.lean", "tests/converse/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p11-converse",
+      "evidence": [
+        "tests/converse/run.sh: deterministic interleaving scenarios — a steer submitted while a prompt is in flight keeps the settlement stretch open and reaches the model; a follow-up submitted before settle completes exactly once after the in-flight prompt; an abort mid-cycle leaves the session reusable for the next command",
+        "tests/converse/run.sh: bash submitted and cancelled mid-flight completes or cancels exactly once without corrupting the session",
+        "tests/converse/run.sh: a command failure of each typed class leaves the session reusable — the next command completes exactly once",
+        "tests/converse/run.sh: teardown after the final settle only — a teardown attempt before the final settle is a typed refusal",
+        "the full gate green, including every previously pinned area (the driver is layered over the engine, session and message surfaces)"
+      ],
+      "commit": "feat: add the async long-lived session driver"
     },
     {
       "id": "P9",
