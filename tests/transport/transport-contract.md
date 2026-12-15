@@ -695,3 +695,7 @@ RU5 (the cancelable `recvUntil?` stop race) and RU6 (the carrier record's `recvU
 field route) govern arms this read path does not use: the transport holds a concrete
 `BufReader` over the child's stdout connection and calls plain `readLine` under one outer
 deadline, so no stop cell or field dispatch enters the read path.
+Scope fence: the retired hand-rolled path refused an empty stdout chunk before end of
+stream with the detail `stdout read returned an empty chunk before end of stream`; that
+route no longer exists — the buffered reader owns chunk reads and treats its carrier's
+end of stream as `.eof` — and no TX pins the removed route.
