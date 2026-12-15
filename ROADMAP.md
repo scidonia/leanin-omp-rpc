@@ -375,9 +375,9 @@ no further than the values it builds arguments from.
       "branch": "wi/p9-reaping",
       "evidence": [
         "tests/transport/run.sh: a teardown stress repetition — consecutive spawn, exercise and terminate cycles — completes with no loop-release guard exception",
-        "tests/transport/run.sh: an injected hook-sequence failure still reaps its child before the loop releases",
-        "tests/transport/run.sh: kill and wait failures surface as typed errors instead of being discarded",
-        "the full gate green on consecutive runs after the fix, where the pre-fix race was observed at roughly one run in five"
+        "tests/transport/run.sh: a deterministic mid-session write failure driven through the public runner returns the typed write failure after reaping the child, with the loop releasing cleanly",
+        "the transport's `terminate` contract in `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`: wait failures surface as typed errors, kill failures surface beside an unresolved wait, and a kill refusal beside a resolved wait stays silent; tests/transport/run.sh pins terminate after a self-exited child completing without error",
+        "the full gate green on consecutive runs after the fix; the pre-fix loop-release guard refusal was measured at about 5% per cycle (1 of 20 then 0 of 20) and at 20 of 20 cycles in each of 9 repeated no-reap stress runs"
       ],
       "commit": "fix: reap transport children on every path"
     }
