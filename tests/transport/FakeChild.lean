@@ -10,7 +10,8 @@ It speaks JSONL on stdin/stdout and uses no clock, network, or model.
 
 The fixture path is the first argument that does not start with `-`, skipping the rendered
 `--mode rpc` flag and its value as a pair; every other argument is ignored. Two flags
-select the end-of-file behavior:
+select the end-of-file behavior, and one selects a deterministic mid-session write failure
+for the transport checks:
 
 - default (no mode flag): each line of the fixture file, with its trailing newline
   excluded, is one frame's exact bytes. The first scripted frame is written to stdout
@@ -25,10 +26,14 @@ select the end-of-file behavior:
 - `--drain-eof`: the same serving behavior until stdin reaches end of file; then every
   remaining scripted frame is written to stdout in order (each with its trailing newline
   and flushed) and the process exits 0.
+- `--close-stdin`: emit the first scripted frame immediately, then close the child's own stdin
+  read end and block forever with no further stdout writes and no exit — a deterministic
+  mid-session write failure for the transport checks.
 
 Errors are loud and exit nonzero: a missing fixture path argument, an unreadable fixture, an
-empty fixture (no first frame to emit), both `--hold` and `--drain-eof` together, or a stdin
-line arriving after the script has no frame left all report to stderr and exit nonzero.
+empty fixture (no first frame to emit), both `--hold` and `--drain-eof` together, combining
+`--close-stdin` with `--hold` or `--drain-eof`, a failed close of the stdin read end, or a
+stdin line arriving after the script has no frame left all report to stderr and exit nonzero.
 -/
 
 /-- What happens when stdin reaches end of file. -/
@@ -46,6 +51,7 @@ private structure Options where
   fixture : Option String := none
   hold : Bool := false
   drainEof : Bool := false
+  closeStdin : Bool := false
 
 /-- Split fixture text into frame lines, dropping only the empty segment produced by a
 single trailing newline. -/
@@ -65,6 +71,11 @@ private partial def blockForever : IO Unit := do
   IO.sleep 3600000
   blockForever
 
+/-- Close this process's own stdin read end (`close(0)`) through the native shim; `true` when
+the descriptor was closed. -/
+@[extern "np_fake_child_close_stdin"]
+private opaque closeStdinFd : IO Bool
+
 /-- Parse arguments: the first non-flag token is the fixture path, flags select EOF mode,
 and `--mode <value>` (the rendered spawn's mode flag) is consumed as a flag-value pair.
 Remaining arguments are ignored. -/
@@ -74,6 +85,7 @@ private partial def parseArgs (args : List String) (opts : Options) :
   | [] => .ok opts
   | "--hold" :: rest => parseArgs rest { opts with hold := true }
   | "--drain-eof" :: rest => parseArgs rest { opts with drainEof := true }
+  | "--close-stdin" :: rest => parseArgs rest { opts with closeStdin := true }
   | "--mode" :: value :: rest =>
       if value.startsWith "-" then parseArgs (value :: rest) opts
       else parseArgs rest opts
@@ -127,6 +139,9 @@ def main (args : List String) : IO UInt32 := do
           if opts.hold && opts.drainEof then do
             IO.eprintln "fake_child: --hold and --drain-eof cannot be combined"
             pure 2
+          else if opts.closeStdin && (opts.hold || opts.drainEof) then do
+            IO.eprintln "fake_child: --close-stdin cannot be combined with --hold or --drain-eof"
+            pure 2
           else do
             let mode : EofMode :=
               if opts.hold then .hold
@@ -138,8 +153,16 @@ def main (args : List String) : IO UInt32 := do
                 IO.eprintln s!"fake_child: fixture '{path}' has no frames"
                 pure 2
             | first :: rest => do
-                let stdin ← IO.getStdin
                 let stdout ← IO.getStdout
                 emitFrame stdout first
-                serve stdin stdout mode rest
-                pure 0
+                if opts.closeStdin then do
+                  if ← closeStdinFd then
+                    blockForever
+                    pure 0
+                  else do
+                    IO.eprintln "fake_child: failed to close its own stdin read end"
+                    pure 2
+                else do
+                  let stdin ← IO.getStdin
+                  serve stdin stdout mode rest
+                  pure 0

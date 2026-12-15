@@ -8,7 +8,8 @@ refusals), and the live `omp --mode rpc --no-session` handshake driven through t
 without a model call. Every scenario drives a public entry point and exits nonzero on any
 mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
 armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teardown cycle
-20 times against the same fixture and fake child, TX9 spawns the real `omp` binary on PATH
+20 times against the same fixture and fake child, TX11 drives a deterministic mid-session
+write failure through `runSession` with the fake child's `--close-stdin` flag, TX9 spawns the real `omp` binary on PATH
 without a prompt frame, and TX4 reads `/proc/self/environ`. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
@@ -511,7 +512,7 @@ private def runTX10 (fakeChild : String) : IO Nat := do
         { program := fakeChild,
           extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
       let mut cycleAssertions : List Assertion := []
-      for cycle in List.range 20 do
+      for cycle in List.range 100 do
         let cycleResult ←
           try
             let hooks ← makeHooks options
@@ -545,6 +546,34 @@ private def runTX10 (fakeChild : String) : IO Nat := do
       report "TX10"
         [ checkBool "fixture has three frame lines" false
             s!"line count {lines.length}" ]
+
+private def runTX11 (fakeChild : String) : IO Nat := do
+  let options : SpawnOptions :=
+    { program := fakeChild,
+      extraArgs := [fixturePath "fake_lifecycle.jsonl", "--close-stdin"] }
+  let outcome : Except IO.Error (Except SessionError SessionSummary) ←
+    try
+      pure (.ok (← runSession options (sessionConfig 10000)))
+    catch e =>
+      pure (.error e)
+  let assertions : List Assertion :=
+    match outcome with
+    | .error err =>
+        [ checkBool "runSession returns typed writeFailed with nonempty detail" false
+            s!"outer IO error: {err}",
+          checkBool "loop released cleanly after the reap on the error path" false
+            s!"outer IO error: {err}" ]
+    | .ok result =>
+        [ match result with
+          | .error (.writeFailed detail) =>
+              checkBool "runSession returns typed writeFailed with nonempty detail"
+                (detail != "") s!"detail={reprStr detail}"
+          | other =>
+              checkBool "runSession returns typed writeFailed with nonempty detail"
+                false s!"got {resultStr other}",
+          checkBool "loop released cleanly after the reap on the error path" true
+            "runSession returned a typed result" ]
+  report "TX11" assertions
 
 private structure LiveResults where
   spawn : Except String Unit
@@ -907,6 +936,7 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
       failures := failures + (← runTX7 fakeChild)
       failures := failures + (← runTX8 fakeChild)
       failures := failures + (← runTX10 fakeChild)
+      failures := failures + (← runTX11 fakeChild)
       failures := failures + (← runTX9 ompPath)
       if failures == 0 then
         IO.println "transport checks: all passed"
