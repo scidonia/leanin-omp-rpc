@@ -56,6 +56,20 @@ After P13, the conductor bumps the leanin pin to v0.17.0 (its acceptance delta; 
 spawn from leanin#171 shipped there, with our used surface unchanged) and P14 adopts the
 scoped bracket, deleting the caller-side reaping scaffolding the bracket subsumes.
 
+**The 0.2.0 line: rename, integration, machine form, REPL.** Nothing consumes the library
+yet, so the naming is settled now: the long-lived driver is the library's session, and the
+one-shot prompt-per-child lifecycle is dropped — its only caller (the transport's bracket
+program) is rewritten on the renamed driver, and the one-shot's own check area retires with
+its surface (P15). The transport then moves to leanin v0.18.0, where `BufReader.readLine`
+replaces the hand-rolled line assembly and `LineBuffer` is deleted (P16). The driver
+compiles to `async def` machines with a typed raise channel — the leanin#183
+parameterization the methodology spike was blocked on — with `race2` evaluated against the
+awaiting-gate mechanism (P17). Finally, a REPL demo reads questions from the program's own
+stdio over one live session — self-stdio (#182) is the primitive it leans on — ending on an
+empty line or EOF (P18). The methodology spike's findings (scratch replay 46/46 in machine
+form, raise-form match collapse, `IO.Error`-channel blocker now resolved) are recorded in
+the run state and retro corpus.
+
 ## Items
 
 | Id | Item | Depends on |
@@ -562,6 +576,97 @@ no further than the values it builds arguments from.
         "the full gate green after the adoption"
       ],
       "commit": "refactor: adopt the scoped spawn bracket for transport children"
+    },
+    {
+      "id": "P15",
+      "title": "Session rename, one-shot retirement",
+      "outcome": "The long-lived driver is the library's session: `OmpRpc/Converse.lean` is renamed `OmpRpc/Session.lean` with every Converse-prefixed name moved to Session-prefixed names (module, facade, `ConverseState`, `ConverseEvent`, `ConverseError`, hooks type, call sites, demo, README), and the one-shot prompt-per-child lifecycle surface is removed — the transport's `runSession` bracket program is rewritten on the renamed driver's startup/teardown primitives, the old `tests/session/` area (one-shot SE1–SE5) retires with its surface, and `tests/converse/` becomes the session area with its scenario ids renumbered to the area prefix.",
+      "dependsOn": [
+        "P11",
+        "P14"
+      ],
+      "ownedPaths": [
+        "OmpRpc/",
+        "OmpRpc.lean",
+        "packages/transport-leanin/",
+        "tests/converse/",
+        "tests/session/",
+        "demo/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p15-session-rename",
+      "evidence": [
+        "clean cutover: no Converse-prefixed names and no one-shot surface remain (grep-census zero on both)",
+        "the renamed session area's full check suite green with renumbered ids, cross-references in other contract records updated",
+        "transport TX contracts green against the rewritten bracket program",
+        "README and facade documentation naming `OmpRpc.Session` only"
+      ],
+      "commit": "refactor: name the long-lived driver Session and retire the one-shot lifecycle"
+    },
+    {
+      "id": "P16",
+      "title": "leanin 0.18.0 integration",
+      "outcome": "The transport builds on leanin v0.18.0: the child's stdout JSONL is read through `BufReader.readLine` (delimiter-delimited read with mandatory cap and suffix retention), the hand-rolled `LineBuffer` module is deleted, and every TX contract holds with the read budget mapped to the cap as a stated, typed outcome.",
+      "dependsOn": [
+        "P15"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/transport/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p16-leanin-018",
+      "evidence": [
+        "tests/transport/run.sh green with LineBuffer deleted (grep-census zero)",
+        "the transport contract record states the budget-to-cap mapping and the EOF policy against recvUntil's documented semantics (RU1–RU6)",
+        "the full gate green on the bumped pin with regenerated manifests"
+      ],
+      "commit": "refactor: read JSONL with leanin BufReader on the 0.18.0 pin"
+    },
+    {
+      "id": "P17",
+      "title": "Session driver in machine form",
+      "outcome": "The session driver compiles to `async def` machines with a typed raise channel (leanin#183's `raises E` parameterization): the ok/error matching at the driver's CPS boundaries collapses into raise/catch, typed refusals survive as the machine's raise type, and every session contract replays green in machine form. `race2` with exactly-once loser settlement is evaluated against the awaiting-gate mechanism and adopted only if the contract surface simplifies without loss.",
+      "dependsOn": [
+        "P16"
+      ],
+      "ownedPaths": [
+        "OmpRpc/",
+        "tests/session/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p17-machine-form",
+      "evidence": [
+        "every renumbered session contract green against the machine-form driver",
+        "a stated match-count census for the driver layer before and after, per the methodology spike's instrument",
+        "the awaiting-gate decision (adopt race2 or keep the mechanism) recorded with its rationale either way",
+        "the full gate green"
+      ],
+      "commit": "refactor: compile the session driver to machine form"
+    },
+    {
+      "id": "P18",
+      "title": "stdio REPL demo",
+      "outcome": "`demo/Repl.lean` reads questions from the program's own stdio — leanin #182's self-stdio carriers — and answers each through one live omp session on the renamed driver, ending on an empty line or EOF with settle-guarded teardown. A check drives it over pipes with a scripted fake omp child (no model call); a live run against real omp is a reported smoke with a sanitized transcript.",
+      "dependsOn": [
+        "P17"
+      ],
+      "ownedPaths": [
+        "demo/"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p18-repl-demo",
+      "evidence": [
+        "a clean flake build of the demo",
+        "a pipe-driven check against a scripted fake child: question in, answer line out, empty line ends with clean teardown",
+        "a reported live run with a sanitized transcript",
+        "a README example section with the run command"
+      ],
+      "commit": "feat: add the stdio REPL demo"
     },
     {
       "id": "P9",
