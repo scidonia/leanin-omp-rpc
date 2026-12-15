@@ -52,6 +52,9 @@ live run exposed one genuine defect in the just-landed substrate — omp's defer
 `session_settled` twin can close a brand-new stretch across a re-arming submit — and the
 user authorized the repair item P13 on the P11 surface; P12's live-run and README evidence
 resume once P13 lands, so the demo never advertises a driver that reports a false settle.
+After P13, the conductor bumps the leanin pin to v0.17.0 (its acceptance delta; the scoped
+spawn from leanin#171 shipped there, with our used surface unchanged) and P14 adopts the
+scoped bracket, deleting the caller-side reaping scaffolding the bracket subsumes.
 
 ## Items
 
@@ -488,6 +491,22 @@ no further than the values it builds arguments from.
         "no regression: CV1–CV26 and the full gate green after the fix"
       ],
       "commit": "fix: keep the deferred settlement twin from closing a re-armed stretch"
+    },
+    {
+      "id": "P14",
+      "title": "Scoped spawn adoption",
+      "outcome": "The transport's child lifecycle uses leanin v0.17.0's scoped spawn bracket (`Process.withSpawn`/`withSpawnPinned`, contracts SS1–SS4), so kill-and-await on every exit path is guaranteed by leanin rather than hand-verified by the caller: the P9-era caller-side reap scaffolding the bracket subsumes (terminate bookkeeping and typed kill/wait plumbing whose only job was that guarantee) is removed, while the Session hook surface and every TX contract hold unchanged. The conductor bumps the pin to v0.17.0 as its acceptance delta first (our used surface — spawn, kill, wait, stdin, stdout — is unchanged between v0.15.0 and v0.17.0; everything else in the release is additive), and this item adopts the bracket on the bumped pin.",
+      "dependsOn": ["P13"],
+      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p14-scoped-spawn",
+      "evidence": [
+        "tests/transport/run.sh: TX1–TX11 green on the adopted bracket, including the live TX9 handshake and the TX10 teardown-stress semantics (no release without a completed reap — now guaranteed by the bracket, still asserted by the check)",
+        "the transport contract record states which caller-side reaping scaffolding the bracket subsumes and what remains caller-owned",
+        "the full gate green after the adoption"
+      ],
+      "commit": "refactor: adopt the scoped spawn bracket for transport children"
     },
     {
       "id": "P9",
