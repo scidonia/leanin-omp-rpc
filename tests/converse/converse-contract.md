@@ -120,9 +120,9 @@ base are run records, not recorded here.
 
 ## Decision record — teardown and stretch-failure bookkeeping (shared by CV17–CV22)
 
-- **Settlement ruling (observed basis):** the live-omp smoke recorded as run-journal
-  entry J008 (omp v19.6.1, a reported run with no model call) shows that with a
-  follow-up queued mid-run, omp emits exactly one settlement pair — `prompt_result`
+- **Settlement ruling (observed basis):** a reported live-omp capture (omp v19.6.1, no
+  model call) shows that with a follow-up queued mid-run, omp emits exactly one
+  settlement pair — `prompt_result`
   with `sessionSettled: true` for the original prompt id, then `session_settled` —
   after the queued follow-up drains inside the same agent cycle; the follow-up receives
   only its response ack, no `prompt_result` of its own. Ruling: the stretch closing at
@@ -231,12 +231,13 @@ base are run records, not recorded here.
   leave the outstanding-opener bookkeeping untouched: an abort is not an opener failure,
   and the opener's terminal `prompt_result` is settlement-capable. Basis: the engine
   settles only on `session_settled` or a `prompt_result` with `sessionSettled := true`
-  (its own pinned rules, EN9–EN10 — no abort-specific engine rule to fork), the live-omp
-  capture (run-journal entry J008, omp v19.6.1) shows omp defers settlement until queued
+  (its own pinned rules, EN9–EN10 — no abort-specific engine rule to fork), a reported
+  live-omp capture (omp v19.6.1, no model call) shows omp defers settlement until queued
   work drains, and the stretch principle — it tracks work that can still produce
   settlement.
 - **Reachability: `red` for each of CV23–CV26, produced by a named staged cut.** The
-  pinned behavior exists at the nominated base — this slice changed documentation, not
+  pinned behavior exists at the nominated base — the change this record accompanies is
+  documentation, not
   logic — so these scenarios pin it for the first time, and a verbatim base run passes.
   Pass alone is not accepted: the red is produced by disabling the pinned behavior in
   the isolated copy, per scenario. Base observation at revision `9377e38` (the revision
@@ -275,7 +276,8 @@ base are run records, not recorded here.
   child is gone, and closing automatically would decide policy; the caller inspects the
   typed state and starts from a fresh state over a new child.
 - **Repository paths:** subject `OmpRpc/Converse.lean` (the module documentation of the
-  abort ruling; no logic change in this slice); check source, record, fixtures, runner,
+  abort ruling; the production change is documentation only); check source, record,
+  fixtures, runner,
   and package files as the first record section lists; twelve fixtures added (38 total).
 - **Focused command (runs CV1–CV26 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
