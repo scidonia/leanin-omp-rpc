@@ -535,6 +535,111 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Focused command:** `nix develop "path:$PWD" -c tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
 
+### TX12 — cap-exceeded read surfaces as a typed outcome
+
+- **Actor:** a check caller invoking `runSession` from `transport_check`.
+- **Boundary:** the public top-level runner
+  `OmpRpcTransport.LeanIn.Child.runSession`; the returned
+  `Except SessionError SessionDriverState` is the observable.
+- **Given:** `SpawnOptions` with `program := <fake-child path>` and
+  `extraArgs := [<fixtures/fake_lifecycle.jsonl>, "--oversize"]`; `SessionRunConfig` with
+  prompt message `"hello"` and `shutdownDeadlineMs := 10000`. Fake-child `--oversize`
+  behavior: the first stdout output is one 2097152-byte `a` line, newline-terminated,
+  flushed; then default behavior (ready frame immediate, one scripted frame per stdin
+  line, exit 0 at stdin EOF); loud exit-2 refusals when combined with `--hold`,
+  `--drain-eof`, or `--close-stdin` (the refusal routes themselves unpinned, fake-child
+  loud-error precedent).
+- **When:** `runSession options config`.
+- **Then:** `.error (.readFailed detail)` where `detail` contains the subject module's own
+  marker `exceeded the read cap` with a nonempty remainder — the constructor bound
+  exactly, the detail bound by the subject-produced marker substring (the same binding
+  precedent as the spawn details). Additionally, check-side assertions: the precondition
+  `readLineCap < 2097152` holds (bound to the wire's default frame limit, which the
+  transport cap mirrors, so a future cap raise cannot vacate the scenario silently), and
+  the result is not `.shutdownDeadlineExpired`.
+- **Why:** pins that a stdout line exceeding the read cap surfaces through `runSession` as
+  a typed read failure carrying the cap marker, not as a recoverable parse error that the
+  session absorbs before settling.
+- **Reachability: `red`.** Base observation at revision `74bdfa7`: the read path has no
+  cap anywhere — `LineBuffer.feed` is unbounded (states no size limit; `readChunkSize :=
+  4096` is a chunk size, not a line budget). The same drive at base: the 2 MiB line is
+  assembled as one line, `decodeFrame` fails under the default frame limit (1048576,
+  `OmpRpc/Engine.lean:86` via `OmpRpc/Wire.lean:29`), `handshakeLoop` accumulates the
+  recoverable `frameTooLarge` parse error and continues (`OmpRpc/Session.lean:632-635`),
+  the session settles, and `runSession` returns `.ok finalState` with nonempty
+  `parseErrors` — deterministic and terminating. **Expected failure:** the observed `.ok`
+  where the scenario's own `Then` asserts `.error (.readFailed detail)` with the cap
+  marker. The scenario is added after the read path it pins, and the base fake child has
+  no `--oversize`, so the red is observed against `74bdfa7` in an isolated `git archive`
+  copy carrying the test harness (`FakeChild.lean` with `--oversize` and the
+  `TransportCheck.lean` TX12 section plus its dispatch entry) while production
+  `Child.lean` and `LineBuffer.lean` stay at base. No cut is constructed; no timeout is
+  used as a red.
+- **Mock shape:** the fake child is the only child spawned; hand-written sanitized
+  fixtures; the real live clock (budget 10000); no network, no model call. The oversize
+  size is fixed at 2097152 and independent of the transport cap.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean` (read path only;
+  write/terminate/spawn untouched); check source `tests/transport/TransportCheck.lean`
+  (TX12 appended after TX11); record `tests/transport/transport-contract.md` (TX12 record
+  section appended); fake child `tests/transport/FakeChild.lean` (`--oversize`); fixture:
+  none new (`fake_lifecycle.jsonl` reused).
+- **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
+  worktree root; exits nonzero on any mismatch.
+
+### TX13 — EOF-remainder policy pinned at the hook boundary
+
+- **Actor:** a check caller driving the `makeHooks` hook record directly from
+  `transport_check` — the same boundary action TX8/TX10 use.
+- **Boundary:** the public `SessionHooks` record over the fake child; each hook's
+  `Except`/`SessionRead` result is the observable.
+- **Given:** options with fixture `fake_tail.jsonl` (byte-identical copy of
+  `fake_drain.jsonl`: ready, negotiate response id `"1"`, settled prompt_result id `"2"`)
+  and `extraArgs := [<fixture path>, "--tail-no-newline"]`; armed budgets 5000.
+  Fake-child `--tail-no-newline` behavior: at stdin EOF, emit every remaining scripted
+  frame except the last normally (with newline), emit the last WITHOUT its trailing
+  newline, then exit 0; loud exit-2 exclusion refusals against `--hold`, `--drain-eof`,
+  and `--close-stdin` (unpinned, loud-error precedent).
+- **When / Then (in order, TX8-style):**
+  1. `hooks.spawn` → `.ok ()`;
+  2. `hooks.readLine none` → `.ok (.line <ready bytes>)`;
+  3. `hooks.write (utf8 "trigger\n")` → `.ok ()` — the child emits the negotiate
+     response;
+  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)`;
+  5. `hooks.closeStdin` → `()` — at stdin EOF the child emits its last remaining frame
+     (the prompt_result) without its trailing newline and exits 0;
+  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)` — the
+     unterminated tail delivered as ONE final line at EOF: the policy under test, and the
+     only route that can deliver those bytes after closeStdin;
+  7. `hooks.readLine (some 5000)` → `.ok .eof`;
+  8. `hooks.terminate` → captured `.ok ()`.
+  Frames are bound by decoding the fixture lines with `decodeFrame` and comparing decoded
+  `Frame` values; step 6's line is additionally byte-compared against the fixture's third
+  line. The sequence is wrapped so a loop-release guard refusal records as TX13's own
+  assertion failure rather than an uncaught crash (TX8/TX10 precedent).
+- **Why:** pins the lenient EOF-remainder policy at the hook boundary — a final frame
+  emitted without its trailing newline is delivered as one final line before the next
+  read reports eof — so the outcome holds across the read-path swap.
+- **Reachability: green-at-base regression guard — NOT a red, NOT a `new surface`.**
+  Base observation at `74bdfa7`: the boundary already exists under the old name —
+  `assembleLine`'s `LineBuffer.drain` route delivers a nonempty EOF remainder as one
+  final line before the next read reports eof (pinned at the pure surface by TX3's drain
+  cases). **Expected result at base: the scenario PASSES.** The base pass is recorded as
+  guard evidence, explicitly not a red claim and not re-labelled; its value is holding
+  green across the swap (an existing outcome migrating boundaries). No cut is
+  constructed.
+- **Mock shape:** the existing `fake_child` plus the new `--tail-no-newline` flag;
+  `fake_tail.jsonl` hand-written; the real live clock (budgets 5000); no network, no
+  model call.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean` (read path); check source
+  `tests/transport/TransportCheck.lean` (TX13 appended after TX12); record
+  `tests/transport/transport-contract.md` (TX13 record section appended); fake child
+  `tests/transport/FakeChild.lean`; fixture
+  `tests/transport/fixtures/fake_tail.jsonl`.
+- **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
+  worktree root; exits nonzero on any mismatch.
+
 ## Scoped spawn bracket subsumption
 
 The child lifecycle is owned by leanin's scoped spawn bracket

@@ -9,9 +9,9 @@ It speaks JSONL on stdin/stdout and uses no clock, network, or model.
 ## Arguments and fixture contract
 
 The fixture path is the first argument that does not start with `-`, skipping the rendered
-`--mode rpc` flag and its value as a pair; every other argument is ignored. Two flags
-select the end-of-file behavior, and one selects a deterministic mid-session write failure
-for the transport checks:
+`--mode rpc` flag and its value as a pair; every other argument is ignored. Flags select
+the end-of-file behavior, an oversized first line, and a deterministic mid-session write
+failure for the transport checks:
 
 - default (no mode flag): each line of the fixture file, with its trailing newline
   excluded, is one frame's exact bytes. The first scripted frame is written to stdout
@@ -26,13 +26,21 @@ for the transport checks:
 - `--drain-eof`: the same serving behavior until stdin reaches end of file; then every
   remaining scripted frame is written to stdout in order (each with its trailing newline
   and flushed) and the process exits 0.
+- `--tail-no-newline`: the same serving behavior until stdin reaches end of file; then every
+  remaining scripted frame except the last is written to stdout in order (each with its
+  trailing newline and flushed), the last remaining frame is written without its trailing
+  newline and flushed, and the process exits 0.
+- `--oversize`: the same serving behavior as the default, but the very first stdout output is
+  one deterministic oversized line — 2097152 `'a'` bytes with a trailing newline, flushed —
+  before the first scripted frame and the rest of the serving behavior.
 - `--close-stdin`: close the child's own stdin read end, then emit the first scripted frame
   immediately, then block forever with no further stdout writes and no exit — a deterministic
   mid-session write failure for the transport checks.
 
 Errors are loud and exit nonzero: a missing fixture path argument, an unreadable fixture, an
 empty fixture (no first frame to emit), both `--hold` and `--drain-eof` together, combining
-`--close-stdin` with `--hold` or `--drain-eof`, a failed close of the stdin read end, or a
+`--close-stdin` with `--hold` or `--drain-eof`, combining `--oversize` or `--tail-no-newline`
+with `--hold`, `--drain-eof`, or `--close-stdin`, a failed close of the stdin read end, or a
 stdin line arriving after the script has no frame left all report to stderr and exit nonzero.
 -/
 
@@ -44,6 +52,9 @@ private inductive EofMode where
   | hold
   /-- Write every remaining scripted frame, then exit 0. -/
   | drainEof
+  /-- Write every remaining scripted frame except the last normally, then the last without a
+  trailing newline, then exit 0. -/
+  | tailNoNewline
   deriving BEq
 
 /-- The parsed command-line configuration. -/
@@ -52,6 +63,11 @@ private structure Options where
   hold : Bool := false
   drainEof : Bool := false
   closeStdin : Bool := false
+  oversize : Bool := false
+  tailNoNewline : Bool := false
+
+/-- The oversized line's payload length in bytes (2 MiB of `'a'`). -/
+private def oversizeLineBytes : Nat := 2097152
 
 /-- Split fixture text into frame lines, dropping only the empty segment produced by a
 single trailing newline. -/
@@ -65,6 +81,17 @@ private def fixtureLines (text : String) : List String :=
 private def emitFrame (stdout : IO.FS.Stream) (frame : String) : IO Unit := do
   stdout.putStr (frame ++ "\n")
   stdout.flush
+
+/-- Emit every remaining scripted frame except the last with its trailing newline and flush
+after each write, then emit the last frame without its trailing newline and flush. -/
+private partial def emitTail (stdout : IO.FS.Stream) : List String → IO Unit
+  | [] => pure ()
+  | [last] => do
+      stdout.putStr last
+      stdout.flush
+  | frame :: rest => do
+      emitFrame stdout frame
+      emitTail stdout rest
 
 /-- Sleep forever, keeping the process alive without busy spinning until it is killed. -/
 private partial def blockForever : IO Unit := do
@@ -86,6 +113,8 @@ private partial def parseArgs (args : List String) (opts : Options) :
   | "--hold" :: rest => parseArgs rest { opts with hold := true }
   | "--drain-eof" :: rest => parseArgs rest { opts with drainEof := true }
   | "--close-stdin" :: rest => parseArgs rest { opts with closeStdin := true }
+  | "--oversize" :: rest => parseArgs rest { opts with oversize := true }
+  | "--tail-no-newline" :: rest => parseArgs rest { opts with tailNoNewline := true }
   | "--mode" :: value :: rest =>
       if value.startsWith "-" then parseArgs (value :: rest) opts
       else parseArgs rest opts
@@ -108,6 +137,7 @@ private partial def serve (stdin stdout : IO.FS.Stream) (mode : EofMode) :
         | .normal => pure ()
         | .hold => blockForever
         | .drainEof => pure ()
+        | .tailNoNewline => pure ()
       else
         throw (IO.userError
           "fake_child: stdin delivered a line with no scripted frame remaining")
@@ -121,6 +151,7 @@ private partial def serve (stdin stdout : IO.FS.Stream) (mode : EofMode) :
             emitFrame stdout frame
             for remaining in rest do
               emitFrame stdout remaining
+        | .tailNoNewline => emitTail stdout (frame :: rest)
       else do
         emitFrame stdout frame
         serve stdin stdout mode rest
@@ -142,10 +173,19 @@ def main (args : List String) : IO UInt32 := do
           else if opts.closeStdin && (opts.hold || opts.drainEof) then do
             IO.eprintln "fake_child: --close-stdin cannot be combined with --hold or --drain-eof"
             pure 2
+          else if opts.oversize && (opts.hold || opts.drainEof || opts.closeStdin) then do
+            IO.eprintln
+              "fake_child: --oversize cannot be combined with --hold, --drain-eof, or --close-stdin"
+            pure 2
+          else if opts.tailNoNewline && (opts.hold || opts.drainEof || opts.closeStdin) then do
+            IO.eprintln
+              "fake_child: --tail-no-newline cannot be combined with --hold, --drain-eof, or --close-stdin"
+            pure 2
           else do
             let mode : EofMode :=
               if opts.hold then .hold
               else if opts.drainEof then .drainEof
+              else if opts.tailNoNewline then .tailNoNewline
               else .normal
             let text ← IO.FS.readFile path
             match fixtureLines text with
@@ -163,6 +203,8 @@ def main (args : List String) : IO UInt32 := do
                     IO.eprintln "fake_child: failed to close its own stdin read end"
                     pure 2
                 else do
+                  if opts.oversize then
+                    emitFrame stdout (String.mk (List.replicate oversizeLineBytes 'a'))
                   emitFrame stdout first
                   let stdin ← IO.getStdin
                   serve stdin stdout mode rest

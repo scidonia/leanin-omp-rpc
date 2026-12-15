@@ -575,6 +575,123 @@ private def runTX11 (fakeChild : String) : IO Nat := do
             "runSession returned a typed result" ]
   report "TX11" assertions
 
+private def runTX12 (fakeChild : String) : IO Nat := do
+  let capPrecondition : Assertion :=
+    checkBool "read-cap precondition: the wire default frame limit is below the oversize line"
+      (defaultMaxFrameBytes < 2097152)
+      s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes=2097152"
+  let options : SpawnOptions :=
+    { program := fakeChild,
+      extraArgs := [fixturePath "fake_lifecycle.jsonl", "--oversize"] }
+  let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
+    try
+      pure (.ok (← runSession options (sessionConfig 10000)))
+    catch e =>
+      pure (.error e)
+  let assertions : List Assertion :=
+    match outcome with
+    | .error err =>
+        [ capPrecondition,
+          checkBool "runSession returns typed readFailed with cap marker" false
+            s!"outer IO error: {err}",
+          checkBool "result is not shutdownDeadlineExpired" false
+            s!"outer IO error: {err}" ]
+    | .ok result =>
+        [ capPrecondition,
+          match result with
+          | .error (.readFailed detail) =>
+              let marker := "exceeded the read cap"
+              let markerOk :=
+                match detail.splitOn marker with
+                | _ :: remainder :: _ => remainder != ""
+                | _ => false
+              checkBool "runSession returns typed readFailed with cap marker" markerOk
+                s!"detail={reprStr detail}"
+          | other =>
+              checkBool "runSession returns typed readFailed with cap marker" false
+                s!"got {resultStr other}",
+          checkBool "result is not shutdownDeadlineExpired"
+            (match result with
+             | .error .shutdownDeadlineExpired => false
+             | _ => true)
+            s!"got {resultStr result}" ]
+  report "TX12" assertions
+
+private structure TailSequenceResults where
+  spawn : Except String Unit
+  readReady : Except String SessionRead
+  writeTrigger : Except String Unit
+  readNegotiate : Except String SessionRead
+  readTail : Except String SessionRead
+  readEof : Except String SessionRead
+  terminate : Except IO.Error Unit
+
+private def tailSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+    LeanIn.Task.EAsync IO.Error TailSequenceResults := do
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readTail ← hooks.readLine (some 5000)
+  let readEof ← hooks.readLine (some 5000)
+  let terminate ← captureEAsyncError hooks.terminate
+  pure
+    { spawn := spawn
+      readReady := readReady
+      writeTrigger := writeTrigger
+      readNegotiate := readNegotiate
+      readTail := readTail
+      readEof := readEof
+      terminate := terminate }
+
+private def runTX13 (fakeChild : String) : IO Nat := do
+  let lines ← readFixtureLines "fake_tail.jsonl"
+  match lines with
+  | readyLine :: negotiateLine :: promptLine :: [] =>
+      let promptBytes := utf8 promptLine
+      let readyFrame ← decodeFixtureFrame "fake_tail ready frame" readyLine
+      let negotiateFrame ← decodeFixtureFrame "fake_tail negotiate response" negotiateLine
+      let promptFrame ← decodeFixtureFrame "fake_tail prompt result" promptLine
+      let options : SpawnOptions :=
+        { program := fakeChild,
+          extraArgs := [fixturePath "fake_tail.jsonl", "--tail-no-newline"] }
+      let sequence ←
+        try
+          let hooks ← makeHooks options
+          runHooksAsync (tailSequence hooks)
+        catch e =>
+          pure (.error e)
+      let assertions : List Assertion :=
+        match sequence with
+        | .error err =>
+            [ checkBool "hook sequence completed" false s!"outer IO error: {err}" ]
+        | .ok r =>
+            [ checkUnitOk "spawn succeeds" r.spawn,
+              checkReadLineFrameEq "readLine none returns ready frame"
+                r.readReady readyFrame,
+              checkUnitOk "write trigger succeeds" r.writeTrigger,
+              checkReadLineFrameEq "armed readLine returns negotiate response frame"
+                r.readNegotiate negotiateFrame,
+              checkReadLineFrameEq
+                "post-close armed read delivers the unterminated tail as one final line"
+                r.readTail promptFrame,
+              match r.readTail with
+              | .ok (.line bytes) =>
+                  checkEq "post-close tail line bytes equal the fixture's third line"
+                    bytes promptBytes bytesStr
+              | other =>
+                  checkBool "post-close tail line bytes equal the fixture's third line"
+                    false s!"actual={readResultStr other}",
+              checkReadEq "read after the final tail line reaches eof" r.readEof (.ok .eof),
+              checkIoUnitOk "terminate completes without error after child self-exit"
+                r.terminate ]
+      report "TX13" assertions
+  | _ =>
+      report "TX13"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
 private structure LiveResults where
   spawn : Except String Unit
   ready : Except String (Frame × Nat × List String)
@@ -937,6 +1054,8 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
       failures := failures + (← runTX8 fakeChild)
       failures := failures + (← runTX10 fakeChild)
       failures := failures + (← runTX11 fakeChild)
+      failures := failures + (← runTX12 fakeChild)
+      failures := failures + (← runTX13 fakeChild)
       failures := failures + (← runTX9 ompPath)
       if failures == 0 then
         IO.println "transport checks: all passed"
