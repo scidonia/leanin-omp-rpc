@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import OmpRpc.Message
 
 /-!
 # Tier-1 protocol values
@@ -12,9 +13,9 @@ The schema's `string` maps to `String`, `boolean` to `Bool`, `number` to `Float`
 `number.integer` to `Int`, and arrays to `List`. Fields marked optional (`?`) are
 `Option`; fields with an absent-as default (`absentAs2`) carry the default value's type,
 with the codec supplying the missing-field default on decode and omitting a field equal
-to that default on encode. Conversation content (`agent_end`'s messages, `turn_end`'s
-message and tool results) and responses outside the tier-1 command set stay raw
-`Lean.Json`.
+to that default on encode. Conversation content values live in `OmpRpc.Message`, which
+this module imports for the attachment shapes tier-1 commands carry; responses outside
+the tier-1 command set stay raw `Lean.Json`.
 -/
 
 /-! ## Modes and state enums -/
@@ -228,37 +229,6 @@ structure ModelPickerResult where
   rows : List ModelPickerRow
   recent : Int
   total : Int
-  deriving BEq, Inhabited
-
-/-! ## Message attachment types -/
-
-/-- Display detail of an inline image (`messageDefs2`). -/
-inductive ImageDetail where
-  | auto
-  | low
-  | high
-  | original
-  deriving BEq, DecidableEq, Inhabited
-
-/-- Inline image, also the shape hosts send with prompts (`messageDefs2`). The wire
-discriminant is `type: "image"`. -/
-structure ImageContent where
-  data : String
-  mimeType : String
-  detail : Option ImageDetail
-  url : Option String
-  providerFile : Option Lean.Json
-  deriving BEq, Inhabited
-
-/-- Inline audio attachment carried in user or tool-result messages
-(`messageDefs2`). The wire discriminant is `type: "audio"`. -/
-structure AudioContent where
-  data : String
-  mimeType : String
-  format : Option String
-  sampleRate : Option Float
-  durationSeconds : Option Float
-  sourcePath : Option String
   deriving BEq, Inhabited
 
 /-! ## Session state types -/

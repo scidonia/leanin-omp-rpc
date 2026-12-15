@@ -1,3 +1,4 @@
+import OmpRpc.Message
 import OmpRpc.Value
 import OmpRpc.Wire
 
