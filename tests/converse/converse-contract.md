@@ -10,9 +10,10 @@ hook-action logs the entry points return. `tests/converse/run.sh` builds the lib
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries four record sections — the pure submission/correlation core (CV1–CV10), the
+carries five record sections — the pure submission/correlation core (CV1–CV10), the
 hook-driven driver (CV11–CV16), teardown with stretch-failure bookkeeping (CV17–CV22),
-and abort and cancellation semantics (CV23–CV26). The scenarios CV1–CV26 and fixtures
+abort and cancellation semantics (CV23–CV26), and cross-submit settlement (CV27). The
+scenarios CV1–CV27 and fixtures
 below are the pinned contract surface; the observed red and green results against each
 base are run records, not recorded here.
 
@@ -46,7 +47,7 @@ base are run records, not recorded here.
   near-miss (same id, wrong command; same command, wrong id) fails.
 - **Repository paths:** subject `OmpRpc/Converse.lean` and the one `OmpRpc.lean` facade
   line; check source `tests/converse/ConverseCheck.lean`; scenario record
-  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (38
+  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (39
   hand-written sanitized JSONL files); runner `tests/converse/run.sh`; package files
   `tests/converse/lakefile.lean`, `tests/converse/lean-toolchain`,
   `tests/converse/lake-manifest.json`.
@@ -282,6 +283,54 @@ base are run records, not recorded here.
 - **Focused command (runs CV1–CV26 in one suite):** `nix develop "path:$PWD" -c
   bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
 
+## Decision record — cross-submit settlement (CV27)
+
+- **Ruling (what the fix implements):** a bare `session_settled` frame produces no
+  outcome while any prompt is still `awaitingResult` in `engine.pendingPrompts` — the
+  awaiting-gate. The frame is the deferred echo of a settlement already observed, and
+  the re-armed stretch closes only on its own opener's terminal outcome. Once no prompt
+  is awaiting, a bare `session_settled` settles as before (CV26's deferred shape stays
+  green because its opener has already completed when its bare frame arrives); the
+  correlated `prompt_result` settle path is untouched (CV14's second settle). The gate
+  is silent: no new `EngineOutcome`, `ConverseEvent`, or `ConverseError` constructor is
+  added, matching the engine's existing already-settled path.
+- **Reachability: `red`.** Base observation at revision
+  `5a3e1975dae0a05dfb4ca59d35a127f2ebd1370e` (the item base, clean HEAD): the boundary
+  exists under this name — `Converse.send`/`Converse.pump` step bare `session_settled`
+  frames, the re-arm at `OmpRpc/Converse.lean:384` clears `engine.settled`, the bare
+  settle re-fires at `OmpRpc/Engine.lean:267-274`/`:362`, and `foldOutcome` closes the
+  open stretch at `OmpRpc/Converse.lean:516-524`. The pinned contracts cover the twin
+  only before any next submit; the cross-submit ordering is unpinned there.
+  Affirmative control in the same suite: CV26 is green at that revision — the same
+  fixture frame driven by the same harness closes a first-settlement stretch — showing
+  the detector reaches the boundary. Expected failure: the twin-stage assertions —
+  events `[]`, `stretchOpen` true, `settledCount` still 1 — fail at the base, where the
+  twin pump returns exactly `[.settled]`, closes the stretch (`stretchOpen` false,
+  openers `[]`, `engine.settled` true), and `settledCount` reaches 2 with prompt 3
+  unstarted. The red is reconstructed with
+  `git archive 5a3e1975dae0a05dfb4ca59d35a127f2ebd1370e | tar -x -C <fresh temporary
+  directory outside the repository>`; the scenario's assertions are base-compatible and
+  run verbatim there. Deterministic: pure entry points over scripted frames, no clock
+  or thread.
+- **Mock shape:** unchanged from the teardown and abort records — scripted pure monad
+  over a queue of scripted hook results and a recorded action log; closeStdin and
+  terminate scripted and counted; exhausted script is a loud setup failure. No real
+  child, network, model, clock, or callback.
+- **Relational assertions:** as the prior records — exact event lists binding
+  correlation id, command name, and full frame; the twin stage asserts the exact empty
+  event list beside `stretchOpen`, `stretchOpeners`, `engine.settled`,
+  `engine.pendingPrompts == [("2", .completed), ("3", .awaitingResult)]` (binding the
+  gate's operand to its table), and `settledCount`; the re-armed settlement asserts its
+  exact `[.promptCompleted "3" (.result true .completed none), .settled]` beside the
+  session-wide counted exactly-once predicates; the final teardown asserts the exact
+  action log with closeStdin and terminate exactly once.
+- **Repository paths:** subject `OmpRpc/Engine.lean` (the awaiting-gate at the
+  bare-frame intake site and docstrings) and `OmpRpc/Converse.lean` (docstrings only);
+  check source, record, fixtures, runner, and package files as the first record section
+  lists; one fixture added (39 total).
+- **Focused command (runs CV1–CV27 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+
 ## Fixtures (exact bytes)
 
 - `command_set_label_1.jsonl`:
@@ -315,6 +364,8 @@ base are run records, not recorded here.
   `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
 - `response_prompt_ack_2.jsonl`:
   `{"id":"2","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `response_prompt_ack_3.jsonl`:
+  `{"id":"3","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
 - `response_steer_3.jsonl`: `{"id":"3","type":"response","command":"steer","success":true}`
 - `response_follow_up_3.jsonl`:
   `{"id":"3","type":"response","command":"follow_up","success":true}`
@@ -853,3 +904,30 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** settlement, not the abort, closes the stretch — with settlement deferred the
   stretch stays open across the prompt's terminal result, and the deferred
   `session_settled` closes it.
+
+### CV27 — Deferred settlement twin does not close a re-armed stretch
+
+- **Actor / boundary:** as CV23, driving send, pump, and teardown across a settled
+  prompt followed by a re-armed second prompt.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  pump → `prompt_result_settled_2` (first settlement observed, stretch closes); send
+  `.prompt` (id 3, the re-arm); pump → `session_settled` (the bare twin, before prompt
+  3's ack); pump → `response_prompt_ack_3`; pump → `prompt_result_settled_3`; teardown
+  with budget 5000 over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the first stretch settles once with
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes; the
+  second prompt re-arms the stretch (`stretchOpen` true, `engine.settled` false,
+  `stretchOpeners == ["3"]`, `engine.pendingPrompts == [("2", .completed),
+  ("3", .awaitingResult)]`); the twin pump produces exactly `[]` (no `.settled` event)
+  and leaves the stretch open and unsettled with `stretchOpeners == ["3"]`,
+  `engine.pendingPrompts == [("2", .completed), ("3", .awaitingResult)]`, and
+  `settledCount == 1`; the prompt ack completes exactly once and leaves that state
+  intact; the second settlement produces exactly
+  `[.promptCompleted "3" (.result true .completed none), .settled]` and closes the
+  stretch; counted once each: both prompt acks, both prompt completions, two settles;
+  teardown succeeds (`tornDown`, one closeStdin, one terminate) with the exact action
+  log.
+- **Why:** after a settlement is observed, a re-armed stretch ignores the deferred bare
+  `session_settled` twin: the new stretch closes only on its own opener's terminal
+  outcome, and no settled event is reported for a prompt omp has not started.

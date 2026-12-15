@@ -25,13 +25,17 @@ completes it locally, otherwise its matching `prompt_result` completes it. A fai
 `prompt` response means the prompt was not accepted and drops the pending entry.
 
 The intake also reduces the event stream to yield-versus-settled transitions: a
-yielding `agent_end` (`yielded := some true`) yields control, and a `session_settled`
-frame or a `prompt_result` with `sessionSettled := true` settles the session. The
-settled transition is sticky and emitted exactly once; events carrying neither marker
-produce no transition. Streaming message frames reduce through the pure
-`AssistantMessageAccumulator` from `OmpRpc.Message`: `message_start` records an
-assistant message, `message_update` applies its typed `AssistantMessageEvent` keyed by
-optional `messageId`, and `message_end` emits `messageDelivered` carrying the frame's
+yielding `agent_end` (`yielded := some true`) yields control, and a `prompt_result`
+with `sessionSettled := true` settles the session. A bare `session_settled` frame
+settles the session only while no prompt in `pendingPrompts` is still `awaitingResult`:
+a bare frame received while a prompt awaits its terminal result cannot be that prompt's
+settlement and is the deferred twin of an earlier settlement, so it is swallowed with
+no outcome and the state unchanged. The settled transition is sticky and emitted
+exactly once; events carrying neither marker produce no transition. Streaming message
+frames reduce through the pure `AssistantMessageAccumulator` from `OmpRpc.Message`:
+`message_start` records an assistant message, `message_update` applies its typed
+`AssistantMessageEvent` keyed by optional `messageId`, and `message_end` emits
+`messageDelivered` carrying the frame's
 delivered message and drops the in-flight assembly. When the end frame's message differs
 from the assembled assistant message beyond the end-only completion metadata omp stamps
 only at completion (`completedAt`, excluded from both sides by
@@ -142,8 +146,11 @@ inductive EngineOutcome where
   | uncorrelatedFrame (frame : Frame)
   /-- The session yielded control: an `agent_end` event carried `yielded := some true`. -/
   | yielded
-  /-- The session settled: the first `session_settled` frame or `prompt_result` with
-  `sessionSettled := true`. Emitted at most once per state. -/
+  /-- The session settled: the first `prompt_result` with `sessionSettled := true` or
+  bare `session_settled` frame. A bare frame emits this only when no prompt is still
+  `awaitingResult`; while a prompt awaits its terminal result the frame is the deferred
+  twin of an earlier settlement and produces no outcome. Emitted at most once per
+  state. -/
   | settled
   /-- A `message_end` frame delivered its message while an in-flight assembly existed
   for its `messageId`. `message` is the frame's delivered message. -/
@@ -213,6 +220,10 @@ private def removePrompt (id : String) (entries : List (String × PromptProgress
 
 private def uncorrelated (state : EngineState) (frame : Frame) : EngineStep :=
   { outcomes := [.uncorrelatedFrame frame], replies := [], state := state }
+
+/-- Whether any prompt in the pending-prompt table still awaits its terminal result. -/
+private def anyAwaitingPrompt (entries : List (String × PromptProgress)) : Bool :=
+  entries.any fun entry => entry.2 == .awaitingResult
 
 /-- Decide protocol negotiation from a `ready` frame's advertised versions and record
 its limits and bash capability.
@@ -359,7 +370,13 @@ private def handleFrame (state : EngineState) (frame : Frame) :
   | .prompt_result id agentInvoked status error sessionSettled =>
       let stepped := handlePromptResult state frame id agentInvoked status error
       .ok (if sessionSettled then settle stepped.state stepped.outcomes else stepped)
-  | .session_settled => .ok (settle state [])
+  | .session_settled =>
+      -- A bare settle while any prompt awaits its result is the deferred twin of an
+      -- earlier settlement, not a new settlement.
+      if anyAwaitingPrompt state.pendingPrompts then
+        .ok { outcomes := [], replies := [], state := state }
+      else
+        .ok (settle state [])
   | .agent_end _ _ _ (some true) _ _ _ =>
       .ok { outcomes := [.yielded], replies := [], state := state }
   | .message_start message messageId =>
@@ -404,12 +421,16 @@ the decoded frame is fed through the same step; a chunk or wire refusal returns 
 corresponding typed error. Non-chunk frames while the assembler is idle are handled by
 the engine's frame handlers.
 
-A yielding `agent_end` produces the `yielded` transition. A `session_settled` frame or a
-`prompt_result` with `sessionSettled := true` produces the `settled` transition on the
-first settlement only, sticky in `EngineState.settled`. A `ready` frame advertising
-version 2 produces a `negotiate_protocol` reply and records the negotiation; a `ready`
-frame offering no version 2 is refused as `protocolUnsupported`, and a repeat `ready`
-after negotiation as `duplicateReady`. A `message_start` records an assistant message in
+A yielding `agent_end` produces the `yielded` transition. A `prompt_result` with
+`sessionSettled := true` produces the `settled` transition on the first settlement only,
+sticky in `EngineState.settled`. A bare `session_settled` frame produces the `settled`
+transition only while no prompt in `pendingPrompts` is still `awaitingResult`; while a
+prompt awaits its terminal result the bare frame is the deferred twin of an earlier
+settlement and produces no outcome, leaving the state unchanged. A `ready` frame
+advertising version 2 produces a `negotiate_protocol` reply and records the negotiation;
+a `ready` frame offering no version 2 is refused as `protocolUnsupported`, and a repeat
+`ready` after negotiation as `duplicateReady`. A `message_start` records an assistant
+message in
 `EngineState.messageAssembly`, a `message_update` applies its assistant message event
 keyed by optional `messageId`, and a `message_end` with an in-flight assembly emits
 `messageDelivered` carrying the delivered message, appends `messageMismatch` naming the
