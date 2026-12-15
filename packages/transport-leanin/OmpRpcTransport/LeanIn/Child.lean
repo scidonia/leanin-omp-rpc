@@ -365,13 +365,20 @@ def runSession (options : SpawnOptions) (config : SessionConfig) :
     IO (Except SessionError SessionSummary) := do
   let hooks ← makeHooks options
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
+  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) := do
     match ← captureError (Session.run hooks config) with
     | .ok result => pure result
     | .error ioErr =>
         match ← captureError hooks.terminate with
         | .ok () => throw ioErr
         | .error reapErr => throw reapErr
+  let terminateFinalizer : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => hooks.terminate.step (fun r ctx' =>
+      match r with
+      | .ok () => k () ctx'
+      | .error ioErr => throw ioErr) ctx⟩
+  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionSummary) :=
+    LeanIn.Task.Async.«finally» sessionProg terminateFinalizer
   match ← LeanIn.Runtime.run executor prog with
   | .ok result => pure result
   | .error ioErr => throw ioErr
