@@ -1,0 +1,692 @@
+import OmpRpc.Engine
+import OmpRpc.Session
+import OmpRpc.Value
+import OmpRpc.Wire
+
+/-!
+# Async long-lived session driver core
+
+The pure core of the wide async driving primitives over one long-lived omp session. A
+`ConverseState` wraps the pure `EngineState` with the driver-side submission registry,
+the queued observation events, and stretch/teardown bookkeeping. `Converse.submit` is
+pure and non-blocking: it renders one caller-facing tier-1 command with an
+engine-assigned correlation id and registers its correlation, returning the frame
+immediately. `Converse.step` consumes one decoded incoming frame through `Engine.step`
+and appends typed observation events to the state queue without blocking.
+
+Correlation is id-owned end to end. `Engine.submit` renders `prompt` and `bash` (so the
+prompt table and the bash capability withholding stay in the engine); every other
+caller-facing command is rendered here from its public `Frame` constructor with an id
+from `EngineState.nextId` and registered by appending to `EngineState.pendingCommands`
+(and, for `abort_and_prompt`, the pending-prompt table so its `prompt_result` correlates
+the same way a `prompt`'s does). The engine's `correlatedResponse` outcome stays the
+response path; the driver maps each response onto its submission record in the
+driver-side registry and emits exactly one completion or typed failure event per id.
+A duplicate terminator for an id already finished surfaces as a stale-completion event,
+never a second completion. Uncorrelated frames pass through as an observation. Engine
+yield, settled, and message-streaming outcomes pass through as typed queued events.
+
+The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
+settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
+`abort_and_prompt`) opens a stretch, re-arms the engine's settlement observation
+through the public `EngineState.settled` field, and records its id in
+`stretchOpeners`; a second opener under an open stretch is additional settleable work,
+not a re-arm. The engine's settled event closes the stretch once and clears the
+openers, and steering activity submitted while the stretch is open neither closes nor
+re-arms it. A rejected opener removes its id from `stretchOpeners` without a separate
+event, and the stretch closes when the last outstanding opener's failure leaves none;
+failures of non-opening commands leave the stretch untouched.
+
+Abort and cancellation are reported, not decided: the library ships no driving policy
+for when to abort. An abort command's own response completes that submission once under
+its correlation id and is not a settlement event; it never closes a stretch itself. A
+stretch closes only on the settlement observation — a `prompt_result` with `status`
+aborted and `sessionSettled := true` (as the engine emits `promptCompleted` then
+`settled`), or a following `session_settled` — so an aborted prompt's terminal result
+and any deferred settlement are still observed. An aborted prompt's `prompt_result`
+with `sessionSettled := false` leaves the stretch open until the settlement arrives.
+Aborts leave `stretchOpeners` untouched: an abort is not an opener failure, and the
+opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
+`abort_and_*` family, and `cancel_subagent` submit and complete under the same
+exactly-once correlation, and a cancelled `bash` submission completes once without
+disturbing the session.
+
+Over injected `SessionHooks` the monadic driver spawns the child and walks the
+ready/negotiate handshake once (`Converse.handshake`), submits caller commands
+non-blockingly (`Converse.send`), and admits one incoming line per caller-driven
+`Converse.pump` call. Every incoming line is decoded under the state's advertised frame
+limit and stepped through `Converse.step`; engine replies are written immediately as one
+encoded JSONL line including its trailing newline, recoverable decode failures
+accumulate in `ConverseState.parseErrors`, and engine refusals surface typed.
+
+Teardown is precondition-guarded, never internally polling toward settlement:
+`Converse.teardown` refuses typed while a settlement stretch is open or after teardown
+completed, with no hook call. After the final settle it closes stdin, drains the
+remaining lines to EOF under the caller's armed read budget, terminates the child
+exactly once (also after a fatal drain outcome), and marks the state torn down so every
+further submission is refused typed. The library ships no connector, no workflow, and no
+driving policy.
+-/
+
+/-- Lifecycle of one submission in the driver-side completion registry. -/
+inductive SubmissionState where
+  /-- The command is in flight and still owes its completion. -/
+  | awaiting
+  /-- The command has reached its terminal response; a duplicate terminator for the
+  same id is stale. -/
+  | finished
+  deriving BEq, Inhabited
+
+/-- One entry of the driver-side completion registry: the command name submitted under
+a correlation id and whether it still awaits its terminal response. -/
+structure SubmissionRecord where
+  /-- The wire command name submitted under the correlation id. -/
+  command : String
+  /-- Whether the command is still awaiting its response. -/
+  status : SubmissionState := .awaiting
+  deriving BEq, Inhabited
+
+/-- A typed queued observation produced while submitting commands or stepping incoming
+frames. -/
+inductive ConverseEvent where
+  /-- One command completed successfully, exactly once per correlation id. -/
+  | completed (id : String) (command : String) (response : Frame)
+  /-- One command failed: the correlation id, the command name it was submitted under,
+  and the failure detail carried by the response. -/
+  | failed (command : String) (id : String) (error : Option String) (code : Option String)
+  /-- A duplicate or late terminator for an id already finished; no second completion is
+  emitted. -/
+  | staleCompletion (id : String) (command : String) (frame : Frame)
+  /-- A frame that correlates to no known submission or command. -/
+  | uncorrelatedFrame (frame : Frame)
+  /-- An accepted prompt's terminal completion, carried from the engine. -/
+  | promptCompleted (id : String) (completion : PromptCompletion)
+  /-- A failed prompt response: the prompt was not accepted and owes no completion. -/
+  | promptNotAccepted (id : String) (error : Option String) (code : Option String)
+  /-- The session yielded control. -/
+  | yielded
+  /-- The session settled. -/
+  | settled
+  /-- A streamed message was delivered. -/
+  | messageDelivered (messageId : Option String) (message : AgentMessage)
+  /-- A streamed message's end frame differed from its in-flight assembly beyond the
+  end-only completion metadata. -/
+  | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
+  deriving BEq, Inhabited
+
+/-- A typed refusal from the converse driver surface. -/
+inductive ConverseError where
+  /-- Teardown was requested while a settlement stretch is still open. -/
+  | teardownWithOpenStretch
+  /-- A submission arrived after teardown completed. -/
+  | submissionAfterTeardown
+  /-- A teardown attempt arrived after teardown already completed. -/
+  | teardownAfterTeardown
+  /-- The spawn hook failed to start the child. -/
+  | spawnFailed (detail : String)
+  /-- The write hook failed to write a frame. -/
+  | writeFailed (detail : String)
+  /-- The read hook failed. -/
+  | readFailed (detail : String)
+  /-- A drain read armed with the shutdown deadline reported `timedOut`. -/
+  | shutdownDeadlineExpired
+  /-- The engine refused a frame or a request. -/
+  | engineFailed (error : EngineError)
+  deriving BEq, Repr, Inhabited
+
+/-- One caller-facing tier-1 command request. Every constructor renders to its public
+`Frame` constructor with an engine-assigned correlation id. `negotiate_protocol` is
+excluded: the handshake owns it as an engine reply. -/
+inductive ConverseRequest where
+  /-- Submit a prompt (`prompt`). -/
+  | prompt (params : PromptParams)
+  /-- Steer the running agent (`steer`). -/
+  | steer (params : SteerParams)
+  /-- Queue a follow-up (`follow_up`). -/
+  | follow_up (params : FollowUpParams)
+  /-- Remove a queued message (`remove_queued_message`). -/
+  | remove_queued_message (params : RemoveQueuedMessageParams)
+  /-- Promote a queued message (`promote_queued_message`). -/
+  | promote_queued_message (params : PromoteQueuedMessageParams)
+  /-- Abort the running work (`abort`). -/
+  | abort
+  /-- Abort and submit a new prompt (`abort_and_prompt`). -/
+  | abort_and_prompt (params : AbortAndPromptParams)
+  /-- Abort and restore the queue (`abort_and_restore_queue`). -/
+  | abort_and_restore_queue
+  /-- Abort and deliver the queue (`abort_and_deliver_queue`). -/
+  | abort_and_deliver_queue
+  /-- Resume the session (`resume`). -/
+  | resume
+  /-- Run a shell command (`bash`). -/
+  | bash (params : BashParams)
+  /-- Cancel the running bash command (`abort_bash`). -/
+  | abort_bash
+  /-- Read the session state (`get_state`). -/
+  | get_state
+  /-- Toggle fast mode (`set_fast_mode`). -/
+  | set_fast_mode (params : SetFastModeParams)
+  /-- Toggle slow mode (`set_slow_mode`). -/
+  | set_slow_mode (params : SetSlowModeParams)
+  /-- Set the steering queue mode (`set_steering_mode`). -/
+  | set_steering_mode (params : SetSteeringModeParams)
+  /-- Set the follow-up queue mode (`set_follow_up_mode`). -/
+  | set_follow_up_mode (params : SetFollowUpModeParams)
+  /-- Set the interrupt mode (`set_interrupt_mode`). -/
+  | set_interrupt_mode (params : SetInterruptModeParams)
+  /-- Toggle auto compaction (`set_auto_compaction`). -/
+  | set_auto_compaction (params : SetAutoCompactionParams)
+  /-- Set the cache warming mode (`set_cache_warming`). -/
+  | set_cache_warming (params : SetCacheWarmingParams)
+  /-- Toggle auto retry (`set_auto_retry`). -/
+  | set_auto_retry (params : SetAutoRetryParams)
+  /-- Cancel a pending retry (`abort_retry`). -/
+  | abort_retry
+  /-- Set the thinking level (`set_thinking_level`). -/
+  | set_thinking_level (params : SetThinkingLevelParams)
+  /-- Cycle the thinking level (`cycle_thinking_level`). -/
+  | cycle_thinking_level
+  /-- List the available thinking levels (`get_available_thinking_levels`). -/
+  | get_available_thinking_levels
+  /-- Toggle the ask dialog (`set_ask_dialog`). -/
+  | set_ask_dialog (params : SetAskDialogParams)
+  /-- Start a new session (`new_session`). -/
+  | new_session (params : NewSessionParams)
+  /-- Open a session (`open_session`). -/
+  | open_session (params : OpenSessionParams)
+  /-- Switch to another session (`switch_session`). -/
+  | switch_session (params : SwitchSessionParams)
+  /-- Clear the conversation context (`clear_context`). -/
+  | clear_context
+  /-- Set the session name (`set_session_name`). -/
+  | set_session_name (params : SetSessionNameParams)
+  /-- Query session lease ownership (`get_session_lease`). -/
+  | get_session_lease (params : GetSessionLeaseParams)
+  /-- List subagents (`get_subagents`). -/
+  | get_subagents
+  /-- Steer a subagent (`steer_subagent`). -/
+  | steer_subagent (params : SteerSubagentParams)
+  /-- Cancel a subagent (`cancel_subagent`). -/
+  | cancel_subagent (params : CancelSubagentParams)
+  /-- Read or mutate the session goal (`goal`). -/
+  | goal (params : GoalParams)
+  /-- Set the session todos (`set_todos`). -/
+  | set_todos (params : SetTodosParams)
+  /-- Set a session label (`set_label`). -/
+  | set_label (params : SetLabelParams)
+  /-- Set the event filter (`set_event_filter`). -/
+  | set_event_filter (params : SetEventFilterParams)
+  /-- Set the host tools (`set_host_tools`). -/
+  | set_host_tools (params : SetHostToolsParams)
+  /-- Set the host URI schemes (`set_host_uri_schemes`). -/
+  | set_host_uri_schemes (params : SetHostUriSchemesParams)
+  /-- Set the subagent subscription level (`set_subagent_subscription`). -/
+  | set_subagent_subscription (params : SetSubagentSubscriptionParams)
+  /-- Select the model (`set_model`). -/
+  | set_model (params : SetModelParams)
+  /-- Cycle the model (`cycle_model`). -/
+  | cycle_model
+  /-- List the available models (`get_available_models`). -/
+  | get_available_models
+  /-- Read the model picker rows (`get_model_picker`). -/
+  | get_model_picker (params : GetModelPickerParams)
+  /-- List the available slash commands (`get_available_commands`). -/
+  | get_available_commands
+  /-- Read the session statistics (`get_session_stats`). -/
+  | get_session_stats
+  /-- Read the session messages (`get_messages`). -/
+  | get_messages
+  /-- Read one page of session messages (`get_messages_page`). -/
+  | get_messages_page (params : GetMessagesPageParams)
+  deriving BEq, Inhabited
+
+/-- Pure converse driver state, a plain public data record. -/
+structure ConverseState where
+  /-- The wrapped pure engine state. -/
+  engine : EngineState := EngineState.new
+  /-- Driver-side completion registry: correlation id to the submitted command and its
+  completion lifecycle. -/
+  submissions : List (String × SubmissionRecord) := []
+  /-- Queued observation events in emission order. -/
+  events : List ConverseEvent := []
+  /-- Whether a settlement stretch is currently open. -/
+  stretchOpen : Bool := false
+  /-- The correlation ids of stretch-opening submissions (`prompt`, `abort_and_prompt`)
+  still outstanding in the current stretch: the work that can still produce settlement. -/
+  stretchOpeners : List String := []
+  /-- Whether teardown has completed and further submission is refused. -/
+  tornDown : Bool := false
+  /-- Typed recoverable decode failures observed during intake, in order. -/
+  parseErrors : List WireError := []
+  deriving BEq, Inhabited
+
+/-- A fresh converse state wrapping a fresh engine state with an empty registry, an
+empty event queue, no open stretch, and no teardown recorded. -/
+def ConverseState.new : ConverseState := {}
+
+/-- What one `Converse.step` observed, what replies it wants sent, and the next state. -/
+structure ConverseStep where
+  /-- Typed events emitted by this step, in order. -/
+  events : List ConverseEvent
+  /-- Outgoing frames the engine wants sent in response to this intake. -/
+  replies : List Frame
+  /-- The converse state after the intake, with the events appended to its queue. -/
+  state : ConverseState
+  deriving BEq, Inhabited
+
+/-- One result of a caller-driven `Converse.pump` intake read. -/
+inductive ConversePump where
+  /-- One line was decoded, stepped, and its engine replies written; the typed events
+  and replies this step produced. -/
+  | line (events : List ConverseEvent) (replies : List Frame)
+  /-- One line failed to decode; the error was appended to `parseErrors` and intake
+  continues. -/
+  | parseError (error : WireError)
+  /-- The stream reached end of file. -/
+  | eof
+  deriving BEq, Inhabited
+
+namespace Converse
+
+/-- Render one caller-facing request to its command name and public frame under `id`. -/
+private def renderCommand (id : String) : ConverseRequest → String × Frame
+  | .prompt params => ("prompt", .prompt (some id) params)
+  | .steer params => ("steer", .steer (some id) params)
+  | .follow_up params => ("follow_up", .follow_up (some id) params)
+  | .remove_queued_message params =>
+      ("remove_queued_message", .remove_queued_message (some id) params)
+  | .promote_queued_message params =>
+      ("promote_queued_message", .promote_queued_message (some id) params)
+  | .abort => ("abort", .abort (some id))
+  | .abort_and_prompt params => ("abort_and_prompt", .abort_and_prompt (some id) params)
+  | .abort_and_restore_queue =>
+      ("abort_and_restore_queue", .abort_and_restore_queue (some id))
+  | .abort_and_deliver_queue =>
+      ("abort_and_deliver_queue", .abort_and_deliver_queue (some id))
+  | .resume => ("resume", .resume (some id))
+  | .bash params => ("bash", .bash (some id) params)
+  | .abort_bash => ("abort_bash", .abort_bash (some id))
+  | .get_state => ("get_state", .get_state (some id))
+  | .set_fast_mode params => ("set_fast_mode", .set_fast_mode (some id) params)
+  | .set_slow_mode params => ("set_slow_mode", .set_slow_mode (some id) params)
+  | .set_steering_mode params =>
+      ("set_steering_mode", .set_steering_mode (some id) params)
+  | .set_follow_up_mode params =>
+      ("set_follow_up_mode", .set_follow_up_mode (some id) params)
+  | .set_interrupt_mode params =>
+      ("set_interrupt_mode", .set_interrupt_mode (some id) params)
+  | .set_auto_compaction params =>
+      ("set_auto_compaction", .set_auto_compaction (some id) params)
+  | .set_cache_warming params =>
+      ("set_cache_warming", .set_cache_warming (some id) params)
+  | .set_auto_retry params => ("set_auto_retry", .set_auto_retry (some id) params)
+  | .abort_retry => ("abort_retry", .abort_retry (some id))
+  | .set_thinking_level params =>
+      ("set_thinking_level", .set_thinking_level (some id) params)
+  | .cycle_thinking_level =>
+      ("cycle_thinking_level", .cycle_thinking_level (some id))
+  | .get_available_thinking_levels =>
+      ("get_available_thinking_levels", .get_available_thinking_levels (some id))
+  | .set_ask_dialog params => ("set_ask_dialog", .set_ask_dialog (some id) params)
+  | .new_session params => ("new_session", .new_session (some id) params)
+  | .open_session params => ("open_session", .open_session (some id) params)
+  | .switch_session params => ("switch_session", .switch_session (some id) params)
+  | .clear_context => ("clear_context", .clear_context (some id))
+  | .set_session_name params =>
+      ("set_session_name", .set_session_name (some id) params)
+  | .get_session_lease params =>
+      ("get_session_lease", .get_session_lease (some id) params)
+  | .get_subagents => ("get_subagents", .get_subagents (some id))
+  | .steer_subagent params => ("steer_subagent", .steer_subagent (some id) params)
+  | .cancel_subagent params => ("cancel_subagent", .cancel_subagent (some id) params)
+  | .goal params => ("goal", .goal (some id) params)
+  | .set_todos params => ("set_todos", .set_todos (some id) params)
+  | .set_label params => ("set_label", .set_label (some id) params)
+  | .set_event_filter params => ("set_event_filter", .set_event_filter (some id) params)
+  | .set_host_tools params => ("set_host_tools", .set_host_tools (some id) params)
+  | .set_host_uri_schemes params =>
+      ("set_host_uri_schemes", .set_host_uri_schemes (some id) params)
+  | .set_subagent_subscription params =>
+      ("set_subagent_subscription", .set_subagent_subscription (some id) params)
+  | .set_model params => ("set_model", .set_model (some id) params)
+  | .cycle_model => ("cycle_model", .cycle_model (some id))
+  | .get_available_models =>
+      ("get_available_models", .get_available_models (some id))
+  | .get_model_picker params =>
+      ("get_model_picker", .get_model_picker (some id) params)
+  | .get_available_commands =>
+      ("get_available_commands", .get_available_commands (some id))
+  | .get_session_stats => ("get_session_stats", .get_session_stats (some id))
+  | .get_messages => ("get_messages", .get_messages (some id))
+  | .get_messages_page params =>
+      ("get_messages_page", .get_messages_page (some id) params)
+
+/-- Register a submission in the driver-side completion registry and return the
+updated state. -/
+private def registerSubmission (state : ConverseState) (id command : String) :
+    ConverseState :=
+  { state with
+    submissions := state.submissions ++ [(id, { command := command })] }
+
+/-- Open a settlement stretch if none is open, re-arming the engine's sticky settlement
+observation through its public `settled` field so the new stretch's settle is observed
+too, then record `id` as an outstanding stretch opener. A second opener under an already
+open stretch is additional settleable work, not a re-arm: the stretch stays open, the
+engine's settled flag is untouched, and the id is appended. Steering activity never
+calls this, so an open stretch is neither closed nor re-armed by a steer or follow-up. -/
+private def openStretch (state : ConverseState) (id : String) : ConverseState :=
+  let base :=
+    if state.stretchOpen then
+      state
+    else
+      { state with
+        stretchOpen := true
+        engine := { state.engine with settled := false }
+        stretchOpeners := [] }
+  { base with stretchOpeners := base.stretchOpeners ++ [id] }
+
+/-- Submit one tier-1 command: render its frame with an engine-assigned correlation id,
+register its correlation, and return the frame and next state without waiting.
+
+`prompt` and `bash` go through `Engine.submit` so the engine owns prompt-table and bash
+capability semantics. Every other command renders locally from its public `Frame`
+constructor and registers in the engine's pending-command table (plus the pending-prompt
+table for `abort_and_prompt`, whose terminal `prompt_result` the engine correlates).
+A state already torn down refuses submission with `ConverseError.submissionAfterTeardown`. -/
+def submit (state : ConverseState) (request : ConverseRequest) :
+    Except ConverseError (Frame × ConverseState) :=
+  if state.tornDown then
+    .error .submissionAfterTeardown
+  else
+    match request with
+    | .prompt params =>
+        let id := toString state.engine.nextId
+        match Engine.submit state.engine (.prompt params) with
+        | .error error => .error (.engineFailed error)
+        | .ok (frame, engine) =>
+            let state' := openStretch (registerSubmission
+              { state with engine := engine } id "prompt") id
+            .ok (frame, state')
+    | .bash params =>
+        let id := toString state.engine.nextId
+        match Engine.submit state.engine (.bash params) with
+        | .error error => .error (.engineFailed error)
+        | .ok (frame, engine) =>
+            let state' := registerSubmission
+              { state with engine := engine } id "bash"
+            .ok (frame, state')
+    | _ =>
+        let id := toString state.engine.nextId
+        let (command, frame) := renderCommand id request
+        let pendingPrompts :=
+          if command == "abort_and_prompt" then
+            state.engine.pendingPrompts ++ [(id, PromptProgress.awaitingResult)]
+          else
+            state.engine.pendingPrompts
+        let engine := { state.engine with
+          nextId := state.engine.nextId + 1
+          pendingCommands := state.engine.pendingCommands ++ [(id, command)]
+          pendingPrompts := pendingPrompts }
+        let state' := registerSubmission { state with engine := engine } id command
+        let state'' :=
+          if command == "abort_and_prompt" then openStretch state' id else state'
+        .ok (frame, state'')
+
+/-- Look up a submission record by correlation id. -/
+private def findSubmission (id : String) (entries : List (String × SubmissionRecord)) :
+    Option SubmissionRecord :=
+  match entries with
+  | [] => none
+  | (key, record) :: rest =>
+      if key == id then some record else findSubmission id rest
+
+/-- Mark the submission under `id` finished in the registry. -/
+private def markFinished (id : String) (entries : List (String × SubmissionRecord)) :
+    List (String × SubmissionRecord) :=
+  entries.map fun entry =>
+    if entry.1 == id then (entry.1, { entry.2 with status := .finished }) else entry
+
+/-- The correlation id carried by a correlated terminator frame, when present. -/
+private def terminatorId? : Frame → Option String
+  | .response (some id) _ _ _ _ _ => some id
+  | .prompt_result (some id) _ _ _ _ => some id
+  | _ => none
+
+/-- Completion or typed-failure event(s) for a response frame under its command name. -/
+private def responseEvents (id command : String) (response : Frame) :
+    List ConverseEvent :=
+  match response with
+  | .response _ _ true _ _ _ => [.completed id command response]
+  | .response _ _ false _ error code => [.failed command id error code]
+  | _ => [.completed id command response]
+
+/-- Whether a response frame reports failure. -/
+private def responseFailed : Frame → Bool
+  | .response _ _ false _ _ _ => true
+  | _ => false
+
+/-- Map one engine outcome to driver events and next state, applying exactly-once
+completion bookkeeping for correlated responses and stale terminators. -/
+private def foldOutcome (state : ConverseState) (inFrame : Frame)
+    (outcome : EngineOutcome) : ConverseState × List ConverseEvent :=
+  match outcome with
+  | .correlatedResponse id command response =>
+      match findSubmission id state.submissions with
+      | some record =>
+          match record.status with
+          | .awaiting =>
+              let state' :=
+                { state with submissions := markFinished id state.submissions }
+              let emitted :=
+                if (record.command == "prompt"
+                    || record.command == "abort_and_prompt")
+                    && responseFailed response then
+                  []
+                else
+                  responseEvents id record.command response
+              (state', emitted)
+          | .finished =>
+              (state, [.staleCompletion id record.command response])
+      | none =>
+          (state, responseEvents id command response)
+  | .promptCompleted id completion =>
+      (state, [.promptCompleted id completion])
+  | .promptNotAccepted id error code =>
+      let remaining := state.stretchOpeners.filter (fun opener => opener != id)
+      let state' :=
+        if state.stretchOpen && remaining.isEmpty then
+          { state with stretchOpen := false, stretchOpeners := remaining }
+        else
+          { state with stretchOpeners := remaining }
+      (state', [.promptNotAccepted id error code])
+  | .stalePromptCompletion id _completion =>
+      let command :=
+        match findSubmission id state.submissions with
+        | some record => record.command
+        | none => "prompt"
+      (state, [.staleCompletion id command inFrame])
+  | .uncorrelatedFrame frame =>
+      match terminatorId? frame with
+      | some id =>
+          match findSubmission id state.submissions with
+          | some record => (state, [.staleCompletion id record.command frame])
+          | none => (state, [.uncorrelatedFrame frame])
+      | none => (state, [.uncorrelatedFrame frame])
+  | .yielded => (state, [.yielded])
+  | .settled =>
+      let state' :=
+        if state.stretchOpen then
+          { state with stretchOpen := false, stretchOpeners := [] }
+        else
+          state
+      (state', [.settled])
+  | .messageDelivered messageId message =>
+      (state, [.messageDelivered messageId message])
+  | .messageMismatch messageId assembled =>
+      (state, [.messageMismatch messageId assembled])
+
+/-- Feed one decoded incoming frame through the engine and append the resulting typed
+events to the state's observation queue, returning this step's events, engine replies,
+and next state.
+
+A per-command response correlates to its submission record and emits exactly one
+completion or typed failure event; a duplicate terminator for a finished id surfaces as
+a stale-completion event; an uncorrelated frame passes through as an observation; yield,
+settled, and message outcomes pass through as typed events. An engine refusal surfaces
+as `ConverseError.engineFailed`. -/
+def step (state : ConverseState) (frame : Frame) :
+    Except ConverseError ConverseStep :=
+  match Engine.step state.engine frame with
+  | .error error => .error (.engineFailed error)
+  | .ok engineStep =>
+      let (state', events) :=
+        engineStep.outcomes.foldl
+          (fun acc outcome =>
+            let (next, emitted) := foldOutcome acc.1 frame outcome
+            (next, acc.2 ++ emitted))
+          (state, [])
+      let nextState := { state' with
+        engine := engineStep.state
+        events := state'.events ++ events }
+      .ok { events := events, replies := engineStep.replies, state := nextState }
+
+private def unarmedTimeoutDetail : String :=
+  "read hook returned timedOut for an unarmed read"
+
+/-- Write encoded frames one at a time, one complete JSONL line including its trailing
+newline per hook write, stopping at the first failure. -/
+private def writeFrames [Monad m] (hooks : SessionHooks m) :
+    List Frame → m (Except ConverseError Unit)
+  | [] => pure (.ok ())
+  | frame :: rest => do
+      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
+      | .error detail => pure (.error (.writeFailed detail))
+      | .ok () => writeFrames hooks rest
+
+/-- Walk the ready/negotiate handshake one unarmed read at a time until the engine has
+negotiated and the negotiate reply is correlated (no pending command left); each engine
+reply is written immediately. -/
+private partial def handshakeLoop [Monad m] (hooks : SessionHooks m)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  if state.engine.negotiated && state.engine.pendingCommands.isEmpty then
+    pure (.ok state)
+  else
+    match ← hooks.readLine none with
+    | .error detail => pure (.error (.readFailed detail))
+    | .ok .eof => pure (.error (.readFailed "end of stream before handshake completed"))
+    | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            handshakeLoop hooks
+              { state with parseErrors := state.parseErrors ++ [error] }
+        | .ok frame =>
+            match step state frame with
+            | .error error => pure (.error error)
+            | .ok stepped =>
+                match ← writeFrames hooks stepped.replies with
+                | .error error => pure (.error error)
+                | .ok () => handshakeLoop hooks stepped.state
+
+/-- Start the child and walk the ready/negotiate handshake once over the injected
+hooks. A spawn failure surfaces as `ConverseError.spawnFailed` without running any other
+hook; hook failures surface as `writeFailed`/`readFailed`; engine refusals surface as
+`engineFailed`. Recoverable decode failures accumulate in `parseErrors` while the
+handshake continues. -/
+partial def handshake [Monad m] (hooks : SessionHooks m) :
+    m (Except ConverseError ConverseState) := do
+  match ← hooks.spawn with
+  | .error detail => pure (.error (.spawnFailed detail))
+  | .ok () => handshakeLoop hooks ConverseState.new
+
+/-- Submit one caller command non-blockingly over the hooks: render and register it
+through `Converse.submit`, write its encoded JSONL line including the trailing newline,
+and return immediately without reading a response. -/
+def send [Monad m] (hooks : SessionHooks m) (state : ConverseState)
+    (request : ConverseRequest) : m (Except ConverseError ConverseState) := do
+  match submit state request with
+  | .error error => pure (.error error)
+  | .ok (frame, next) =>
+      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
+      | .error detail => pure (.error (.writeFailed detail))
+      | .ok () => pure (.ok next)
+
+/-- Admit one incoming line over the hooks: an unarmed read, decoded under the state's
+advertised frame limit and stepped through `Converse.step`, with every engine reply
+written immediately. A single-line decode failure is recoverable and accumulates in
+`parseErrors`; an engine refusal surfaces typed as `ConverseError.engineFailed`; EOF
+returns `.eof` so the caller decides whether the loop ends. -/
+def pump [Monad m] (hooks : SessionHooks m) (state : ConverseState) :
+    m (Except ConverseError (ConversePump × ConverseState)) := do
+  match ← hooks.readLine none with
+  | .error detail => pure (.error (.readFailed detail))
+  | .ok .eof => pure (.ok (.eof, state))
+  | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+  | .ok (.line bytes) =>
+      match decodeFrame state.engine.maxFrameBytes bytes with
+      | .error error =>
+          pure (.ok (.parseError error,
+            { state with parseErrors := state.parseErrors ++ [error] }))
+      | .ok frame =>
+          match step state frame with
+          | .error error => pure (.error error)
+          | .ok stepped =>
+              match ← writeFrames hooks stepped.replies with
+              | .error error => pure (.error error)
+              | .ok () =>
+                  pure (.ok (.line stepped.events stepped.replies, stepped.state))
+
+/-- Drain the stream with each read armed with `budget`: EOF completes the drain,
+`timedOut` fails with the shutdown deadline error, and lines are decoded, stepped, and
+answered like intake (recoverable decode failures accumulate; engine questions surface
+typed). -/
+private partial def drainToEof [Monad m] (hooks : SessionHooks m) (budget : Nat)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  match ← hooks.readLine (some budget) with
+  | .error detail => pure (.error (.readFailed detail))
+  | .ok .eof => pure (.ok state)
+  | .ok .timedOut => pure (.error .shutdownDeadlineExpired)
+  | .ok (.line bytes) =>
+      match decodeFrame state.engine.maxFrameBytes bytes with
+      | .error error =>
+          drainToEof hooks budget
+            { state with parseErrors := state.parseErrors ++ [error] }
+      | .ok frame =>
+          match step state frame with
+          | .error error => pure (.error error)
+          | .ok stepped =>
+              match ← writeFrames hooks stepped.replies with
+              | .error error => pure (.error error)
+              | .ok () => drainToEof hooks budget stepped.state
+
+/-- Tear down the child once the final settlement stretch has closed.
+
+Precondition-guarded: a state already torn down refuses with
+`ConverseError.teardownAfterTeardown`, and a state with an open settlement stretch
+refuses with `ConverseError.teardownWithOpenStretch`; both refusals run no hook and
+return no next state, leaving the caller's state unchanged.
+
+On the normal path, close stdin, drain the remaining lines to EOF with each read armed
+with `budget` (decoded under the advertised frame limit, stepped through
+`Converse.step`, engine replies written immediately, recoverable decode failures
+accumulated, in-flight submissions completed as their lines arrive), then terminate the
+child exactly once and mark the returned state torn down so further submission is
+refused typed. A fatal drain outcome surfaces typed and still terminates the child
+exactly once; `tornDown` is set only on the success path. -/
+partial def teardown [Monad m] (hooks : SessionHooks m) (budget : Nat)
+    (state : ConverseState) : m (Except ConverseError ConverseState) := do
+  if state.tornDown then
+    pure (.error .teardownAfterTeardown)
+  else if state.stretchOpen then
+    pure (.error .teardownWithOpenStretch)
+  else
+    hooks.closeStdin
+    match ← drainToEof hooks budget state with
+    | .error error =>
+        hooks.terminate
+        pure (.error error)
+    | .ok drained =>
+        hooks.terminate
+        pure (.ok { drained with tornDown := true })
+
+end Converse
