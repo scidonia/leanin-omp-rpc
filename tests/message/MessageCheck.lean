@@ -1,12 +1,14 @@
+import OmpRpc.Engine
 import OmpRpc.Message
 import OmpRpc.Value
 import OmpRpc.Wire
 
 /-! Executed checks for the conversation message surface: content-block decoding and
 round-trips, delta reassembly across fragmented `message_update` frames, typed
-`get_messages` payloads, and strict discriminator refusals. Every check drives the
-public `decodeFrame`, `encodeFrame`, and `AssistantMessageAccumulator` entry points and
-exits nonzero on any mismatch. -/
+`get_messages` payloads, strict discriminator refusals, and engine reduction of the
+fragmented stream. Every check drives the public `decodeFrame`, `encodeFrame`,
+`AssistantMessageAccumulator`, and `Engine.step` entry points and exits nonzero on any
+mismatch. -/
 
 private instance : Repr Frame where
   reprPrec frame _ := Std.Format.text (encodeFrame frame)
@@ -501,6 +503,90 @@ private def validAssistantJson : String :=
   "\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0," ++
   "\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":0}"
 
+private def runEngineReduction (failures : Nat) : IO Nat := do
+  let lines ← readLines "stream.jsonl"
+  let mut failures := failures
+  let mut state := EngineState.new
+  let mut emitted : List EngineOutcome := []
+  let mut delivered : Option (Option String × AgentMessage) := none
+  let mut assemblyAfterEnd : Option AssistantMessage := none
+  let mut repliesAllEmpty := true
+  let mut consumed := 0
+  for line in lines do
+    match decodeFrame defaultMaxFrameBytes (String.toUTF8 line) with
+    | .error err =>
+        failures ← check failures "engine stream frame decodes" false
+          s!"refused: {reprStr err}"
+    | .ok frame =>
+        match Engine.step state frame with
+        | .error err =>
+            failures ← check failures "engine stream step succeeds" false
+              s!"engine refused: {reprStr err}"
+        | .ok step =>
+            consumed := consumed + 1
+            state := step.state
+            emitted := emitted ++ step.outcomes
+            if step.replies != [] then
+              repliesAllEmpty := false
+            match frame with
+            | .message_end message messageId =>
+                delivered := some (messageId, message)
+                assemblyAfterEnd := state.messageAssembly.assemble? messageId
+            | _ => pure ()
+  failures ← check failures "engine consumed all stream frames" (consumed == lines.length)
+    s!"consumed {consumed} of {lines.length}"
+  failures ← check failures "engine message frames emit no replies" repliesAllEmpty
+    "a message frame produced a reply"
+  failures ← check failures "engine clears in-flight assembly at message_end"
+    (assemblyAfterEnd == none) "assembly still present after message_end"
+  failures ← check failures "engine message stream leaves fresh state"
+    (state == EngineState.new) "engine state differs from EngineState.new"
+  match delivered, emitted with
+  | some (messageId, message), EngineOutcome.messageDelivered outId outMessage :: [] =>
+      failures ← check failures "engine emits one messageDelivered outcome"
+        (outId == messageId && outMessage == message)
+        "outcome differs from message_end frame's messageId or message"
+      failures ← check failures "engine delivered message is typed assistant"
+        (message == .assistant expectedStreamFinal)
+        "delivered message differs from expected"
+      let mut acc := AssistantMessageAccumulator.new
+      for line in lines do
+        match decodeFrame defaultMaxFrameBytes (String.toUTF8 line) with
+        | .ok (.message_update _ event updateId) =>
+            acc := acc.apply updateId event
+        | _ => pure ()
+      let assembly := acc.assemble? messageId
+      failures ← check failures "engine delivered message matches accumulator assembly"
+        (match assembly, message with
+         | some assembled, .assistant m => assembled == m
+         | _, _ => false)
+        "delivered message differs from pure accumulator assembly"
+  | _, _ =>
+      failures ← check failures "engine emits one messageDelivered outcome" false
+        s!"outcomes count {emitted.length}"
+  let orphanEnd : Frame := .message_end (.assistant expectedStreamFinal) (some "orphan")
+  match Engine.step EngineState.new orphanEnd with
+  | .ok step =>
+      failures ← check failures "orphan message_end emits no outcome"
+        (step.outcomes == [] && step.replies == [] && step.state == EngineState.new)
+        "orphan message_end changed state or emitted"
+  | .error err =>
+      failures ← check failures "orphan message_end emits no outcome" false
+        s!"refused: {reprStr err}"
+  let orphanUpdate : Frame :=
+    .message_update (.assistant expectedStreamFinal)
+      (.textDelta 0 "x" expectedStreamFinal) none
+  match Engine.step EngineState.new orphanUpdate with
+  | .ok step =>
+      let applied := step.state.messageAssembly.assemble? none != none
+      failures ← check failures "orphan message_update applies without outcome"
+        (step.outcomes == [] && step.replies == [] && applied)
+        "orphan message_update did not apply or emitted"
+  | .error err =>
+      failures ← check failures "orphan message_update applies without outcome" false
+        s!"refused: {reprStr err}"
+  pure failures
+
 private def run : IO UInt32 := do
   let mut failures := 0
 
@@ -516,6 +602,9 @@ private def run : IO UInt32 := do
   -- Scenario 3: get_messages response payload decodes to typed AgentMessage values.
   let messagesText ← readText "get_messages_response.jsonl"
   failures ← roundTripFrame failures "get_messages_response" messagesText expectedGetMessagesFrame
+
+  -- Scenario 5: engine reduction across the scripted fragmented stream.
+  failures ← runEngineReduction failures
 
   -- Scenario 4: strict discriminator refusals with affirmative controls.
   let unknownRole :=

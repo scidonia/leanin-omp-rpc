@@ -628,3 +628,8 @@ applied for it. -/
 def AssistantMessageAccumulator.assemble? (acc : AssistantMessageAccumulator)
     (messageId : Option String) : Option AssistantMessage :=
   (acc.inFlight.find? (fun entry => entry.1 == messageId)).map (fun entry => entry.2.message)
+
+/-- Drop the in-flight assembly for `messageId`, if one is held. -/
+def AssistantMessageAccumulator.forget (acc : AssistantMessageAccumulator)
+    (messageId : Option String) : AssistantMessageAccumulator :=
+  { inFlight := acc.inFlight.filter (fun entry => !(entry.1 == messageId)) }

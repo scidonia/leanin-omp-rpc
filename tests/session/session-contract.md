@@ -59,7 +59,7 @@ boundary, given, when, and observable outcome.
   `{"id":"2","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
 - `prompt_result_completed_settled_2.jsonl`:
   `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
-- `turn_end.jsonl`: `{"type":"turn_end","message":{},"toolResults":[]}`
+- `turn_end.jsonl`: `{"type":"turn_end","message":{"role":"user","content":"ping","timestamp":0},"toolResults":[]}`
 - `ready_v1_supported.jsonl`: `{"type":"ready","supportedProtocolVersions":[1]}`
 - `malformed.jsonl`: `not json` (invalid JSON text, sanitized)
 

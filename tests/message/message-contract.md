@@ -103,3 +103,42 @@ builds the library and check executable and exits nonzero on any mismatch.
   same call shape, so the refusals are not a detector matching nothing.
 - **Why:** Unrecognized discriminator values inside a known frame are refused with a
   typed shape error instead of decoding as another variant.
+
+### M5 — Engine reduction of a fragmented message stream
+
+- **Actor:** The session engine consuming a scripted message frame stream.
+- **Boundary:** `Engine.step` over the decoded frames of `fixtures/stream.jsonl`,
+  starting from `EngineState.new`, plus orphan `message_end` and `message_update`
+  frames stepped from fresh states.
+- **Given:** `fixtures/stream.jsonl`, the 13-frame sequence sharing `messageId` `msg-1`
+  (one `message_start`, eleven `message_update` frames including two `text_delta`
+  fragments, and one `message_end` delivering the final assistant message); an orphan
+  `message_end` whose message is the expected final assistant message and whose
+  `messageId` is `orphan`; and an orphan `message_update` whose `message` and event
+  `partial` are the expected final assistant message, carrying a `text_delta` at
+  content index `0` with delta `x` and no `messageId`.
+- **When:** Each line of `fixtures/stream.jsonl` is decoded with
+  `decodeFrame defaultMaxFrameBytes` and passed in order to `Engine.step` from
+  `EngineState.new`, collecting each step's outcomes and replies and the engine state;
+  then the orphan `message_end` is stepped from a fresh `EngineState.new`, and the
+  orphan `message_update` is stepped from another fresh `EngineState.new`.
+- **Then:** Every stream frame decodes and every `Engine.step` succeeds, consuming all
+  13 frames; no stream step emits a reply; after the `message_end` step the in-flight
+  assembly queried under the frame's `messageId` is absent, and after the stream the
+  state equals `EngineState.new`; the collected outcomes are exactly one
+  `EngineOutcome.messageDelivered` whose `messageId` and message equal the
+  `message_end` frame's; the delivered message equals the typed expected assistant
+  message (text `hello world` with signature `sig-text`, thinking `reason` with
+  signature `sig-thinking`, item id `item-1` and narration `true`, and tool call
+  `call1` named `bash` with JSON arguments `{"command":"ls"}`, with usage input `10`,
+  output `20`, cache read `0`, cache write `0`, total tokens `30`, cost input `0.25`,
+  output `0.5`, cache read `0.0`, cache write `0.0` and total `0.75`, stop reason
+  `toolUse`, and timestamp `10`), and separately equals the pure
+  `AssistantMessageAccumulator` assembly of the stream's `message_update` events keyed
+  by their `messageId`; the orphan `message_end` produces no outcomes and no replies
+  and leaves the state equal to `EngineState.new`; the orphan `message_update` produces
+  no outcomes and no replies, and its seeded assembly is present under `none`.
+- **Why:** The engine reduces a fragmented `message_start`/`message_update`/
+  `message_end` stream to one delivered message, drops the in-flight assembly at
+  `message_end`, and handles orphan end and update frames without emitting spurious
+  outcomes or leaving state behind.
