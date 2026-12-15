@@ -10,10 +10,11 @@ hook-action logs the entry points return. `tests/converse/run.sh` builds the lib
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries three record sections — the pure submission/correlation core (CV1–CV10), the
-hook-driven driver (CV11–CV16), and teardown with stretch-failure bookkeeping
-(CV17–CV22). The scenarios and fixtures below are the pinned contract surface; the
-observed red and green results against each base are run records, not recorded here.
+carries four record sections — the pure submission/correlation core (CV1–CV10), the
+hook-driven driver (CV11–CV16), teardown with stretch-failure bookkeeping (CV17–CV22),
+and abort and cancellation semantics (CV23–CV26). The scenarios CV1–CV26 and fixtures
+below are the pinned contract surface; the observed red and green results against each
+base are run records, not recorded here.
 
 ## Decision record (shared by CV1–CV10; each scenario's section states its given, when, then, and why)
 
@@ -45,7 +46,7 @@ observed red and green results against each base are run records, not recorded h
   near-miss (same id, wrong command; same command, wrong id) fails.
 - **Repository paths:** subject `OmpRpc/Converse.lean` and the one `OmpRpc.lean` facade
   line; check source `tests/converse/ConverseCheck.lean`; scenario record
-  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (26
+  `tests/converse/converse-contract.md`; fixtures `tests/converse/fixtures/` (38
   hand-written sanitized JSONL files); runner `tests/converse/run.sh`; package files
   `tests/converse/lakefile.lean`, `tests/converse/lean-toolchain`,
   `tests/converse/lake-manifest.json`.
@@ -218,6 +219,67 @@ observed red and green results against each base are run records, not recorded h
   teardown gates are unchanged — the open stretch remains the only gate, and the rule
   makes the gate honest for a session whose only prompt was rejected.
 
+## Decision record — abort and cancellation semantics (shared by CV23–CV26)
+
+- **Ruling (pinned by CV23/CV26, stated in the module documentation):** an abort
+  command's own response completes that submission once under its correlation id and is
+  not a settlement event; it never closes a stretch. A stretch closes only on the
+  settlement observation — a `prompt_result` with status aborted and
+  `sessionSettled := true` (the engine emits `promptCompleted` then `settled`), or a
+  following `session_settled`. An aborted prompt's `prompt_result` with
+  `sessionSettled := false` leaves the stretch open until the settlement arrives. Aborts
+  leave the outstanding-opener bookkeeping untouched: an abort is not an opener failure,
+  and the opener's terminal `prompt_result` is settlement-capable. Basis: the engine
+  settles only on `session_settled` or a `prompt_result` with `sessionSettled := true`
+  (its own pinned rules, EN9–EN10 — no abort-specific engine rule to fork), the live-omp
+  capture (run-journal entry J008, omp v19.6.1) shows omp defers settlement until queued
+  work drains, and the stretch principle — it tracks work that can still produce
+  settlement.
+- **Reachability: `red` for each of CV23–CV26, produced by a named staged cut.** The
+  pinned behavior exists at the nominated base — this slice changed documentation, not
+  logic — so these scenarios pin it for the first time, and a verbatim base run passes.
+  Pass alone is not accepted: the red is produced by disabling the pinned behavior in
+  the isolated copy, per scenario. Base observation at revision `9377e38` (the revision
+  before this record landed — the commit carrying the stretch-failure rule; extracted
+  with `git archive 9377e38 | tar -x -C <fresh temporary directory outside the
+  repository>`):
+  - CV23's cut: an `abort` response closes the stretch in the response-mapping arm.
+    Fails at "abort response leaves the stretch open pending settlement". Its isolated
+    run also fails CV26, which asserts the same behavior from the deferred-settlement
+    order — a corroborating co-failure under the condition above, with CV1–CV22 all
+    unchanged.
+  - CV24's cut: `bash` responses emit no completion event. Fails at "cancelled bash
+    response completes bash once".
+  - CV25's cut: duplicate terminators for `abort_and_restore_queue`,
+    `abort_and_deliver_queue`, and `cancel_subagent` emit a second completion instead of
+    the stale observation. Fails at "duplicate restore response surfaces stale".
+  - CV26's cut: a `promptCompleted` with status `aborted` closes the stretch regardless
+    of the settlement flag. Fails at "deferred settlement keeps the stretch open".
+  Each cut is checked against the staged-cut conditions in the same isolated run: it
+  has a caller on the boundary path the scenario drives, it is deterministic, and
+  running the full converse suite under the cut leaves every previously pinned
+  scenario's outcome unchanged. A sibling scenario from the same record section may
+  fail under the same cut when it asserts the very behavior the cut disables — that
+  co-failure is corroborating, not contaminating: two witnesses of one behavior both
+  failing is what the cut reaching the pinned behavior looks like. The contaminating
+  outcomes the condition rejects are changes to scenarios that do not drive the cut
+  behavior. The green side runs on the current tree.
+- **Mock shape:** unchanged from the teardown record — scripted pure monad, recorded
+  actions including closeStdin and terminate, counted predicates beside exact logs.
+- **Relational assertions:** as the prior records — exact event lists binding
+  correlation id, command name, and full frame; counted exactly-once predicates; exact
+  action logs binding write bytes and armed budgets to their positions; stretch
+  bookkeeping asserted per stage (`stretchOpen`, `engine.settled`, outstanding openers).
+- **Fence (no scenario pins it):** at pump EOF with a stretch still open, the stretch
+  stays open and teardown keeps refusing — the library ships no reconnect/resume, the
+  child is gone, and closing automatically would decide policy; the caller inspects the
+  typed state and starts from a fresh state over a new child.
+- **Repository paths:** subject `OmpRpc/Converse.lean` (the module documentation of the
+  abort ruling; no logic change in this slice); check source, record, fixtures, runner,
+  and package files as the first record section lists; twelve fixtures added (38 total).
+- **Focused command (runs CV1–CV26 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/converse/run.sh` from the worktree root; exits nonzero on any mismatch.
+
 ## Fixtures (exact bytes)
 
 - `command_set_label_1.jsonl`:
@@ -267,6 +329,27 @@ observed red and green results against each base are run records, not recorded h
   `{"id":"3","type":"response","command":"prompt","success":false,"error":"rejected","code":"context_full"}`
 - `response_steer_4.jsonl`:
   `{"id":"4","type":"response","command":"steer","success":false,"error":"busy","code":"session_busy"}`
+- `response_abort_3.jsonl`: `{"id":"3","type":"response","command":"abort","success":true}`
+- `prompt_result_aborted_settled_2.jsonl`:
+  `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"aborted","sessionSettled":true}`
+- `prompt_result_aborted_2.jsonl`:
+  `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"aborted","sessionSettled":false}`
+- `session_settled.jsonl`: `{"type":"session_settled"}`
+- `response_prompt_ack_4.jsonl`:
+  `{"id":"4","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `prompt_result_settled_4.jsonl`:
+  `{"id":"4","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- `response_bash_cancelled_2.jsonl`:
+  `{"id":"2","type":"response","command":"bash","success":true,"data":{"output":"","cancelled":true,"truncated":false,"totalLines":0,"totalBytes":0,"outputLines":0,"outputBytes":0}}`
+- `response_abort_bash_3.jsonl`: `{"id":"3","type":"response","command":"abort_bash","success":true}`
+- `response_get_state_4.jsonl`: `{"id":"4","type":"response","command":"get_state","success":true}`
+- `response_abort_and_restore_queue_2.jsonl`:
+  `{"id":"2","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"queued steer"}],"followUp":[]}}`
+- `response_abort_and_deliver_queue_3.jsonl`:
+  `{"id":"3","type":"response","command":"abort_and_deliver_queue","success":true,"data":{"aborted":true}}`
+- `response_cancel_subagent_4.jsonl`:
+  `{"id":"4","type":"response","command":"cancel_subagent","success":true,"data":{"cancelled":true}}`
+
 
 
 The area owns its own copies of every fixture it uses (self-contained check areas per
@@ -693,3 +776,78 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** the stretch closes exactly when nothing submitted under it can still produce
   settlement — opener failures remove only their own id, non-opener failures never
   close, and the last outstanding opener's failure closes it.
+
+### CV23 — Abort mid-cycle: settlement closes, session reusable, teardown succeeds
+
+- **Actor / boundary:** as the teardown scenarios' actor, driving send, pump, and
+  teardown across an aborted cycle.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.abort` (id 3); pump → `response_abort_3`; pump →
+  `prompt_result_aborted_settled_2` (status aborted, sessionSettled true); send `.prompt`
+  (id 4); pump → `response_prompt_ack_4`; pump → `prompt_result_settled_4`; teardown with
+  budget 5000 over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the prompt opens the stretch (outstanding opener "2"); the abort submission
+  registers awaiting without disturbing it; the abort response completes the abort
+  exactly once and leaves the stretch open pending settlement; the aborted settled
+  result produces exactly `[.promptCompleted "2" (.result true .aborted none), .settled]`
+  and closes the stretch (openers cleared, engine settled); the next prompt reopens and
+  re-arms (opener "4") and completes and settles once; counted once each: the abort, both
+  prompt completions, both prompt submissions, two settles; teardown succeeds
+  (`tornDown`, one closeStdin, one terminate); the action log binds every write and read
+  to its position.
+- **Why:** an abort mid-cycle leaves the session reusable — the settlement observation
+  closes the stretch, the next command opens a fresh one, and nothing completes twice.
+
+### CV24 — bash cancelled mid-flight completes once without corrupting the session
+
+- **Actor / boundary:** as CV23.
+- **Given:** send `.bash "sleep 60"` (id 2, no stretch); send `.abort_bash` (id 3); pump
+  → `response_abort_bash_3`; pump → `response_bash_cancelled_2`; pump the same bash
+  response again; send `.get_state` (id 4); pump → `response_get_state_4`; teardown over
+  an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** bash registers awaiting without opening a stretch; the abort_bash response
+  completes abort_bash once and leaves bash awaiting; the cancelled bash response
+  completes bash once (success true, `cancelled: true`); the duplicate surfaces exactly
+  `.staleCompletion "2" "bash" <frame>`; both submissions terminal; the next command
+  completes; no stretch opened and no settle observed across the whole run; teardown
+  succeeds with one closeStdin and one terminate; the action log is exact.
+- **Why:** a bash submit-and-cancel completes or cancels exactly once without
+  corrupting the session — the duplicate terminator is stale, the session stays
+  unsettled and reusable, and teardown works.
+
+### CV25 — the abort_and_* family and cancel_subagent correlate exactly once out of order
+
+- **Actor / boundary:** as CV23.
+- **Given:** send `.abort_and_restore_queue` (2), `.abort_and_deliver_queue` (3),
+  `.cancel_subagent` (4); pump the responses out of order (4, 2, 3), then the restore
+  response again; teardown over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** all three registered awaiting; the out-of-order completions each bind their
+  own id, command name, and full frame; the duplicate restore response surfaces exactly
+  `.staleCompletion "2" "abort_and_restore_queue" <frame>`; each command counted once;
+  the queue keeps emission order; the family leaves the session reusable and unsettled
+  (no stretch opened, no settle observed); teardown succeeds with one closeStdin and one
+  terminate.
+- **Why:** the abort-and-queue family and subagent cancellation ride the same id
+  correlation — exactly once, out-of-order safe, duplicate stale — without any stretch
+  or settlement side effect.
+
+### CV26 — deferred settlement: the unsettled aborted result keeps the stretch open
+
+- **Actor / boundary:** as CV23.
+- **Given:** send `.prompt` (2); pump → `response_prompt_ack_2`; send `.abort` (3); pump
+  → `response_abort_3`; pump → `prompt_result_aborted_2` (status aborted,
+  sessionSettled false); pump → `session_settled`; send `.get_state` (4); pump →
+  `response_get_state_4`; teardown over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the abort response completes once and leaves the stretch open; the aborted
+  result produces exactly `[.promptCompleted "2" (.result true .aborted none)]` — no
+  settled event — and the stretch stays open (opener "2" outstanding);
+  `session_settled` produces exactly `[.settled]` and closes it (openers cleared, engine
+  settled); the next command completes once; counted once each: abort, prompt
+  completion, next command, one settle; teardown succeeds.
+- **Why:** settlement, not the abort, closes the stretch — with settlement deferred the
+  stretch stays open across the prompt's terminal result, and the deferred
+  `session_settled` closes it.

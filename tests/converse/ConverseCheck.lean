@@ -1945,6 +1945,526 @@ private def runCV22 : IO Nat := do
   let (assertions, st) := runScript program script
   report "CV22" st.setupError assertions
 
+private def runCV23 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let abortRespBytes ← readBytes "response_abort_3.jsonl"
+  let abortResp ← loadFrame "response_abort_3.jsonl"
+  let abortedSettledBytes ← readBytes "prompt_result_aborted_settled_2.jsonl"
+  let promptAck4Bytes ← readBytes "response_prompt_ack_4.jsonl"
+  let promptAck4 ← loadFrame "response_prompt_ack_4.jsonl"
+  let promptResult4Bytes ← readBytes "prompt_result_settled_4.jsonl"
+  let promptP1 := messageParams "first"
+  let promptP2 := messageParams "second"
+  let promptFrame2 : Frame := .prompt (some "2") promptP1
+  let abortFrame3 : Frame := .abort (some "3")
+  let promptFrame4 : Frame := .prompt (some "4") promptP2
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line abortRespBytes)),
+      .read (.ok (.line abortedSettledBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck4Bytes)),
+      .read (.ok (.line promptResult4Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame2),
+      .readLine none,
+      .write (writeBytes abortFrame3),
+      .readLine none,
+      .readLine none,
+      .write (writeBytes promptFrame4),
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+          fun (out2, s2) =>
+          withOk "send abort mid-cycle succeeds"
+            (Converse.send scriptHooks s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (Converse.pump scriptHooks s3)
+              fun (out4, s4) =>
+              withOk "pump aborted settled result succeeds"
+                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                withOk "send next prompt after abort succeeds"
+                  (Converse.send scriptHooks s5 (.prompt promptP2)) fun s6 =>
+                  withOk "pump next prompt ack succeeds"
+                    (Converse.pump scriptHooks s6) fun (out7, s7) =>
+                    withOk "pump next prompt settlement succeeds"
+                      (Converse.pump scriptHooks s7) fun (out8, s8) =>
+                      withOk "teardown after final settle succeeds"
+                        (Converse.teardown scriptHooks budget s8) fun torn => do
+                        let current ← get
+                        pure
+                          [ checkBool "prompt submission opens the stretch"
+                              (s1.stretchOpen && !s1.engine.settled
+                                && s1.stretchOpeners == ["2"])
+                              s!"stretchOpen={s1.stretchOpen} settled={s1.engine.settled} openers={reprStr s1.stretchOpeners}",
+                            checkEq "prompt ack completes the prompt command"
+                              out2 (.line [.completed "2" "prompt" promptAck2] [])
+                              pumpStr,
+                            checkBool "abort submission keeps the stretch open"
+                              (s3.stretchOpen && !s3.engine.settled
+                                && s3.stretchOpeners == ["2"])
+                              s!"stretchOpen={s3.stretchOpen} settled={s3.engine.settled} openers={reprStr s3.stretchOpeners}",
+                            checkEq "abort submission registers awaiting correlation"
+                              s3.submissions
+                              [("2", { command := "prompt", status := .finished }),
+                               ("3", { command := "abort", status := .awaiting })]
+                              submissionsStr,
+                            checkEq "abort response completes abort exactly once"
+                              out4 (.line [.completed "3" "abort" abortResp] [])
+                              pumpStr,
+                            checkBool "abort response leaves the stretch open pending settlement"
+                              (s4.stretchOpen && !s4.engine.settled
+                                && s4.stretchOpeners == ["2"])
+                              s!"stretchOpen={s4.stretchOpen} settled={s4.engine.settled} openers={reprStr s4.stretchOpeners}",
+                            checkEq "aborted settled prompt_result closes the stretch"
+                              out5
+                              (.line
+                                [.promptCompleted "2" (.result true .aborted none),
+                                 .settled] [])
+                              pumpStr,
+                            checkBool "abort settlement closes stretch and clears openers"
+                              (!s5.stretchOpen && s5.engine.settled
+                                && s5.stretchOpeners == [])
+                              s!"stretchOpen={s5.stretchOpen} settled={s5.engine.settled} openers={reprStr s5.stretchOpeners}",
+                            checkBool "next prompt reopens the stretch and re-arms settlement"
+                              (s6.stretchOpen && !s6.engine.settled
+                                && s6.stretchOpeners == ["4"])
+                              s!"stretchOpen={s6.stretchOpen} settled={s6.engine.settled} openers={reprStr s6.stretchOpeners}",
+                            checkEq "next prompt ack completes after abort"
+                              out7
+                              (.line [.completed "4" "prompt" promptAck4] [])
+                              pumpStr,
+                            checkEq "next prompt settles once after abort"
+                              out8
+                              (.line
+                                [.promptCompleted "4" (.result true .completed none),
+                                 .settled] [])
+                              pumpStr,
+                            checkBool "abort and both prompts completed exactly once; two settles"
+                              (completedCount "3" s8.events == 1
+                                && promptCompletedCount "2" s8.events == 1
+                                && promptCompletedCount "4" s8.events == 1
+                                && completedCount "2" s8.events == 1
+                                && completedCount "4" s8.events == 1
+                                && settledCount s8.events == 2)
+                              (eventsStr s8.events),
+                            checkEq "queued events keep unlock order"
+                              s8.events
+                              [ .completed "1" "negotiate_protocol" negotiateResp,
+                                .completed "2" "prompt" promptAck2,
+                                .completed "3" "abort" abortResp,
+                                .promptCompleted "2" (.result true .aborted none),
+                                .settled,
+                                .completed "4" "prompt" promptAck4,
+                                .promptCompleted "4" (.result true .completed none),
+                                .settled ]
+                              eventsStr,
+                            checkBool "teardown succeeds after abort and next prompt settle"
+                              (torn.tornDown && !torn.stretchOpen)
+                              s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                            checkEq "action log" current.log expectedLog actionsStr,
+                            checkEq "closeStdin called once"
+                              (closeStdinCount current.log) 1 toString,
+                            checkEq "terminate called once"
+                              (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV23" st.setupError assertions
+
+private def runCV24 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let bashRespBytes ← readBytes "response_bash_cancelled_2.jsonl"
+  let bashResp ← loadFrame "response_bash_cancelled_2.jsonl"
+  let abortBashRespBytes ← readBytes "response_abort_bash_3.jsonl"
+  let abortBashResp ← loadFrame "response_abort_bash_3.jsonl"
+  let getStateRespBytes ← readBytes "response_get_state_4.jsonl"
+  let getStateResp ← loadFrame "response_get_state_4.jsonl"
+  let bashParams : BashParams :=
+    { command := "sleep 60", excludeFromContext := some true }
+  let bashFrame : Frame := .bash (some "2") bashParams
+  let abortBashFrame : Frame := .abort_bash (some "3")
+  let getStateFrame : Frame := .get_state (some "4")
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line abortBashRespBytes)),
+      .read (.ok (.line bashRespBytes)),
+      .read (.ok (.line bashRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line getStateRespBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes bashFrame),
+      .write (writeBytes abortBashFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .write (writeBytes getStateFrame),
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send bash succeeds"
+        (Converse.send scriptHooks s0 (.bash bashParams)) fun s1 =>
+        withOk "send abort_bash mid-flight succeeds"
+          (Converse.send scriptHooks s1 .abort_bash) fun s2 =>
+          withOk "pump abort_bash response succeeds" (Converse.pump scriptHooks s2)
+            fun (out3, s3) =>
+            withOk "pump cancelled bash response succeeds" (Converse.pump scriptHooks s3)
+              fun (out4, s4) =>
+              withOk "pump duplicate bash response succeeds" (Converse.pump scriptHooks s4)
+                fun (out5, s5) =>
+                withOk "send get_state after cancel succeeds"
+                  (Converse.send scriptHooks s5 .get_state) fun s6 =>
+                  withOk "pump get_state response succeeds" (Converse.pump scriptHooks s6)
+                    fun (out7, s7) =>
+                    withOk "teardown after bash cancel succeeds"
+                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      let current ← get
+                      pure
+                        [ checkBool "bash submission registers awaiting correlation without opening a stretch"
+                            (!s1.stretchOpen
+                              && s1.submissions == [("2", { command := "bash", status := .awaiting })])
+                            s!"stretchOpen={s1.stretchOpen} submissions={submissionsStr s1.submissions}",
+                          checkEq "bash and abort_bash registered under one pending table"
+                            s2.engine.pendingCommands
+                            [("2", "bash"), ("3", "abort_bash")]
+                            (fun entries => reprStr entries),
+                          checkEq "abort_bash response completes abort_bash once"
+                            out3 (.line [.completed "3" "abort_bash" abortBashResp] [])
+                            pumpStr,
+                          checkBool "bash still awaiting after abort_bash response"
+                            (s3.submissions
+                              == [("2", { command := "bash", status := .awaiting }),
+                                  ("3", { command := "abort_bash", status := .finished })])
+                            (submissionsStr s3.submissions),
+                          checkEq "cancelled bash response completes bash once"
+                            out4 (.line [.completed "2" "bash" bashResp] []) pumpStr,
+                          checkEq "duplicate bash response surfaces stale"
+                            out5
+                            (.line [.staleCompletion "2" "bash" bashResp] [])
+                            pumpStr,
+                          checkBool "bash and abort_bash completed exactly once"
+                            (completedCount "2" s5.events == 1
+                              && completedCount "3" s5.events == 1)
+                            (eventsStr s5.events),
+                          checkEq "both submissions terminal after cancellation"
+                            s5.submissions
+                            [("2", { command := "bash", status := .finished }),
+                             ("3", { command := "abort_bash", status := .finished })]
+                            submissionsStr,
+                          checkEq "next command completes after bash cancel"
+                            out7
+                            (.line [.completed "4" "get_state" getStateResp] [])
+                            pumpStr,
+                          checkBool "bash cancel never opens a stretch or settles"
+                            (!s7.stretchOpen && settledCount s7.events == 0)
+                            s!"stretchOpen={s7.stretchOpen} events={eventsStr s7.events}",
+                          checkEq "queued events keep emission order"
+                            s7.events
+                            [ .completed "1" "negotiate_protocol" negotiateResp,
+                              .completed "3" "abort_bash" abortBashResp,
+                              .completed "2" "bash" bashResp,
+                              .staleCompletion "2" "bash" bashResp,
+                              .completed "4" "get_state" getStateResp ]
+                            eventsStr,
+                          checkBool "teardown succeeds after bash cancellation"
+                            (torn.tornDown && !torn.stretchOpen)
+                            s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                          checkEq "action log" current.log expectedLog actionsStr,
+                          checkEq "closeStdin called once"
+                            (closeStdinCount current.log) 1 toString,
+                          checkEq "terminate called once"
+                            (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV24" st.setupError assertions
+
+private def runCV25 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let restoreRespBytes ← readBytes "response_abort_and_restore_queue_2.jsonl"
+  let restoreResp ← loadFrame "response_abort_and_restore_queue_2.jsonl"
+  let deliverRespBytes ← readBytes "response_abort_and_deliver_queue_3.jsonl"
+  let deliverResp ← loadFrame "response_abort_and_deliver_queue_3.jsonl"
+  let cancelRespBytes ← readBytes "response_cancel_subagent_4.jsonl"
+  let cancelResp ← loadFrame "response_cancel_subagent_4.jsonl"
+  let cancelParams : CancelSubagentParams := { subagentId := "sub-1" }
+  let restoreFrame : Frame := .abort_and_restore_queue (some "2")
+  let deliverFrame : Frame := .abort_and_deliver_queue (some "3")
+  let cancelFrame : Frame := .cancel_subagent (some "4") cancelParams
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line cancelRespBytes)),
+      .read (.ok (.line restoreRespBytes)),
+      .read (.ok (.line deliverRespBytes)),
+      .read (.ok (.line restoreRespBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes restoreFrame),
+      .write (writeBytes deliverFrame),
+      .write (writeBytes cancelFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send abort_and_restore_queue succeeds"
+        (Converse.send scriptHooks s0 .abort_and_restore_queue) fun s1 =>
+        withOk "send abort_and_deliver_queue succeeds"
+          (Converse.send scriptHooks s1 .abort_and_deliver_queue) fun s2 =>
+          withOk "send cancel_subagent succeeds"
+            (Converse.send scriptHooks s2 (.cancel_subagent cancelParams)) fun s3 =>
+            withOk "pump cancel_subagent response succeeds" (Converse.pump scriptHooks s3)
+              fun (out4, s4) =>
+              withOk "pump restore queue response succeeds" (Converse.pump scriptHooks s4)
+                fun (out5, s5) =>
+                withOk "pump deliver queue response succeeds" (Converse.pump scriptHooks s5)
+                  fun (out6, s6) =>
+                  withOk "pump duplicate restore response succeeds" (Converse.pump scriptHooks s6)
+                    fun (out7, s7) =>
+                    withOk "teardown after abort/cancel family succeeds"
+                      (Converse.teardown scriptHooks budget s7) fun torn => do
+                      let current ← get
+                      pure
+                        [ checkEq "abort family registers all three commands awaiting"
+                            s3.engine.pendingCommands
+                            [("2", "abort_and_restore_queue"),
+                             ("3", "abort_and_deliver_queue"),
+                             ("4", "cancel_subagent")]
+                            (fun entries => reprStr entries),
+                          checkEq "all three submissions awaiting"
+                            s3.submissions
+                            [("2", { command := "abort_and_restore_queue", status := .awaiting }),
+                             ("3", { command := "abort_and_deliver_queue", status := .awaiting }),
+                             ("4", { command := "cancel_subagent", status := .awaiting })]
+                            submissionsStr,
+                          checkEq "cancel_subagent response completes out of order"
+                            out4 (.line [.completed "4" "cancel_subagent" cancelResp] [])
+                            pumpStr,
+                          checkEq "abort_and_restore_queue response completes its command"
+                            out5
+                            (.line
+                              [.completed "2" "abort_and_restore_queue" restoreResp] [])
+                            pumpStr,
+                          checkEq "abort_and_deliver_queue response completes its command"
+                            out6
+                            (.line
+                              [.completed "3" "abort_and_deliver_queue" deliverResp] [])
+                            pumpStr,
+                          checkEq "duplicate restore response surfaces stale"
+                            out7
+                            (.line
+                              [.staleCompletion "2" "abort_and_restore_queue"
+                                restoreResp] [])
+                            pumpStr,
+                          checkBool "each abort/cancel command completed exactly once"
+                            (completedCount "2" s7.events == 1
+                              && completedCount "3" s7.events == 1
+                              && completedCount "4" s7.events == 1)
+                            (eventsStr s7.events),
+                          checkEq "queued events keep emission order"
+                            s7.events
+                            [ .completed "1" "negotiate_protocol" negotiateResp,
+                              .completed "4" "cancel_subagent" cancelResp,
+                              .completed "2" "abort_and_restore_queue" restoreResp,
+                              .completed "3" "abort_and_deliver_queue" deliverResp,
+                              .staleCompletion "2" "abort_and_restore_queue"
+                                restoreResp ]
+                            eventsStr,
+                          checkBool "abort/cancel family leaves session reusable and unsettled"
+                            (!s7.stretchOpen && settledCount s7.events == 0
+                              && torn.tornDown)
+                            s!"stretchOpen={s7.stretchOpen} tornDown={torn.tornDown} events={eventsStr s7.events}",
+                          checkEq "action log" current.log expectedLog actionsStr,
+                          checkEq "closeStdin called once"
+                            (closeStdinCount current.log) 1 toString,
+                          checkEq "terminate called once"
+                            (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV25" st.setupError assertions
+
+private def runCV26 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let abortRespBytes ← readBytes "response_abort_3.jsonl"
+  let abortResp ← loadFrame "response_abort_3.jsonl"
+  let abortedBytes ← readBytes "prompt_result_aborted_2.jsonl"
+  let sessionSettledBytes ← readBytes "session_settled.jsonl"
+  let getStateRespBytes ← readBytes "response_get_state_4.jsonl"
+  let getStateResp ← loadFrame "response_get_state_4.jsonl"
+  let promptP := messageParams "first"
+  let promptFrame2 : Frame := .prompt (some "2") promptP
+  let abortFrame3 : Frame := .abort (some "3")
+  let getStateFrame4 : Frame := .get_state (some "4")
+  let budget := 5000
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line abortRespBytes)),
+      .read (.ok (.line abortedBytes)),
+      .read (.ok (.line sessionSettledBytes)),
+      .write (.ok ()),
+      .read (.ok (.line getStateRespBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
+      .readLine none,
+      .write (writeBytes promptFrame2),
+      .readLine none,
+      .write (writeBytes abortFrame3),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .write (writeBytes getStateFrame4),
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (Converse.handshake scriptHooks) fun s0 =>
+      withOk "send prompt succeeds"
+        (Converse.send scriptHooks s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (Converse.pump scriptHooks s1)
+          fun (out2, s2) =>
+          withOk "send abort mid-cycle succeeds"
+            (Converse.send scriptHooks s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (Converse.pump scriptHooks s3)
+              fun (out4, s4) =>
+              withOk "pump unsettled aborted result succeeds"
+                (Converse.pump scriptHooks s4) fun (out5, s5) =>
+                withOk "pump session_settled succeeds"
+                  (Converse.pump scriptHooks s5) fun (out6, s6) =>
+                  withOk "send get_state after abort settle succeeds"
+                    (Converse.send scriptHooks s6 .get_state) fun s7 =>
+                    withOk "pump get_state response succeeds"
+                      (Converse.pump scriptHooks s7) fun (out8, s8) =>
+                      withOk "teardown after deferred abort settle succeeds"
+                        (Converse.teardown scriptHooks budget s8) fun torn => do
+                        let current ← get
+                        pure
+                          [ checkEq "prompt ack completes the prompt command"
+                              out2 (.line [.completed "2" "prompt" promptAck2] [])
+                              pumpStr,
+                            checkEq "abort response completes abort exactly once"
+                              out4 (.line [.completed "3" "abort" abortResp] [])
+                              pumpStr,
+                            checkBool "abort response leaves the stretch open"
+                              (s4.stretchOpen && !s4.engine.settled
+                                && s4.stretchOpeners == ["2"])
+                              s!"stretchOpen={s4.stretchOpen} settled={s4.engine.settled} openers={reprStr s4.stretchOpeners}",
+                            checkEq "aborted result with sessionSettled false completes prompt"
+                              out5
+                              (.line
+                                [.promptCompleted "2" (.result true .aborted none)] [])
+                              pumpStr,
+                            checkBool "deferred settlement keeps the stretch open"
+                              (s5.stretchOpen && !s5.engine.settled
+                                && s5.stretchOpeners == ["2"])
+                              s!"stretchOpen={s5.stretchOpen} settled={s5.engine.settled} openers={reprStr s5.stretchOpeners}",
+                            checkEq "session_settled closes the deferred stretch"
+                              out6 (.line [.settled] []) pumpStr,
+                            checkBool "settlement closes stretch and stores deferred openers cleared"
+                              (!s6.stretchOpen && s6.engine.settled
+                                && s6.stretchOpeners == [])
+                              s!"stretchOpen={s6.stretchOpen} settled={s6.engine.settled} openers={reprStr s6.stretchOpeners}",
+                            checkEq "next command completes after abort settle"
+                              out8
+                              (.line [.completed "4" "get_state" getStateResp] [])
+                              pumpStr,
+                            checkBool "abort and prompt completion counted once"
+                              (completedCount "3" s8.events == 1
+                                && promptCompletedCount "2" s8.events == 1
+                                && completedCount "4" s8.events == 1
+                                && settledCount s8.events == 1)
+                              (eventsStr s8.events),
+                            checkEq "queued events keep emission order"
+                              s8.events
+                              [ .completed "1" "negotiate_protocol" negotiateResp,
+                                .completed "2" "prompt" promptAck2,
+                                .completed "3" "abort" abortResp,
+                                .promptCompleted "2" (.result true .aborted none),
+                                .settled,
+                                .completed "4" "get_state" getStateResp ]
+                              eventsStr,
+                            checkBool "teardown succeeds after deferred abort settle"
+                              (torn.tornDown && !torn.stretchOpen)
+                              s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}",
+                            checkEq "action log" current.log expectedLog actionsStr,
+                            checkEq "closeStdin called once"
+                              (closeStdinCount current.log) 1 toString,
+                            checkEq "terminate called once"
+                              (terminateCount current.log) 1 toString ]
+  let (assertions, st) := runScript program script
+  report "CV26" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← runCV1)
@@ -1969,6 +2489,10 @@ private def run : IO UInt32 := do
   failures := failures + (← runCV20)
   failures := failures + (← runCV21)
   failures := failures + (← runCV22)
+  failures := failures + (← runCV23)
+  failures := failures + (← runCV24)
+  failures := failures + (← runCV25)
+  failures := failures + (← runCV26)
   if failures == 0 then
     IO.println "converse checks: all passed"
     pure 0

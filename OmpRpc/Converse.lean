@@ -37,6 +37,20 @@ re-arms it. A rejected opener removes its id from `stretchOpeners` without a sep
 event, and the stretch closes when the last outstanding opener's failure leaves none;
 failures of non-opening commands leave the stretch untouched.
 
+Abort and cancellation are reported, not decided: the library ships no driving policy
+for when to abort. An abort command's own response completes that submission once under
+its correlation id and is not a settlement event; it never closes a stretch itself. A
+stretch closes only on the settlement observation — a `prompt_result` with `status`
+aborted and `sessionSettled := true` (as the engine emits `promptCompleted` then
+`settled`), or a following `session_settled` — so an aborted prompt's terminal result
+and any deferred settlement are still observed. An aborted prompt's `prompt_result`
+with `sessionSettled := false` leaves the stretch open until the settlement arrives.
+Aborts leave `stretchOpeners` untouched: an abort is not an opener failure, and the
+opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
+`abort_and_*` family, and `cancel_subagent` submit and complete under the same
+exactly-once correlation, and a cancelled `bash` submission completes once without
+disturbing the session.
+
 Over injected `SessionHooks` the monadic driver spawns the child and walks the
 ready/negotiate handshake once (`Converse.handshake`), submits caller commands
 non-blockingly (`Converse.send`), and admits one incoming line per caller-driven
