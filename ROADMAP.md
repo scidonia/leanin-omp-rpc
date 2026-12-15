@@ -37,6 +37,7 @@ and carries the model's actions over the child's stdio with LeanIn.
 | P6 | Conversation message content | P5 |
 | P7 | LeanIn transport package | P3, P5, P6 |
 | P8 | 0.1.0 documentation | P7 |
+| P9 | Transport child reaping | P7 |
 
 Most of the chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -352,13 +353,8 @@ no further than the values it builds arguments from.
       "id": "P8",
       "title": "0.1.0 documentation",
       "outcome": "The README and AGENTS.md describe the shipped 0.1.0 surface — modules, packages, build, and every recorded check command — each claim verified against a clean checkout of the final tree.",
-      "dependsOn": [
-        "P7"
-      ],
-      "ownedPaths": [
-        "README.md",
-        "AGENTS.md"
-      ],
+      "dependsOn": ["P7"],
+      "ownedPaths": ["README.md", "AGENTS.md"],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/p8-docs",
@@ -367,6 +363,23 @@ no further than the values it builds arguments from.
         "every AGENTS.md-recorded check command runs green from the gate"
       ],
       "commit": "docs: record the 0.1.0 surface and checks"
+    },
+    {
+      "id": "P9",
+      "title": "Transport child reaping",
+      "outcome": "Every child the transport spawns is killed and awaited on every path — success and error — with kill and wait failures surfaced as typed errors rather than discarded, so releasing the loop never finds a live owned child and the gate passes deterministically across repeated runs.",
+      "dependsOn": ["P7"],
+      "ownedPaths": ["packages/transport-leanin/", "tests/transport/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p9-reaping",
+      "evidence": [
+        "tests/transport/run.sh: a teardown stress repetition — consecutive spawn, exercise and terminate cycles — completes with no loop-release guard exception",
+        "tests/transport/run.sh: an injected hook-sequence failure still reaps its child before the loop releases",
+        "tests/transport/run.sh: kill and wait failures surface as typed errors instead of being discarded",
+        "the full gate green on consecutive runs after the fix, where the pre-fix race was observed at roughly one run in five"
+      ],
+      "commit": "fix: reap transport children on every path"
     }
   ]
 }
