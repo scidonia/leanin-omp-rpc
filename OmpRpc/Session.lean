@@ -95,7 +95,10 @@ submits `open_session` for the requested session id and verifies the completion'
 decoded `OpenSessionResult.sessionId` matches it. Every other rehydrated field passes
 through unchanged, so in-flight commands and prompts resume by correlation without
 re-submission. A child that does not report the requested session id is refused typed
-as `SessionError.attachSessionUnknown`.
+as `SessionError.attachSessionUnknown`. A state already torn down is refused typed as
+`SessionError.submissionAfterTeardown` before any hook runs, including the spawn: the
+guard is attach's precondition on the rehydrated state, while the constructor is the
+submission path's own refusal.
 
 `Session.snapshot` serializes the rehydratable fields of a `SessionDriverState` to JSON
 and `Session.restore` rebuilds the state from that JSON: the engine's frame limit, next
@@ -1313,8 +1316,12 @@ async def attachBindLoop (ops : HookInterface) (bindId : String)
 
 /-- Attach a rehydrated driver state to a freshly spawned child bound to `sessionId`.
 
-The child is spawned first; a spawn failure raises `SessionError.spawnFailed` without
-running any other hook. The rehydrated state's engine copy has its `negotiated` flag
+A state already torn down raises `SessionError.submissionAfterTeardown` before any
+hook runs, including the spawn: the guard is attach's precondition on the rehydrated
+state, while the constructor is the submission path's own refusal.
+
+Otherwise the child is spawned first; a spawn failure raises `SessionError.spawnFailed`
+without running any other hook. The rehydrated state's engine copy has its `negotiated` flag
 cleared so the child's `ready` frame re-runs the ready/negotiate handshake against the
 existing pending tables, while every other rehydrated field (`submissions`,
 `pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
@@ -1333,26 +1340,29 @@ completion reporting another session id raises
 `SessionError.attachSessionUnknown sessionId`. -/
 async def attach (ops : HookInterface) (sessionId : String)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
-  let spawned : Except String Unit :=
-    await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
-  match spawned with
-  | .error detail => throw (.spawnFailed detail)
-  | .ok () =>
-      let s0 : SessionDriverState :=
-        { state with engine := { state.engine with negotiated := false } }
-      let s1 : SessionDriverState :=
-        await (attachNegotiateLoop.run ops s0)
-      let bindId : String := toString s1.engine.nextId
-      let s2 : SessionDriverState :=
-        await (send.run ops s1
-          (.open_session { sessionDir := none, sessionId := some sessionId,
-                           provider := none, modelId := none }))
-      let s3 : SessionDriverState :=
-        await (attachBindLoop.run ops bindId s2)
-      if bindVerified bindId sessionId s3.events then
-        return s3
-      else
-        throw (.attachSessionUnknown sessionId)
+  if state.tornDown then
+    throw (.submissionAfterTeardown)
+  else
+    let spawned : Except String Unit :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
+    match spawned with
+    | .error detail => throw (.spawnFailed detail)
+    | .ok () =>
+        let s0 : SessionDriverState :=
+          { state with engine := { state.engine with negotiated := false } }
+        let s1 : SessionDriverState :=
+          await (attachNegotiateLoop.run ops s0)
+        let _bindId : String := toString s1.engine.nextId
+        let s2 : SessionDriverState :=
+          await (send.run ops s1
+            (.open_session { sessionDir := none, sessionId := some sessionId,
+                             provider := none, modelId := none }))
+        let s3 : SessionDriverState :=
+          await (attachBindLoop.run ops _bindId s2)
+        if bindVerified _bindId sessionId s3.events then
+          return s3
+        else
+          throw (.attachSessionUnknown sessionId)
 
 /-! ## State snapshot and restore -/
 
@@ -1478,12 +1488,12 @@ private def decodeSubmission (ctx : String) (j : Lean.Json) :
   let status ← decodeSnapshotField ctx o "status" decodeSubmissionState
   pure (id, { command := command, status := status })
 
-private def decodeMessageAssembly (ctx : String) (j : Lean.Json) :
-    Except String (Option String × AssistantMessage) := do
+private def decodeMessageAssembly (ctx : String) (maxFrameBytes : Nat)
+    (j : Lean.Json) : Except String (Option String × AssistantMessage) := do
   let o ← decodeSnapshotObj ctx j
   let messageId ← decodeSnapshotField ctx o "messageId" decodeSnapshotOptionalString
   let encoded ← decodeSnapshotField ctx o "message" decodeSnapshotString
-  match decodeFrame defaultMaxFrameBytes (String.toUTF8 encoded) with
+  match decodeFrame maxFrameBytes (String.toUTF8 encoded) with
   | .ok (.message_end (.assistant message) _) => pure (messageId, message)
   | .ok _ =>
       .error s!"{ctx}.message: expected an assistant message_end frame, got \
@@ -1532,9 +1542,9 @@ def snapshot (state : SessionDriverState) : Lean.Json :=
 /-- Rebuild a driver state from the JSON object `Session.snapshot` produces. Every
 serialized field is restored in order (pending tables, submissions, message
 assemblies, stretch bookkeeping, teardown flag), each assistant message payload is
-recovered by decoding its embedded `message_end` frame under `defaultMaxFrameBytes`,
-and the accumulator is rebuilt by folding `apply` over `.done` events carrying the
-decoded messages so entry order is preserved.
+recovered by decoding its embedded `message_end` frame under the snapshot's recorded
+`maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply` over
+`.done` events carrying the decoded messages so entry order is preserved.
 
 The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
 chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a
@@ -1562,7 +1572,7 @@ def restore (json : Lean.Json) : Except String SessionDriverState := do
   let assemblerCap ← decodeSnapshotField ctx o "assemblerMaxReassembledBytes"
     decodeSnapshotNat
   let messageAssemblies ← decodeSnapshotField ctx o "messageAssemblies"
-    (decodeSnapshotList decodeMessageAssembly)
+    (decodeSnapshotList (fun c => decodeMessageAssembly c maxFrameBytes))
   let submissions ← decodeSnapshotField ctx o "submissions"
     (decodeSnapshotList decodeSubmission)
   let stretchOpen ← decodeSnapshotField ctx o "stretchOpen" decodeSnapshotBool

@@ -12,15 +12,16 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries thirteen record sections — the pure submission/correlation core (SS1–SS10), the
+carries fifteen record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
 machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
 completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with the no-data
 ack amendment (SS35), session attach (SS36), the attach typed refusal (SS37), teardown
-after attach (SS38), and state snapshot and restore (SS39). The scenarios SS1–SS39 and
-fixtures below are the pinned contract surface; the observed red and green results
-against each base are run records, not recorded here.
+after attach (SS38), state snapshot and restore (SS39) with its decode-limit amendment
+(SS39b), and attach precondition discipline (SS40). The scenarios SS1–SS40 and fixtures
+below are the pinned contract surface; the observed red and green results against each
+base are run records, not recorded here.
 
 ## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
@@ -1693,3 +1694,100 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   survive a serialize/restore round-trip faithfully enough to BEq, the ephemeral queues reset, a
   malformed snapshot refuses instead of defaulting, and the one honest divergence (block
   renumbering for non-contiguous streams) is exactly the documented caveat, not a hidden loss.
+
+## Decision record amendment — snapshot decode limit (SS39b)
+
+- **Amended behavior:** `Session.restore` decodes each embedded `message_end` frame under the
+  snapshot's own recorded `maxFrameBytes` frame limit instead of the default 1 MiB limit. No
+  field-order change: `maxFrameBytes` is the first field `restore` deserializes, before
+  `messageAssemblies`.
+- **Why the amendment:** a child advertising a frame limit above 1 MiB makes larger mid-flight
+  assemblies legitimately reachable — the engine honors any advertised limit — so a
+  legitimately-held state failed to rehydrate, with the hardcoded decode cap refusing it typed
+  (`WireError.frameTooLarge` inside the `"session snapshot"` error) and the failure documented
+  nowhere. The round-trip outcome now holds for every limit the driver honored live.
+- **Reachability: `red`.** Nominated pre-fix revision: the commit before the fix landed
+  (`2dea8d24f4a10a8bece6c562432681bf77b8689b`). The scenario's assertion group fails there with
+  exactly that typed refusal against a state the driver legitimately holds under the advertised
+  limit; the same scenario bytes are pinned green on the fixed tree. Reconstruction ran in an
+  isolated `git archive` copy of the pre-fix revision; scenario bytes are identical between the
+  red and green runs.
+
+### SS39b — An assembly held under the advertised limit rehydrates
+
+- **Actor:** a session caller driving `Session.snapshot` and `Session.restore` from
+  `session_check` over the pure core, with no hooks.
+- **Boundary:** `Session.restore`'s embedded-frame decode limit on the public driver surface; the
+  restored state and the refusal message are the external boundary the scenario observes.
+- **Given:** a mid-flight state built by real machines over an inline `ready` frame advertising
+  `maxFrameBytes := 2097152` (asserted onto the built state), then a prompt submission and inline
+  streaming frames advancing an in-flight assembly whose text is `String.replicate`-constructed
+  to 1100376 bytes (asserted `> defaultMaxFrameBytes`), so the assembly exceeds the default limit
+  while sitting under the advertised one; the queued event list is non-empty.
+- **When:** `Session.snapshot` of the state, then `Session.restore` of the JSON object.
+- **Then:** `.ok restored` where the restored accumulator's public snapshot equals the original's
+  entry list with `assemble?`-equal messages, and
+  `restored == { original with events := [], parseErrors := [] }` by BEq; both error paths are
+  explicit failing assertions.
+- **Why:** the decode limit a snapshot obeys is the limit the session itself advertised — a
+  state the driver legitimately holds always rehydrates, not only one assembled under the
+  default limit.
+
+## Decision record — attach precondition discipline (SS40)
+
+- **Reachability: `red`.** Nominated pre-fix revision: the item head before the guard lands (the
+  lead names the exact commit at commissioning; at decision time `2dea8d2`). The boundary —
+  `Session.attach` over the public surface — exists at that revision, but the precondition guard
+  does not exist under any name: attach runs real hooks (spawn; readLine none for the ready
+  frame; write of the negotiate reply) and only then fails typed mid-machine with
+  `submissionAfterTeardown`, leaking the spawned child. Expected failure: the scenario's exact
+  action-log assertion (`current.log == []`) fails at the pre-fix revision because hooks ran —
+  that failing observation is the red; the typed-constructor assertion alone passes pre-fix (the
+  same constructor surfaces mid-machine) and is necessary but not sufficient. Reconstruction:
+  `git archive <pre-fix revision> | tar -x -C <fresh temporary directory outside the
+  repository>`, run the scenario there, capture the log-equality failure; then the same scenario
+  bytes green on the fixed tree, pinned green on the final bytes. The scenario's script is
+  provisioned for the pre-fix path (spawn ok; read ready; write ok) so the pre-fix run executes
+  real hooks; post-fix the guard refuses before any hook and the script goes unused (unused
+  pending entries are not a setup failure — the harness fails loudly only on a hook call with no
+  scripted entry).
+- **Ruling (what the fix implements):** attach joins the library's precondition-guard discipline:
+  a torn-down state refuses typed (`submissionAfterTeardown` — attach is a submission path) with
+  zero hooks before any spawn, mirroring `teardown`'s zero-hook refusals (SS17/SS19). Without it,
+  attach over a torn-down state leaks the spawned child after real side effects.
+- **Mock shape (extends the driver mock):** the torn-down state is built inside the same
+  `runScript` program by real machines — `handshakeM`; `sendM .get_state` (id "2"); `pumpM` →
+  `response_get_state_2`; `teardownM budget` (closeStdin; one armed read at `some budget` → EOF;
+  terminate; `tornDown := true`) — never hand-built. The attach attempt runs over a fresh script
+  provisioned spawn/read/write. All existing fixtures; none new. No real child, network, model,
+  or clock.
+- **Relational assertions (extends the driver forms):** the refusal asserts the exact typed
+  constructor (`.submissionAfterTeardown`) beside the whole-log assertion `log == []` with
+  `closeStdinCount == 0` and `terminateCount == 0` — binding "no hook runs" to the full log, the
+  assertion that carries the red; the error arm is matched exclusively (an `.ok` arm is an
+  explicit failing assertion); the same torn-down state refuses a plain `sendM .abort` with the
+  same constructor as the control proving the state really is torn down before attach runs.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the attach precondition guard); check
+  source, record, fixtures, runner, and package files as the first record section lists; no
+  fixtures added (47 total stays).
+- **Focused command (runs SS1–SS40 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS40 — Attach refuses a torn-down state before any hook
+
+- **Actor:** a session caller driving `Session.attach` from `session_check` over the scripted
+  `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.attach`'s precondition discipline on the public driver surface; the typed
+  refusal and the recorded hook-action log are the external boundary the scenario observes.
+- **Given:** a torn-down state built by real machines — handshake (negotiate id "1"); `sendM
+  .get_state` (id "2"); `pumpM` → `response_get_state_2`; `teardownM budget` succeeding with
+  `tornDown := true` — then a fresh script provisioned spawn ok; read ready; write ok, as if the
+  child were cooperative.
+- **When:** `Session.attach` over the scripted hooks with session id `"sess-1"` on the torn-down
+  state.
+- **Then:** exactly `.error .submissionAfterTeardown` — the constructor the submission path owns —
+  with the action log exactly empty, `closeStdinCount == 0`, `terminateCount == 0`, and no driver
+  state returned; the control `sendM .abort` on the same state refuses with the same constructor.
+- **Why:** a torn-down session is closed to every submission path, including attach: the refusal
+  is typed, precondition-guarded, and hook-free, so no child is ever spawned against a session
+  that has already torn down — the same discipline `teardown` has always obeyed.

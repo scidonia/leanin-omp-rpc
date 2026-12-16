@@ -4325,6 +4325,150 @@ private def runSS39 : IO Nat := do
       report "SS39" none
         (honestAssertions ++ refusalAssertions ++ caveatAssertions)
 
+private def runSS39b : IO Nat := do
+  let advertisedLimit : Int := 2097152
+  let advertisedCap : Int := 67108864
+  let readyFrame : Frame :=
+    .ready (some 1) (some [1, 2]) (some advertisedLimit) (some advertisedCap)
+      (some true)
+  let hugeText : String := String.ofList (List.replicate 1100000 'a')
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHuge := streamMessage hugeText 0 none
+  let buildState : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart 0 partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHuge)
+        (.textDelta 0 hugeText partialHuge) (some "msg-1"))
+    pure deltaStep.state
+  match buildState with
+  | .error message => report "SS39b" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let fixtureAssertions : List Assertion :=
+        [ checkEq "advertised ready records the advertised frame limit"
+            st.engine.maxFrameBytes 2097152 toString,
+          checkBool "in-flight assembly text exceeds the default frame limit"
+            (hugeText.length > defaultMaxFrameBytes)
+            s!"textLength={hugeText.length} defaultLimit={defaultMaxFrameBytes}",
+          checkBool "in-flight assembly is held for msg-1"
+            ((AssistantMessageAccumulator.assemble? st.engine.messageAssembly
+              (some "msg-1")).isSome)
+            s!"entries={AssistantMessageAccumulator.snapshot st.engine.messageAssembly |>.length}" ]
+      let roundTripAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "advertised-limit snapshot restores to ok" false
+                s!"error={reprStr err}",
+              checkBool "advertised-limit restore full-state BEq round-trip" false
+                s!"restore refused: {reprStr err}" ]
+        | .ok restored =>
+            [ checkBool "advertised-limit snapshot restores to ok" true "restored",
+              checkEq "advertised-limit restore full-state BEq round-trip"
+                restored projected stateBrief ]
+      report "SS39b" none (fixtureAssertions ++ roundTripAssertions)
+
+private def runSS40 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let getState2Bytes ← readBytes "response_get_state_2.jsonl"
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let setupScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line getState2Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let setupProgram :
+      ScriptM (List Assertion × Option SessionDriverState) := do
+    match ← handshakeM with
+    | .error err =>
+        pure ([checkBool "handshake succeeds" false
+          (sessionResultStr (.error err))], none)
+    | .ok s0 =>
+        match ← sendM s0 .get_state with
+        | .error err =>
+            pure ([checkBool "send get_state succeeds" false
+              (sessionResultStr (.error err))], none)
+        | .ok s1 =>
+            match ← pumpM s1 with
+            | .error err =>
+                pure ([checkBool "pump get_state response succeeds" false
+                  (pumpResultStr (.error err))], none)
+            | .ok (_, s2) =>
+                match ← teardownM budget s2 with
+                | .error err =>
+                    pure ([checkBool "teardown succeeds" false
+                      (sessionResultStr (.error err))], none)
+                | .ok torn =>
+                    pure
+                      ([checkBool "setup builds a torn-down state"
+                          (torn.tornDown && !torn.stretchOpen)
+                          s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}"],
+                       some torn)
+  let attachScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()) ]
+  let ((setupAssertions, tornState), setupSt) ← runScript setupProgram setupScript
+  match tornState with
+  | none =>
+      let missing := checkBool "torn-down setup produced a state" false
+        (match setupSt.setupError with
+          | some message => s!"setup failure: {message}"
+          | none => "setup returned no state")
+      report "SS40" setupSt.setupError (setupAssertions ++ [missing])
+  | some torn =>
+      let attachProgram : ScriptM (List Assertion) := do
+        match ← attachM requestedSessionId torn with
+        | .ok state => do
+            let current ← get
+            pure
+              [ checkBool "attach on a torn-down state must refuse" false
+                  s!"returned ok({stateBrief state}) log={actionsStr current.log}",
+                checkEq "attach on torn-down state runs no hook"
+                  current.log ([] : List ScriptAction) actionsStr ]
+        | .error err => do
+            let current ← get
+            let attachLog := current.log
+            let controlResult ← sendM torn .abort
+            let afterControl ← get
+            let controlRefused :=
+              match controlResult with
+              | .error (.submissionAfterTeardown) => true
+              | _ => false
+            pure
+              [ checkEq "attach on torn-down state refuses with submissionAfterTeardown"
+                  err .submissionAfterTeardown (fun e => reprStr e),
+                checkEq "attach on torn-down state runs no hook"
+                  attachLog ([] : List ScriptAction) actionsStr,
+                checkEq "attach refusal calls closeStdin zero times"
+                  (closeStdinCount attachLog) 0 toString,
+                checkEq "attach refusal calls terminate zero times"
+                  (terminateCount attachLog) 0 toString,
+                checkBool "control send abort on torn-down state refuses typed"
+                  controlRefused (sessionResultStr controlResult),
+                checkEq "control send refusal runs no hook"
+                  afterControl.log attachLog actionsStr ]
+      let (assertions, attachSt) ← runScript attachProgram attachScript
+      let setupError := mergeSetupErrors [setupSt, attachSt]
+      report "SS40" setupError (setupAssertions ++ assertions)
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -4367,6 +4511,8 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS37)
   failures := failures + (← runSS38)
   failures := failures + (← runSS39)
+  failures := failures + (← runSS39b)
+  failures := failures + (← runSS40)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
