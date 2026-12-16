@@ -1,0 +1,1 @@
+{"id":"4","type":"response","command":"open_session","success":true,"data":{"cancelled":false,"resumed":true,"sessionId":"sess-1"}}

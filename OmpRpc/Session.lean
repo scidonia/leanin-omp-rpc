@@ -90,6 +90,37 @@ encoded JSONL line including its trailing newline, recoverable decode failures
 accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
 raised `SessionError`.
 
+`Session.attach` binds a rehydrated driver state to a freshly spawned child: it spawns
+the child, clears the rehydrated engine's `negotiated` flag so the child's `ready`
+frame re-runs the ready/negotiate handshake against the existing pending tables, then
+submits `open_session` for the requested session id and verifies the completion's
+decoded `OpenSessionResult.sessionId` matches it. Every other rehydrated field passes
+through unchanged, so in-flight commands and prompts resume by correlation without
+re-submission. A child that does not report the requested session id is refused typed
+as `SessionError.attachSessionUnknown`. A state already torn down is refused typed as
+`SessionError.submissionAfterTeardown` before any hook runs, including the spawn: the
+guard is attach's precondition on the rehydrated state, while the constructor is the
+submission path's own refusal.
+
+`Session.snapshot` serializes the rehydratable fields of a `SessionDriverState` to JSON
+and `Session.restore` rebuilds the state from that JSON: the engine's frame limit, next
+correlation id, pending command and prompt tables, negotiated/capability/settled flags,
+the assembler's reassembly cap, the in-flight message assemblies, the driver-side
+submission registry, the settlement stretch and openers, and the teardown flag. Each
+in-flight assistant message travels as the wire encoding of a `message_end` frame and is
+recovered through the public frame codec. A snapshot is valid only between complete
+intakes: a state whose chunk assembler holds a pending sequence cannot be captured
+faithfully (`ChunkAssembler.pending` is private), so restore resets the assembler to
+idle at the recorded reassembly cap. The queued observation events and typed parse
+errors are ephemeral and restore empty; the accumulator is rebuilt from the recorded
+message assemblies through `apply` over `.done` events, preserving entry order.
+Rebuilding through `.done` renumbers each restored assembly's content blocks from
+zero, so if the original stream used non-contiguous `contentIndex` values, subsequent
+deltas for that message target the renumbered blocks and the rebuilt assembly diverges;
+`message_end` remains authoritative and the engine's existing `messageMismatch`
+observation reports the divergence. Snapshots are exact for contiguous streams (the
+protocol's real shape, anchored by SS28-SS29).
+
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
 completed, with no hook call. After the final settle it closes stdin, drains the
@@ -220,6 +251,10 @@ inductive SessionError where
   | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
+  /-- The freshly spawned child's `open_session` completion did not report the
+  requested session id: the bind failed, was refused, or decoded to a different
+  session id. -/
+  | attachSessionUnknown (sessionId : String)
   /-- The raw machine-level failure carrier for an `IO.Error` entering the raise
   channel through `IntoRaise`. -/
   | hookFailed (detail : String)
@@ -251,6 +286,8 @@ instance : LeanIn.Runtime.OutOfRaise SessionError where
         IO.userError "SessionError.shutdownDeadlineExpired"
     | .engineFailed error =>
         IO.userError s!"SessionError.engineFailed {reprStr error}"
+    | .attachSessionUnknown sessionId =>
+        IO.userError s!"SessionError.attachSessionUnknown {sessionId}"
     | .hookFailed detail =>
         IO.userError s!"SessionError.hookFailed {detail}"
 
@@ -1205,5 +1242,373 @@ async def teardown (ops : HookInterface) (budget : Nat)
         let _reaped : Unit :=
           await (LeanIn.Async.Machine.awaitOp ops (HookOp.terminate))
         throw caught
+
+/-- Whether the submission under `id` has reached its terminal response in the
+driver-side completion registry. -/
+private def submissionFinished (id : String) (state : SessionDriverState) : Bool :=
+  match findSubmission id state.submissions with
+  | some record => record.status == .finished
+  | none => false
+
+/-- Whether the state's queued events carry a verified `open_session` completion under
+`bindId` whose decoded payload reports the requested `sessionId`. -/
+private def bindVerified (bindId sessionId : String) (events : List SessionEvent) : Bool :=
+  events.any fun event =>
+    match event with
+    | .completed id _ _ =>
+        id == bindId &&
+          match completedOpenSession? event with
+          | some result => result.sessionId == sessionId
+          | none => false
+    | _ => false
+
+/-- Read unarmed lines one at a time until the freshly spawned child's `ready` frame
+renegotiates the protocol on the rehydrated state, decoding, stepping, and writing
+engine replies like intake. Recoverable decode failures accumulate in `parseErrors`;
+read failures, EOF, and engine refusals raise typed. -/
+async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
+    SessionDriverState raises SessionError := do
+  if state.engine.negotiated then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach negotiation completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Read unarmed lines one at a time until the bind submission under `bindId` is
+finished in the driver-side completion registry, decoding, stepping, and writing engine
+replies like intake. Recoverable decode failures accumulate in `parseErrors`; read
+failures, EOF, and engine refusals raise typed. -/
+async def attachBindLoop (ops : HookInterface) (bindId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if submissionFinished bindId state then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach bind completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Attach a rehydrated driver state to a freshly spawned child bound to `sessionId`.
+
+A state already torn down raises `SessionError.submissionAfterTeardown` before any
+hook runs, including the spawn: the guard is attach's precondition on the rehydrated
+state, while the constructor is the submission path's own refusal.
+
+Otherwise the child is spawned first; a spawn failure raises `SessionError.spawnFailed`
+without running any other hook. The rehydrated state's engine copy has its `negotiated` flag
+cleared so the child's `ready` frame re-runs the ready/negotiate handshake against the
+existing pending tables, while every other rehydrated field (`submissions`,
+`pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
+`messageAssembly`, `nextId`, `settled`, `tornDown`) passes through untouched. The
+machine reads unarmed lines and writes each engine reply immediately until the engine
+has negotiated again — a dedicated loop, not `handshakeLoop`, because a rehydrated
+state may still hold in-flight pending commands.
+
+It then submits `open_session` for `sessionId` with no session directory, provider, or
+model override, writes its frame, and reads unarmed lines — same decode/step/reply
+discipline, recoverable parse failures accumulating in `parseErrors` — until the bind
+submission's own correlation id is finished in `submissions`. The bind outcome is
+verified from the state's queued events: an `open_session` completion whose decoded
+payload reports `sessionId` returns the bound state; a failure, refused completion, or a
+completion reporting another session id raises
+`SessionError.attachSessionUnknown sessionId`. -/
+async def attach (ops : HookInterface) (sessionId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if state.tornDown then
+    throw (.submissionAfterTeardown)
+  else
+    let spawned : Except String Unit :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
+    match spawned with
+    | .error detail => throw (.spawnFailed detail)
+    | .ok () =>
+        let s0 : SessionDriverState :=
+          { state with engine := { state.engine with negotiated := false } }
+        let s1 : SessionDriverState :=
+          await (attachNegotiateLoop.run ops s0)
+        let _bindId : String := toString s1.engine.nextId
+        let s2 : SessionDriverState :=
+          await (send.run ops s1
+            (.open_session { sessionDir := none, sessionId := some sessionId,
+                             provider := none, modelId := none }))
+        let s3 : SessionDriverState :=
+          await (attachBindLoop.run ops _bindId s2)
+        if bindVerified _bindId sessionId s3.events then
+          return s3
+        else
+          throw (.attachSessionUnknown sessionId)
+
+/-! ## State snapshot and restore -/
+
+private abbrev JObject := Std.TreeMap.Raw String Lean.Json compare
+
+private def jsonStr (s : String) : Lean.Json := .str s
+
+private def jsonBool (b : Bool) : Lean.Json := .bool b
+
+private def jsonNat (n : Nat) : Lean.Json := .num (Lean.JsonNumber.fromNat n)
+
+private def jsonArray {α} (encode : α → Lean.Json) (values : List α) : Lean.Json :=
+  .arr (values.map encode).toArray
+
+private def encodeSubmissionState : SubmissionState → String
+  | .awaiting => "awaiting"
+  | .finished => "finished"
+
+private def encodePromptProgress : PromptProgress → String
+  | .awaitingResult => "awaitingResult"
+  | .completed => "completed"
+
+private def encodeMessageId : Option String → Lean.Json
+  | none => .null
+  | some id => jsonStr id
+
+private def encodePendingCommand (entry : String × String) : Lean.Json :=
+  Lean.Json.mkObj [("id", jsonStr entry.1), ("command", jsonStr entry.2)]
+
+private def encodePendingPrompt (entry : String × PromptProgress) : Lean.Json :=
+  Lean.Json.mkObj
+    [("id", jsonStr entry.1), ("progress", jsonStr (encodePromptProgress entry.2))]
+
+private def encodeSubmission (entry : String × SubmissionRecord) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("id", jsonStr entry.1),
+    ("command", jsonStr entry.2.command),
+    ("status", jsonStr (encodeSubmissionState entry.2.status))
+  ]
+
+private def encodeMessageAssembly (entry : Option String × AssistantMessage) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("messageId", encodeMessageId entry.1),
+    ("message", jsonStr (encodeFrame (.message_end (.assistant entry.2) none)))
+  ]
+
+private def snapshotShapeError (ctx : String) (j : Lean.Json) (expected : String) :
+    Except String α :=
+  .error s!"{ctx}: expected {expected}, got {Lean.Json.compress j}"
+
+private def decodeSnapshotObj (ctx : String) : Lean.Json → Except String JObject
+  | .obj o => .ok o
+  | j => snapshotShapeError ctx j "object"
+
+private def snapshotField (ctx : String) (o : JObject) (key : String) :
+    Except String Lean.Json :=
+  match o.get? key with
+  | some value => .ok value
+  | none => .error s!"{ctx}: missing field '{key}'"
+
+private def decodeSnapshotField {α} (ctx : String) (o : JObject) (key : String)
+    (decode : String → Lean.Json → Except String α) : Except String α := do
+  let value ← snapshotField ctx o key
+  decode s!"{ctx}.{key}" value
+
+private def decodeSnapshotString (ctx : String) : Lean.Json → Except String String
+  | .str s => .ok s
+  | j => snapshotShapeError ctx j "string"
+
+private def decodeSnapshotBool (ctx : String) : Lean.Json → Except String Bool
+  | .bool b => .ok b
+  | j => snapshotShapeError ctx j "boolean"
+
+private def decodeSnapshotNat (ctx : String) (j : Lean.Json) : Except String Nat :=
+  match j.getNat? with
+  | .ok n => .ok n
+  | .error error => .error s!"{ctx}: {error}"
+
+private def decodeSnapshotOptionalString (ctx : String) :
+    Lean.Json → Except String (Option String)
+  | .null => .ok none
+  | .str s => .ok (some s)
+  | j => snapshotShapeError ctx j "null or string"
+
+private def decodeSnapshotList {α} (decode : String → Lean.Json → Except String α) :
+    String → Lean.Json → Except String (List α)
+  | ctx, .arr entries => entries.toList.mapM (decode ctx)
+  | ctx, j => snapshotShapeError ctx j "array"
+
+private def decodeSubmissionState (ctx : String) : Lean.Json → Except String SubmissionState
+  | .str "awaiting" => .ok .awaiting
+  | .str "finished" => .ok .finished
+  | .str other =>
+      .error s!"{ctx}: expected 'awaiting' or 'finished', got '{other}'"
+  | j => snapshotShapeError ctx j "string"
+
+private def decodePromptProgress (ctx : String) : Lean.Json → Except String PromptProgress
+  | .str "awaitingResult" => .ok .awaitingResult
+  | .str "completed" => .ok .completed
+  | .str other =>
+      .error s!"{ctx}: expected 'awaitingResult' or 'completed', got '{other}'"
+  | j => snapshotShapeError ctx j "string"
+
+private def decodePendingCommand (ctx : String) (j : Lean.Json) :
+    Except String (String × String) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let command ← decodeSnapshotField ctx o "command" decodeSnapshotString
+  pure (id, command)
+
+private def decodePendingPrompt (ctx : String) (j : Lean.Json) :
+    Except String (String × PromptProgress) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let progress ← decodeSnapshotField ctx o "progress" decodePromptProgress
+  pure (id, progress)
+
+private def decodeSubmission (ctx : String) (j : Lean.Json) :
+    Except String (String × SubmissionRecord) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let command ← decodeSnapshotField ctx o "command" decodeSnapshotString
+  let status ← decodeSnapshotField ctx o "status" decodeSubmissionState
+  pure (id, { command := command, status := status })
+
+private def decodeMessageAssembly (ctx : String) (maxFrameBytes : Nat)
+    (j : Lean.Json) : Except String (Option String × AssistantMessage) := do
+  let o ← decodeSnapshotObj ctx j
+  let messageId ← decodeSnapshotField ctx o "messageId" decodeSnapshotOptionalString
+  let encoded ← decodeSnapshotField ctx o "message" decodeSnapshotString
+  match decodeFrame maxFrameBytes (String.toUTF8 encoded) with
+  | .ok (.message_end (.assistant message) _) => pure (messageId, message)
+  | .ok _ =>
+      .error s!"{ctx}.message: expected an assistant message_end frame, got \
+        {Lean.Json.compress (Lean.Json.str encoded)}"
+  | .error error =>
+      .error s!"{ctx}.message: invalid encoded assistant message: {reprStr error}"
+
+/-- Serialize the rehydratable fields of a driver state to a JSON object: the engine's
+`maxFrameBytes`, `nextId`, `pendingCommands`, `pendingPrompts`, `negotiated`,
+`supportsBashExcludeFromContext` and `settled`; the assembler's
+`maxReassembledBytes` cap; the in-flight message assemblies (`messageId` and a
+`message_end` wire encoding of each assembled `AssistantMessage`); `submissions`
+(command and status); `stretchOpen`, `stretchOpeners` and `tornDown`.
+
+A snapshot is valid only between complete intakes: the chunk assembler must be idle
+(no pending chunk sequence), because `ChunkAssembler.pending` is private and the
+snapshot records only its public reassembly cap. `events` and `parseErrors` are
+ephemeral and are not serialized.
+
+A restored snapshot rebuilds each in-flight assembly through a `.done` event, which
+renumbers content blocks from zero: if the original stream used non-contiguous
+`contentIndex` values, subsequent deltas for that message target the renumbered blocks
+and the rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence. Snapshots are exact for
+contiguous streams, the protocol's real shape anchored by SS28-SS29. -/
+def snapshot (state : SessionDriverState) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("maxFrameBytes", jsonNat state.engine.maxFrameBytes),
+    ("nextId", jsonNat state.engine.nextId),
+    ("pendingCommands", jsonArray encodePendingCommand state.engine.pendingCommands),
+    ("pendingPrompts", jsonArray encodePendingPrompt state.engine.pendingPrompts),
+    ("negotiated", jsonBool state.engine.negotiated),
+    ("supportsBashExcludeFromContext",
+      jsonBool state.engine.supportsBashExcludeFromContext),
+    ("settled", jsonBool state.engine.settled),
+    ("assemblerMaxReassembledBytes",
+      jsonNat state.engine.assembler.maxReassembledBytes),
+    ("messageAssemblies",
+      jsonArray encodeMessageAssembly state.engine.messageAssembly.snapshot),
+    ("submissions", jsonArray encodeSubmission state.submissions),
+    ("stretchOpen", jsonBool state.stretchOpen),
+    ("stretchOpeners", jsonArray jsonStr state.stretchOpeners),
+    ("tornDown", jsonBool state.tornDown)
+  ]
+
+/-- Rebuild a driver state from the JSON object `Session.snapshot` produces. Every
+serialized field is restored in order (pending tables, submissions, message
+assemblies, stretch bookkeeping, teardown flag), each assistant message payload is
+recovered by decoding its embedded `message_end` frame under the snapshot's recorded
+`maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply` over
+`.done` events carrying the decoded messages so entry order is preserved.
+
+The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
+chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a
+snapshot is valid only between complete intakes, so no partial chunk sequence is
+carried across. Rebuilding each in-flight assembly through `.done` renumbers its
+content blocks from zero: if the original stream used non-contiguous `contentIndex`
+values, subsequent deltas for that message target the renumbered blocks and the
+rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence; snapshots are exact for
+contiguous streams (the protocol's real shape, anchored by SS28-SS29). A malformed
+snapshot raises a descriptive `Except String` error. -/
+def restore (json : Lean.Json) : Except String SessionDriverState := do
+  let ctx := "session snapshot"
+  let o ← decodeSnapshotObj ctx json
+  let maxFrameBytes ← decodeSnapshotField ctx o "maxFrameBytes" decodeSnapshotNat
+  let nextId ← decodeSnapshotField ctx o "nextId" decodeSnapshotNat
+  let pendingCommands ← decodeSnapshotField ctx o "pendingCommands"
+    (decodeSnapshotList decodePendingCommand)
+  let pendingPrompts ← decodeSnapshotField ctx o "pendingPrompts"
+    (decodeSnapshotList decodePendingPrompt)
+  let negotiated ← decodeSnapshotField ctx o "negotiated" decodeSnapshotBool
+  let supportsBashExcludeFromContext ← decodeSnapshotField ctx o
+    "supportsBashExcludeFromContext" decodeSnapshotBool
+  let settled ← decodeSnapshotField ctx o "settled" decodeSnapshotBool
+  let assemblerCap ← decodeSnapshotField ctx o "assemblerMaxReassembledBytes"
+    decodeSnapshotNat
+  let messageAssemblies ← decodeSnapshotField ctx o "messageAssemblies"
+    (decodeSnapshotList (fun c => decodeMessageAssembly c maxFrameBytes))
+  let submissions ← decodeSnapshotField ctx o "submissions"
+    (decodeSnapshotList decodeSubmission)
+  let stretchOpen ← decodeSnapshotField ctx o "stretchOpen" decodeSnapshotBool
+  let stretchOpeners ← decodeSnapshotField ctx o "stretchOpeners"
+    (decodeSnapshotList decodeSnapshotString)
+  let tornDown ← decodeSnapshotField ctx o "tornDown" decodeSnapshotBool
+  let messageAssembly :=
+    messageAssemblies.foldl
+      (fun acc entry => acc.apply entry.1 (.done .stop entry.2))
+      AssistantMessageAccumulator.new
+  pure {
+    engine := {
+      assembler := ChunkAssembler.new assemblerCap
+      maxFrameBytes := maxFrameBytes
+      nextId := nextId
+      pendingCommands := pendingCommands
+      pendingPrompts := pendingPrompts
+      negotiated := negotiated
+      supportsBashExcludeFromContext := supportsBashExcludeFromContext
+      settled := settled
+      messageAssembly := messageAssembly
+    }
+    submissions := submissions
+    events := []
+    stretchOpen := stretchOpen
+    stretchOpeners := stretchOpeners
+    tornDown := tornDown
+    parseErrors := []
+  }
 
 end Session

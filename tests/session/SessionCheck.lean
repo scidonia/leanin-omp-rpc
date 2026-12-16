@@ -898,6 +898,11 @@ private def pumpM (state : SessionDriverState) :
     ScriptM (Except SessionError (SessionPump × SessionDriverState)) :=
   runMachine (fun hooks completion => Session.pump.run hooks state completion)
 
+private def attachM (sessionId : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion =>
+    Session.attach.run hooks sessionId state completion)
+
 private def teardownM (budget : Nat) (state : SessionDriverState) :
     ScriptM (Except SessionError SessionDriverState) :=
   runMachine (fun hooks completion =>
@@ -3820,6 +3825,742 @@ private def runSS42 : IO Nat :=
   runTier3Kind "SS42" "event_extension_ui_request.jsonl" "extension_ui_request"
     .extensionUiRequest
 
+private def runSS44 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let steer2Bytes ← readBytes "response_steer_2.jsonl"
+  let steer2 ← loadFrame "response_steer_2.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line steer2Bytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let optionStatusStr : Option SubmissionState → String
+    | some status => statusStr status
+    | none => "none"
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 =>
+        withOk "attach succeeds" (attachM requestedSessionId s1) fun sAttached =>
+          withOk "pump steer response succeeds" (pumpM sAttached)
+            fun (pumpOut, sFinal) => do
+              let current ← get
+              let attachStage := (current.log.drop 5).take 6
+              let openSessionId? : Option String :=
+                match sAttached.events.filter (fun event =>
+                    match event with
+                    | .completed id _ _ => id == "4"
+                    | _ => false) with
+                | [event] =>
+                    (Session.completedOpenSession? event).map
+                      (fun result => result.sessionId)
+                | _ => none
+              let steerStatus? : Option SubmissionState :=
+                match sFinal.submissions.filter (fun entry => entry.1 == "2") with
+                | [(_, record)] => some record.status
+                | _ => none
+              pure
+                [ checkEq "rehydration leaves steer awaiting under id 2"
+                    s1.submissions
+                    [("2", { command := "steer", status := .awaiting })]
+                    submissionsStr,
+                  checkEq "rehydration advances nextId to 3"
+                    s1.engine.nextId 3 toString,
+                  checkEq "attach returns the preserved registry"
+                    sAttached.submissions
+                    [("2", { command := "steer", status := .awaiting }),
+                     ("4", { command := "open_session", status := .finished })]
+                    submissionsStr,
+                  checkEq "attach preserves pendingCommands with only steer left"
+                    sAttached.engine.pendingCommands [("2", "steer")]
+                    (fun entries => reprStr entries),
+                  checkEq "attach leaves no pending prompts"
+                    sAttached.engine.pendingPrompts
+                    ([] : List (String × PromptProgress)) promptTableStr,
+                  checkBool "attach leaves the settlement stretch closed"
+                    (!sAttached.stretchOpen)
+                    s!"stretchOpen={sAttached.stretchOpen}",
+                  checkBool "attach renegotiates the engine"
+                    sAttached.engine.negotiated
+                    s!"negotiated={sAttached.engine.negotiated}",
+                  checkEq "attach advances nextId to 5"
+                    sAttached.engine.nextId 5 toString,
+                  checkEq "attach records no parse errors"
+                    sAttached.parseErrors ([] : List WireError)
+                    (fun errs => reprStr errs),
+                  checkEq "bind completion decodes the requested session id"
+                    openSessionId? (some requestedSessionId) (fun o => reprStr o),
+                  checkEq "pump emits only the steer completion with no replies"
+                    pumpOut
+                    (.line [.completed "2" "steer" steer2] []) pumpStr,
+                  checkEq "negotiate completion counted once"
+                    (completedCount "3" sFinal.events) 1 toString,
+                  checkEq "bind completion counted once"
+                    (completedCount "4" sFinal.events) 1 toString,
+                  checkEq "steer completion counted once"
+                    (completedCount "2" sFinal.events) 1 toString,
+                  checkEq "steer registry entry finishes after pump"
+                    steerStatus? (some .finished) optionStatusStr,
+                  checkEq "full action log"
+                    current.log expectedFullLog actionsStr,
+                  checkEq "attach-stage action log"
+                    attachStage expectedAttachStage actionsStr,
+                  checkEq "attach writes exactly the negotiate reply and bind frame"
+                    (writesOf attachStage)
+                    [.write (writeBytes negotiate3Frame),
+                     .write (writeBytes bindFrame)]
+                    actionsStr,
+                  checkBool "attach writes never carry the in-flight steer frame"
+                    ((writesOf attachStage).filter
+                      (fun action => action == .write (writeBytes steerFrame))).isEmpty
+                    (actionsStr attachStage) ]
+  let (assertions, st) ← runScript program script
+  report "SS44" st.setupError assertions
+
+private def runSS45 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let openOtherBytes ← readBytes "response_open_session_4_other.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line openOtherBytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 => do
+        match ← attachM requestedSessionId s1 with
+        | .ok state =>
+            pure [checkBool "attach onto a child reporting another session id must refuse"
+              false (sessionResultStr (.ok state))]
+        | .error err => do
+            let current ← get
+            let attachStage := (current.log.drop 5).take 6
+            pure
+              [ checkEq "attach refuses typed naming the requested session id"
+                  err (.attachSessionUnknown requestedSessionId)
+                  (fun e => reprStr e),
+                checkEq "rehydration leaves steer awaiting under id 2"
+                  s1.submissions
+                  [("2", { command := "steer", status := .awaiting })]
+                  submissionsStr,
+                checkEq "rehydration advances nextId to 3"
+                  s1.engine.nextId 3 toString,
+                checkEq "full action log"
+                  current.log expectedFullLog actionsStr,
+                checkEq "attach-stage action log"
+                  attachStage expectedAttachStage actionsStr,
+                checkEq "attach writes exactly the negotiate reply and bind frame"
+                  (writesOf attachStage)
+                  [.write (writeBytes negotiate3Frame),
+                   .write (writeBytes bindFrame)]
+                  actionsStr,
+                checkEq "closeStdin not called after refusal"
+                  (closeStdinCount current.log) 0 toString,
+                checkEq "terminate not called after refusal"
+                  (terminateCount current.log) 0 toString ]
+  let (assertions, st) ← runScript program script
+  report "SS45" st.setupError assertions
+
+private def runSS46 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let negotiate1Resp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let negotiate3Resp ← loadFrame "response_negotiate_protocol_3.jsonl"
+  let open4Resp ← loadFrame "response_open_session_4.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let promptFrame : Frame := .prompt (some "2") promptParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line promptResultBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes promptFrame),
+      .readLine none,
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let expectedAttachedEvents : List SessionEvent :=
+    [ .completed "1" "negotiate_protocol" negotiate1Resp,
+      .completed "2" "prompt" promptAck2,
+      .completed "3" "negotiate_protocol" negotiate3Resp,
+      .completed "4" "open_session" open4Resp ]
+  let expectedAttachedSubmissions : List (String × SubmissionRecord) :=
+    [("2", { command := "prompt", status := .finished }),
+     ("4", { command := "open_session", status := .finished })]
+  let observedStretchChecks (stage : String) (state : SessionDriverState) :
+      List Assertion :=
+    [ checkBool s!"{stage}: stretch open" state.stretchOpen
+        s!"stretchOpen={state.stretchOpen}",
+      checkEq s!"{stage}: stretch openers" state.stretchOpeners ["2"]
+        (fun l => reprStr l),
+      checkBool s!"{stage}: engine settlement observation re-armed false"
+        (!state.engine.settled) s!"settled={state.engine.settled}",
+      checkEq s!"{stage}: pending prompts" state.engine.pendingPrompts
+        [("2", .awaitingResult)] promptTableStr ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds" (sendM s0 (.prompt promptParams)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1) fun (_, s2) =>
+          withOk "attach succeeds" (attachM requestedSessionId s2)
+            fun sAttached => do
+            let preRefusal ← get
+            let refusalAssertions ←
+              match ← teardownM budget sAttached with
+              | .ok _ =>
+                  pure [checkBool "teardown with open stretch must refuse"
+                    false "got ok state"]
+              | .error err => do
+                  let afterRefusal ← get
+                  let refusedTyped :=
+                    match err with
+                    | .teardownWithOpenStretch => true
+                    | _ => false
+                  pure
+                    [ checkBool "teardown with open stretch refuses typed"
+                        refusedTyped (sessionResultStr (.error err)),
+                      checkEq "refusal performs no hook calls"
+                        afterRefusal.log preRefusal.log actionsStr,
+                      checkEq "closeStdin not called during refusal"
+                        (closeStdinCount afterRefusal.log) 0 toString,
+                      checkEq "terminate not called during refusal"
+                        (terminateCount afterRefusal.log) 0 toString ]
+            withOk "pump prompt settlement succeeds" (pumpM sAttached)
+              fun (pumpOut, sSettled) => do
+              let attachStateChecks : List Assertion :=
+                observedStretchChecks "rehydrated" s2 ++
+                observedStretchChecks "attached" sAttached ++
+                refusalAssertions ++
+                [ checkEq "attach preserves the inherited events"
+                    sAttached.events expectedAttachedEvents eventsStr,
+                  checkEq "attach preserves the inherited registry"
+                    sAttached.submissions expectedAttachedSubmissions
+                    submissionsStr,
+                  checkEq "attach leaves no pending commands"
+                    sAttached.engine.pendingCommands
+                    ([] : List (String × String)) (fun e => reprStr e),
+                  checkBool "mid-stretch refusal leaves tornDown false"
+                    (!sAttached.tornDown)
+                    s!"tornDown={sAttached.tornDown}" ]
+              let settleChecks : List Assertion :=
+                [ checkEq "settle pump emits only promptCompleted then settled"
+                    pumpOut
+                    (.line [.promptCompleted "2" (.result true .completed none),
+                            .settled] [])
+                    pumpStr,
+                  checkEq "settled event counted once"
+                    (settledCount sSettled.events) 1 toString,
+                  checkEq "prompt completion for id 2 counted once"
+                    (promptCompletedCount "2" sSettled.events) 1 toString,
+                  checkBool "settle closes the stretch"
+                    (!sSettled.stretchOpen)
+                    s!"stretchOpen={sSettled.stretchOpen}",
+                  checkEq "settle clears the stretch openers"
+                    sSettled.stretchOpeners ([] : List String)
+                    (fun l => reprStr l),
+                  checkBool "settle sets the engine settled flag"
+                    sSettled.engine.settled
+                    s!"settled={sSettled.engine.settled}" ]
+              let preTeardown ← get
+              match ← teardownM budget sSettled with
+              | .error terr =>
+                  pure <|
+                    attachStateChecks ++ settleChecks ++
+                    [ checkBool "teardown after settle must succeed" false
+                        (sessionResultStr (.error terr)) ]
+              | .ok torn => do
+                  let afterTeardown ← get
+                  let teardownStage :=
+                    afterTeardown.log.drop preTeardown.log.length
+                  let teardownChecks : List Assertion :=
+                    [ checkEq "teardown action log closes stdin, drains armed, terminates"
+                        teardownStage
+                        [.closeStdin, .readLine (some budget), .terminate]
+                        actionsStr,
+                      checkEq "full action log"
+                        afterTeardown.log expectedFullLog actionsStr,
+                      checkEq "closeStdin called once"
+                        (closeStdinCount afterTeardown.log) 1 toString,
+                      checkEq "terminate called exactly once"
+                        (terminateCount afterTeardown.log) 1 toString,
+                      checkBool "teardown returns torn down state"
+                        (torn.tornDown && !torn.stretchOpen)
+                        s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}" ]
+                  match ← sendM torn .abort with
+                  | .ok state =>
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown must refuse" false
+                            (sessionResultStr (.ok state)) ]
+                  | .error sendErr => do
+                      let afterSend ← get
+                      let sendRefused :=
+                        match sendErr with
+                        | .submissionAfterTeardown => true
+                        | _ => false
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown refuses typed"
+                            sendRefused (sessionResultStr (.error sendErr)),
+                          checkEq "action log unchanged by post-teardown refusal"
+                            afterSend.log afterTeardown.log actionsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS46" st.setupError assertions
+
+private def accumulatorEntriesStr
+    (entries : List (Option String × AssistantMessage)) : String :=
+  entries.foldl (fun acc (messageId, message) =>
+    acc ++ s!"({reprStr messageId},{encodeFrame (.message_end (.assistant message) none)}); ")
+    "(empty)"
+
+private def assembledMessageStr : Option AssistantMessage → String
+  | some message => encodeFrame (.message_end (.assistant message) none)
+  | none => "none"
+
+private def runSS47 : IO Nat := do
+  let readyFrame ← loadFrame "ready_v2_capability.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHel := streamMessage "hel" 0 none
+  let buildState (contentIndex : Int) : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart contentIndex partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHel)
+        (.textDelta contentIndex "hel" partialHel) (some "msg-1"))
+    pure deltaStep.state
+  let mentionsContext (message : String) : Bool :=
+    (message.splitOn "session snapshot").length > 1
+  let refusalAssertion (label : String) (json : Lean.Json) : Assertion :=
+    match Session.restore json with
+    | .error err =>
+        checkBool label (mentionsContext err) s!"error={reprStr err}"
+    | .ok state =>
+        checkBool label false s!"restored a state instead of refusing: {stateBrief state}"
+  let userMessage : UserMessage :=
+    { content := .blocks []
+      parentIrc := none
+      synthetic := none
+      steering := none
+      liveSteered := none
+      historyRewriteAt := none
+      attribution := none
+      providerPayload := none
+      timestamp := 0.0 }
+  match buildState 0 with
+  | .error message => report "SS47" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let snapshotEntries :=
+        AssistantMessageAccumulator.snapshot st.engine.messageAssembly
+      let originalAssemble :=
+        AssistantMessageAccumulator.assemble? st.engine.messageAssembly (some "msg-1")
+      let sourceHasDelta :=
+        st.events.any fun event =>
+          match event with
+          | .messageDelta (some "msg-1") _ => true
+          | _ => false
+      let honestAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "honest snapshot restores to ok" false s!"error={reprStr err}" ]
+        | .ok restored =>
+            let restoredEntries :=
+              AssistantMessageAccumulator.snapshot restored.engine.messageAssembly
+            let restoredAssemble :=
+              AssistantMessageAccumulator.assemble? restored.engine.messageAssembly
+                (some "msg-1")
+            let entryAssertions : List Assertion :=
+              match originalAssemble, restoredAssemble with
+              | some m0, some m1 =>
+                  [ checkEq "original snapshot gives the msg-1 entry with assemble? message"
+                      snapshotEntries [(some "msg-1", m0)] accumulatorEntriesStr,
+                    checkEq "restored snapshot gives the msg-1 entry with restore assemble? message"
+                      restoredEntries [(some "msg-1", m1)] accumulatorEntriesStr,
+                    checkEq "restored snapshot entry list equals original snapshot entry list"
+                      restoredEntries snapshotEntries accumulatorEntriesStr,
+                    checkBool "restored assemble? equals original assemble?"
+                      (m1 == m0)
+                      s!"restored={assembledMessageStr (some m1)} original={assembledMessageStr (some m0)}" ]
+              | _, _ =>
+                  [ checkBool "original and restored assemble? both return msg-1" false
+                      s!"original={assembledMessageStr originalAssemble} restored={assembledMessageStr restoredAssemble}" ]
+            entryAssertions ++
+              [ checkEq "restore full-state BEq round-trip" restored projected stateBrief,
+                checkBool "source event queue is non-empty" (!st.events.isEmpty)
+                  (eventsStr st.events),
+                checkBool "source queue carries the message_update delta" sourceHasDelta
+                  (eventsStr st.events),
+                checkEq "restored event queue is empty" restored.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "restored parse errors are empty" restored.parseErrors
+                  ([] : List WireError) (fun e => reprStr e),
+                checkEq "projected event queue is empty" projected.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "projected parse errors are empty" projected.parseErrors
+                  ([] : List WireError) (fun e => reprStr e) ]
+      let missingNextId : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj (o.toList.filter fun (key, _) => key != "nextId")
+        | other => other
+      let nonAssistantSnapshot : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj <|
+              o.toList.map fun (key, value) =>
+                if key == "messageAssemblies" then
+                  match value with
+                  | .arr entries =>
+                      let updated := entries.map fun entry =>
+                        match entry with
+                        | .obj entryObject =>
+                            Lean.Json.mkObj <|
+                              entryObject.toList.map fun (entryKey, entryValue) =>
+                                if entryKey == "message" then
+                                  (entryKey,
+                                    .str (encodeFrame
+                                      (.message_end (.user userMessage) none)))
+                                else
+                                  (entryKey, entryValue)
+                        | other => other
+                      (key, .arr updated)
+                  | other => (key, other)
+                else
+                  (key, value)
+        | other => other
+      let refusalAssertions : List Assertion :=
+        [ refusalAssertion "removed nextId refuses naming the session snapshot context"
+            missingNextId,
+          refusalAssertion
+            "non-assistant embedded frame refuses naming the session snapshot context"
+            nonAssistantSnapshot ]
+      let caveatAssertions : List Assertion :=
+        match buildState 1 with
+        | .error message =>
+            [ checkBool "contentIndex-1 state builds" false message ]
+        | .ok caveatState =>
+            let caveatProjected : SessionDriverState :=
+              { caveatState with events := [], parseErrors := [] }
+            let caveatEntries :=
+              AssistantMessageAccumulator.snapshot caveatState.engine.messageAssembly
+            let caveatOriginalAssemble :=
+              AssistantMessageAccumulator.assemble? caveatState.engine.messageAssembly
+                (some "msg-1")
+            match Session.restore (Session.snapshot caveatState) with
+            | .error err =>
+                [ checkBool "contentIndex-1 snapshot restores to ok" false
+                    s!"error={reprStr err}" ]
+            | .ok caveatRestored =>
+                let caveatRestoredEntries :=
+                  AssistantMessageAccumulator.snapshot caveatRestored.engine.messageAssembly
+                let caveatRestoredAssemble :=
+                  AssistantMessageAccumulator.assemble? caveatRestored.engine.messageAssembly
+                    (some "msg-1")
+                let equalityAssertions : List Assertion :=
+                  match caveatOriginalAssemble, caveatRestoredAssemble with
+                  | some c0, some c1 =>
+                      [ checkEq "contentIndex-1 restored snapshot entry list equals original"
+                          caveatRestoredEntries caveatEntries accumulatorEntriesStr,
+                        checkBool "contentIndex-1 restore is assemble?-equal per entry"
+                          (c1 == c0)
+                          s!"restored={assembledMessageStr (some c1)} original={assembledMessageStr (some c0)}" ]
+                  | _, _ =>
+                      [ checkBool
+                          "contentIndex-1 original and restored assemble? both return msg-1"
+                          false
+                          s!"original={assembledMessageStr caveatOriginalAssemble} restored={assembledMessageStr caveatRestoredAssemble}" ]
+                equalityAssertions ++
+                  [ checkBool
+                      "contentIndex-1 restored state is not BEq-equal to projected original"
+                      (!(caveatRestored == caveatProjected))
+                      s!"restored={stateBrief caveatRestored} projected={stateBrief caveatProjected}" ]
+      report "SS47" none
+        (honestAssertions ++ refusalAssertions ++ caveatAssertions)
+
+private def runSS47b : IO Nat := do
+  let advertisedLimit : Int := 2097152
+  let advertisedCap : Int := 67108864
+  let readyFrame : Frame :=
+    .ready (some 1) (some [1, 2]) (some advertisedLimit) (some advertisedCap)
+      (some true)
+  let hugeText : String := String.ofList (List.replicate 1100000 'a')
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHuge := streamMessage hugeText 0 none
+  let buildState : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart 0 partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHuge)
+        (.textDelta 0 hugeText partialHuge) (some "msg-1"))
+    pure deltaStep.state
+  match buildState with
+  | .error message => report "SS47b" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let fixtureAssertions : List Assertion :=
+        [ checkEq "advertised ready records the advertised frame limit"
+            st.engine.maxFrameBytes 2097152 toString,
+          checkBool "in-flight assembly text exceeds the default frame limit"
+            (hugeText.length > defaultMaxFrameBytes)
+            s!"textLength={hugeText.length} defaultLimit={defaultMaxFrameBytes}",
+          checkBool "in-flight assembly is held for msg-1"
+            ((AssistantMessageAccumulator.assemble? st.engine.messageAssembly
+              (some "msg-1")).isSome)
+            s!"entries={AssistantMessageAccumulator.snapshot st.engine.messageAssembly |>.length}" ]
+      let roundTripAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "advertised-limit snapshot restores to ok" false
+                s!"error={reprStr err}",
+              checkBool "advertised-limit restore full-state BEq round-trip" false
+                s!"restore refused: {reprStr err}" ]
+        | .ok restored =>
+            [ checkBool "advertised-limit snapshot restores to ok" true "restored",
+              checkEq "advertised-limit restore full-state BEq round-trip"
+                restored projected stateBrief ]
+      report "SS47b" none (fixtureAssertions ++ roundTripAssertions)
+
+private def runSS48 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let getState2Bytes ← readBytes "response_get_state_2.jsonl"
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let setupScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line getState2Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let setupProgram :
+      ScriptM (List Assertion × Option SessionDriverState) := do
+    match ← handshakeM with
+    | .error err =>
+        pure ([checkBool "handshake succeeds" false
+          (sessionResultStr (.error err))], none)
+    | .ok s0 =>
+        match ← sendM s0 .get_state with
+        | .error err =>
+            pure ([checkBool "send get_state succeeds" false
+              (sessionResultStr (.error err))], none)
+        | .ok s1 =>
+            match ← pumpM s1 with
+            | .error err =>
+                pure ([checkBool "pump get_state response succeeds" false
+                  (pumpResultStr (.error err))], none)
+            | .ok (_, s2) =>
+                match ← teardownM budget s2 with
+                | .error err =>
+                    pure ([checkBool "teardown succeeds" false
+                      (sessionResultStr (.error err))], none)
+                | .ok torn =>
+                    pure
+                      ([checkBool "setup builds a torn-down state"
+                          (torn.tornDown && !torn.stretchOpen)
+                          s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}"],
+                       some torn)
+  let attachScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()) ]
+  let ((setupAssertions, tornState), setupSt) ← runScript setupProgram setupScript
+  match tornState with
+  | none =>
+      let missing := checkBool "torn-down setup produced a state" false
+        (match setupSt.setupError with
+          | some message => s!"setup failure: {message}"
+          | none => "setup returned no state")
+      report "SS48" setupSt.setupError (setupAssertions ++ [missing])
+  | some torn =>
+      let attachProgram : ScriptM (List Assertion) := do
+        match ← attachM requestedSessionId torn with
+        | .ok state => do
+            let current ← get
+            pure
+              [ checkBool "attach on a torn-down state must refuse" false
+                  s!"returned ok({stateBrief state}) log={actionsStr current.log}",
+                checkEq "attach on torn-down state runs no hook"
+                  current.log ([] : List ScriptAction) actionsStr ]
+        | .error err => do
+            let current ← get
+            let attachLog := current.log
+            let controlResult ← sendM torn .abort
+            let afterControl ← get
+            let controlRefused :=
+              match controlResult with
+              | .error (.submissionAfterTeardown) => true
+              | _ => false
+            pure
+              [ checkEq "attach on torn-down state refuses with submissionAfterTeardown"
+                  err .submissionAfterTeardown (fun e => reprStr e),
+                checkEq "attach on torn-down state runs no hook"
+                  attachLog ([] : List ScriptAction) actionsStr,
+                checkEq "attach refusal calls closeStdin zero times"
+                  (closeStdinCount attachLog) 0 toString,
+                checkEq "attach refusal calls terminate zero times"
+                  (terminateCount attachLog) 0 toString,
+                checkBool "control send abort on torn-down state refuses typed"
+                  controlRefused (sessionResultStr controlResult),
+                checkEq "control send refusal runs no hook"
+                  afterControl.log attachLog actionsStr ]
+      let (assertions, attachSt) ← runScript attachProgram attachScript
+      let setupError := mergeSetupErrors [setupSt, attachSt]
+      report "SS48" setupError (setupAssertions ++ assertions)
+
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3866,6 +4607,12 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS41)
   failures := failures + (← runSS42)
   failures := failures + (← runSS43)
+  failures := failures + (← runSS44)
+  failures := failures + (← runSS45)
+  failures := failures + (← runSS46)
+  failures := failures + (← runSS47)
+  failures := failures + (← runSS47b)
+  failures := failures + (← runSS48)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

@@ -1,23 +1,29 @@
 # Session behavior checks
 
 The behavior checks under `tests/session/` drive the public entry points of
-`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the machine-form
-`Session.handshake`, `Session.send`, and `Session.pump` drivers over the injected
+`OmpRpc.Session` — the pure `Session.submit`/`Session.step` core and
+`Session.snapshot`/`Session.restore` pair, the machine-form `Session.handshake`,
+`Session.send`, `Session.pump`, and `Session.attach` drivers over the injected
 `HookInterface`, and the precondition-guarded `Session.teardown` machine — over
-deterministic scripted frames and
-hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
-process; the hook callbacks of the machine-form mock are served synchronously in-process
+deterministic scripted frames and hand-written sanitized JSONL fixtures. They call no
+network, model, clock, or real child process; the hook callbacks of the machine-form
+mock are served synchronously in-process
 by the scripted substrate — observations are the typed event lists and recorded
 hook-action logs the entry points return. `tests/session/run.sh` builds the library and
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries seven record sections — the pure submission/correlation core (SS1–SS10), the
+carries seventeen record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
-machine-form driver boundary (SS11–SS27), and streaming delta surfacing (SS28–SS29). The
-scenarios SS1–SS29 and fixtures below are the pinned contract surface; the observed red
-and green results against each base are run records, not recorded here.
+machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
+completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with the no-data
+ack amendment (SS35), the tier-3 envelope pass-through (SS36–SS43), session attach (SS44),
+the attach typed refusal (SS45), teardown after attach (SS46), state snapshot and restore
+(SS47) with its decode-limit amendment (SS47b), and attach precondition discipline (SS48).
+The scenarios SS1–SS48 and fixtures
+below are the pinned contract surface; the observed red and green results against each
+base are run records, not recorded here.
 
 ## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
@@ -51,7 +57,7 @@ and green results against each base are run records, not recorded here.
   near-miss (same id, wrong command; same command, wrong id) fails.
 - **Repository paths:** subject `OmpRpc/Session.lean` and the one `OmpRpc.lean` facade
   line; check source `tests/session/SessionCheck.lean`; scenario record
-  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (39
+  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (55
   hand-written sanitized JSONL files); runner `tests/session/run.sh`; package files
   `tests/session/lakefile.lean`, `tests/session/lean-toolchain`,
   `tests/session/lake-manifest.json`.
@@ -71,7 +77,8 @@ and green results against each base are run records, not recorded here.
   full-tier-1 command mandate.
 - **Scope fences (updated as the record grew):** every `SessionError` constructor is now
   pinned — hook failures and EOF by SS16, engine refusals by SS10/SS16/SS20, the
-  teardown refusals and the drain deadline by SS17–SS20. The follow-up settlement fence
+  teardown refusals and the drain deadline by SS17–SS20, the attach refusal by SS45, and
+  the attach precondition by SS48. The follow-up settlement fence
   from the driver record is resolved by the observed ruling in the teardown record
   below: the first settle is
   the final settle, and SS18 pins the drain delivering the queued follow-up's response.
@@ -1595,3 +1602,408 @@ when, then, and why.
 Affirmative control in the same run: SS36's named-kind fixture produces exactly one
 `.tier3Event` event through the same step path and the same assertion helper, so the
 absence asserted here is a detected absence, not a detector that matches nothing.
+
+## Decision record — session attach (SS44)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, clean HEAD; extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary directory
+  outside the repository>`): the attach boundary is absent under any name — a detector scanning
+  that tree's `OmpRpc/Session.lean` for `Session.attach`, `attachNegotiateLoop`, `attachBindLoop`,
+  `attachSessionUnknown`, `submissionFinished`, and `bindVerified` finds no match, and the module
+  ends at `Session.teardown`. Equivalent-exposure check, named: `Session.handshake` at that
+  revision takes no caller state and starts from `SessionDriverState.new`, and `Session.send`,
+  `Session.pump`, and `Session.teardown` take no spawn step, so no public entry spawns a child
+  against a caller-provided rehydrated state — the attach boundary is genuinely absent, not renamed.
+  Affirmative control for the same detector: it finds `Session.handshake`, `Session.send`,
+  `Session.pump`, `Session.teardown`, `handshakeLoop`, and `drainToEof` at that revision. No cut is
+  constructed: the contract runs green against the current tree bytes.
+- **Mock shape (extends the driver mock):** the scripted fake child serves the attach script from
+  the `IO.Ref ScriptState` through `HookInterface` callbacks — spawn ok; ready bytes; two writes;
+  negotiate response id "3"; open_session response id "4"; then the pump leg reads the steer
+  response id "2". The rehydrated state is built inside the same `runScript` program by
+  `handshakeM` and `sendM` (negotiate id "1" correlated; `.steer` id "2" in flight; `nextId` 3) —
+  a previous driver's state, never a hand-built record. Recorded actions carry exact write bytes
+  and armed budgets; an exhausted script is a loud setup failure. No real child, network, model, or
+  clock.
+- **Relational assertions (extends the driver forms):** the action log asserts exact order and
+  exact write bytes, binding each of attach's exactly two writes — the negotiate reply under id "3"
+  and the `open_session` bind under id "4" — to its full frame and log position; the returned state
+  asserts the rehydrated registry, pending tables, stretch flag, negotiated flag, `nextId`, and
+  empty `parseErrors` exactly, with the bind entry appended and the steer entry still awaiting —
+  the engine-generated negotiate reply never enters the driver registry (only `Session.submit`
+  appends, the handshake semantics SS11 pin); its completion is pinned through
+  `engine.pendingCommands` consumption and the counted predicate `completedCount "3" == 1`;
+  completion counts are counted predicates per id (each of "2", "3", "4" exactly
+  once), and the pump leg asserts its exact event list; the steer frame appears in no attach write,
+  pinning "resumes without re-submitting in-flight work" at the wire.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the attach section); check source, record,
+  fixtures, runner, and package files as the first record section lists; three fixtures added
+  (`response_negotiate_protocol_3.jsonl`, `response_open_session_4.jsonl`,
+  `response_steer_2.jsonl`; 54 total).
+
+- New fixtures (exact bytes):
+  - `response_negotiate_protocol_3.jsonl`:
+    `{"id":"3","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
+  - `response_open_session_4.jsonl`:
+    `{"id":"4","type":"response","command":"open_session","success":true,"data":{"cancelled":false,"resumed":true,"sessionId":"sess-1"}}`
+  - `response_steer_2.jsonl`:
+    `{"id":"2","type":"response","command":"steer","success":true}`
+- **Focused command (runs SS1–SS44 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Negotiation ruling:** the rehydrated engine copy has its `negotiated` flag cleared before
+  intake, so the fresh child's `ready` frame re-runs the ready/negotiate handshake against the
+  preserved pending tables — `handleReady` re-advertises the frame limits and bash capability,
+  resets the chunk assembler, and registers the negotiate reply under the next minted id ("3").
+  Because `negotiated` flips true on the ready frame itself, attach's negotiate loop exits before
+  the negotiate response arrives; the bind is submitted and written immediately after the negotiate
+  reply, and both responses are consumed inside the bind read-loop, which exits only when the
+  bind's own correlation id ("4") is finished. The negotiate completion inside the bind loop is
+  accepted exactly once — correlation is id-owned and emission-order independent (SS2 semantics).
+  Attach writes exactly two frames: the negotiate reply and the bind frame.
+
+### SS44 — Attach binds a rehydrated state to a fresh child and resumes without re-submission
+
+- **Actor:** a session caller driving `Session.attach` and `Session.pump` from `session_check`
+  over the scripted `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.attach` on the public driver surface; the recorded hook-action log, the
+  returned driver state, and the pump result are the external boundary the scenario observes.
+- **Given:** a rehydrated state built by driving real machines: `handshakeM` over spawn ok → ready
+  → write → negotiate response id "1", then `sendM` `.steer { message := "go", images := none }`
+  (id "2" written and registered awaiting, `nextId` 3). Fresh child script continues on the same
+  ref: spawn ok; read none → `ready_v2_capability`; write ok; write ok; read none →
+  `response_negotiate_protocol_3`; read none → `response_open_session_4` (`sessionId` "sess-1").
+- **When:** `Session.attach` over the scripted hooks with session id "sess-1", then one `pumpM`
+  with the script extended by read none → `response_steer_2`.
+- **Then:** `.ok state` where `engine.negotiated` is true, `submissions` is exactly
+  `[("2", { command := "steer", status := .awaiting }), ("4", { command := "open_session",
+  status := .finished })]` — the engine-generated negotiate reply is never registered in the
+  driver registry (only `Session.submit` appends; the handshake semantics SS11 pin), and the
+  negotiate completion is pinned through `engine.pendingCommands` consumption and
+  `completedCount "3" == 1` —
+  `engine.pendingCommands` is exactly `[("2", "steer")]`, `engine.pendingPrompts` is empty,
+  `stretchOpen` is false, `engine.nextId` is 5, `parseErrors` is empty; the attach-stage action log
+  is exactly spawn; readLine none; write `String.toUTF8 (encodeFrame (.negotiate_protocol (some
+  "3") { protocolVersion := 2 }) ++ "\n")`; write `String.toUTF8 (encodeFrame (.open_session (some
+  "4") { sessionDir := none, sessionId := some "sess-1", provider := none, modelId := none })
+  ++ "\n")`; readLine none; readLine none — two writes total, the steer frame among none of them;
+  the pump result is exactly `.line [.completed "2" "steer" <decoded steer frame>] []` and the
+  accumulated queue counts `completedCount "3"`, `completedCount "4"`, and `completedCount "2"`
+  all exactly 1, with the steer registry entry now `finished`.
+- **Why:** attach binds a rehydrated state to a freshly spawned child under the requested session
+  id — renegotiating over the preserved tables, verifying the bind against the decoded
+  `openSession` payload's session id, disturbing no in-flight bookkeeping — and the session's
+  in-flight work completes exactly once on the resumed stream without ever being re-sent.
+
+## Decision record — attach typed refusal (SS45)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, shared with the SS44 record's probe):
+  the attach boundary is absent under any name — the detector over `Session.attach`,
+  `attachNegotiateLoop`, `attachBindLoop`, `attachSessionUnknown`, `submissionFinished`, and
+  `bindVerified` finds no match in `OmpRpc/Session.lean`, and the equivalent-exposure check shows
+  no public entry spawns a child against a caller-provided rehydrated state (`Session.handshake`
+  takes no caller state; `Session.send`, `Session.pump`, `Session.teardown` take no spawn step).
+  The typed-refusal boundary for a child that never saw the session id is therefore genuinely
+  absent, not renamed; the brief's "red at base" wording for this evidence bullet is superseded by
+  the record's `new surface` classification — an assertion red is unreachable where the boundary
+  itself is absent, and a compile failure is not a red. Affirmative control: SS44 green on the
+  final bytes — the same harness and rehydrated state shape reach the bind-verification boundary
+  and pass on its success arm. No cut is constructed: the contract runs green against the current
+  tree bytes.
+- **Mock shape (extends the driver mock):** identical substrate to SS44 — the rehydrated state is
+  built inside the same `runScript` program by `handshakeM` and `sendM` (negotiate id "1"
+  correlated; `.steer` id "2" in flight; `nextId` 3); the fresh child's script serves ready, the
+  negotiate response id "3", and an `open_session` response id "4" whose payload reports session id
+  `"other"` instead of the requested `"sess-1"`. No real child, network, model, or clock.
+- **Relational assertions (extends the driver forms):** the refusal asserts the exact typed
+  constructor with its operand bound — `.attachSessionUnknown "sess-1"`, naming the requested
+  session id the caller chose, not the `"other"` id the child reported, and no other constructor;
+  the error arm carries no driver state; the action log asserts exact order and exact write bytes
+  across the rehydration leg and the attach stage, terminating at the read that carried the
+  wrong-session response — no closeStdin, terminate, or further read runs after the refusal; the
+  attach stage writes exactly the negotiate reply and the bind frame, binding the refusal path to
+  the same write discipline SS44 pins.
+- **Fence (no scenario pins it):** a bind response reporting failure (`success:false`) or a
+  success payload outside the `openSession` family reaches the same `bindVerified` rule and raises
+  the same constructor through the same code path; SS45 pins the refusal class through the
+  wrong-sessionId case only.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the attach verification branch, unchanged
+  since the attach slice); check source, record, fixtures, runner, and package files as the first
+  record section lists; one fixture added (`response_open_session_4_other.jsonl`; 55 total).
+- **Focused command (runs SS1–SS45 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS45 — Attach onto a child without the session id refuses typed
+
+- **Actor:** a session caller driving `Session.attach` from `session_check` over the scripted
+  `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.attach`'s bind-verification raise path on the public driver surface; the
+  typed error value and the recorded hook-action log are the external boundary the scenario
+  observes.
+- **Given:** the same rehydrated state shape as SS44 — `handshakeM` then `sendM` `.steer
+  { message := "go", images := none }` (id "2" awaiting, `nextId` 3); fresh child script: spawn
+  ok; read none → `ready_v2_capability`; write ok; write ok; read none →
+  `response_negotiate_protocol_3`; read none → `response_open_session_4_other` (success, payload
+  `sessionId` `"other"`).
+- **When:** `Session.attach` over the scripted hooks with session id `"sess-1"`.
+- **Then:** `.error (.attachSessionUnknown "sess-1")` — the constructor exact and its payload the
+  requested session id, never the child's reported id; no driver state returned; the full action
+  log is exactly spawn; readLine none; write negotiate id "1" bytes; readLine none; write steer id
+  "2" bytes; spawn; readLine none; write negotiate id "3" bytes; write bind id "4" bytes; readLine
+  none; readLine none — the log ends at the read that carried the refusal, with no closeStdin, no
+  terminate, and no further hook.
+- **Why:** a child that has never seen the session id cannot be bound silently: the bind
+  verification compares the decoded `openSession` payload's session id against the requested id
+  and raises the typed refusal naming that requested id, stopping every hook at the frame that
+  carried the mismatch.
+
+## Decision record — teardown after attach (SS46)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, shared with the SS44/SS45 records'
+  probe): the attach-then-teardown composite boundary is absent under any name — the detector over
+  the attach identifiers finds no match in `OmpRpc/Session.lean`, and the equivalent-exposure check
+  shows no public entry spawns a child against a caller-provided rehydrated state, so no route
+  reaches `Session.teardown` through attach. Teardown itself exists at that revision and is pinned
+  by SS17–SS22 over hand-driven states; what is absent is the sequence — teardown governed by
+  stretch bookkeeping inherited through a rehydrated attach. Affirmative control: SS44 green on
+  the final bytes (the harness reaches attach on the same rehydrated-shape state) and SS17–SS22
+  green unmodified (the guard and settle semantics the sequence reuses are already pinned) —
+  together they show the detector reaches both halves the scenario composes. No cut is
+  constructed: the contract runs green against the current tree bytes.
+- **Mock shape (extends the driver mock):** one `runScript` program chains real machines over one
+  script ref: `handshakeM`; `sendM .prompt` (id "2" opens the stretch, openers `["2"]`, engine
+  settled flag re-armed false); `pumpM` → `response_prompt_ack_2` (prompt accepted, still awaiting
+  its terminal result); `attachM "sess-1"` over the fresh child (ready, negotiate response id "3",
+  `open_session` response id "4" reporting `"sess-1"`); the refused teardown; `pumpM` →
+  `prompt_result_settled_2`; the successful teardown (closeStdin, one armed read at `some budget`
+  returning EOF, terminate); the refused post-teardown send. Reuses six existing fixtures; adds
+  none. No real child, network, model, or clock.
+- **Relational assertions (extends the driver forms):** the inherited stretch bookkeeping is
+  asserted per stage against its own field values (`stretchOpen`, `stretchOpeners`, `engine.settled`,
+  `engine.pendingPrompts`) — through the attach unchanged, closed only by the settle; the
+  mid-stretch refusal asserts the exact typed constructor, an action log identical to the pre-call
+  log (zero hooks), and every bookkeeping field unchanged; the settle stage asserts its exact
+  event list `[.promptCompleted "2" (.result true .completed none), .settled]` beside
+  session-wide counted predicates (`settledCount == 1`, `promptCompletedCount "2" == 1`); the
+  successful teardown asserts the exact closeStdin → armed-read (`some budget`) → terminate-once
+  log with counted exactly-once predicates and `tornDown == true`; the post-teardown refusal
+  asserts `submissionAfterTeardown` with the log unchanged by it.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the sequence composes the attach slice and
+  the unchanged teardown; no production change); check source, record, fixtures, runner, and
+  package files as the first record section lists; no fixtures added by SS46 (55 total after the
+  SS45 fixture).
+- **Focused command (runs SS1–SS46 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Settlement ruling (inherited, restated for the attached state):** the stretch closes at the
+  first settle — the `prompt_result` with `sessionSettled: true` for the inherited prompt id is
+  the final settle under omp deferred settlement, exactly as SS14/SS18/SS26 pin for fresh
+  sessions; attach neither closes nor re-arms the inherited stretch, and teardown obeys the same
+  open-stretch gate it always did. The attached session tears down no differently than a fresh
+  one once its inherited work settles.
+
+### SS46 — Teardown after attach obeys the final-settle guard
+
+- **Actor:** a session caller driving `Session.attach`, `Session.pump`, and `Session.teardown`
+  from `session_check` over the scripted `HookInterface` callbacks driven through the machine
+  runner.
+- **Boundary:** the teardown-after-attach sequence on the public driver surface; the typed
+  refusals, the returned states' stretch and teardown fields, and the recorded hook-action log are
+  the external boundary the scenario observes.
+- **Given:** a rehydrated mid-prompt state built by real machines — `handshakeM` (negotiate id
+  "1"); `sendM .prompt { message := "work", images := none, streamingBehavior := none }` (id "2",
+  stretch open, openers `["2"]`, `engine.settled` re-armed false); `pumpM` →
+  `response_prompt_ack_2` (accepted, awaiting its `prompt_result`); then `attachM "sess-1"` over
+  the fresh child (spawn ok; ready; write negotiate id "3"; write bind id "4"; read
+  `response_negotiate_protocol_3`; read `response_open_session_4`).
+- **When:** four stages over the attached state: `teardownM budget` while the stretch is open;
+  `pumpM` → `prompt_result_settled_2`; `teardownM budget` with the armed budget; `sendM .abort`.
+- **Then:** the first stage is exactly `.error .teardownWithOpenStretch` with the action log
+  unchanged (zero hooks) and every bookkeeping field unchanged; before it, attach returned
+  `.ok` with `stretchOpen == true`, `stretchOpeners == ["2"]`, `engine.settled == false`,
+  `engine.pendingPrompts == [("2", .awaitingResult)]` (inherited, untouched); the settle stage's
+  pump result is exactly `.line [.promptCompleted "2" (.result true .completed none), .settled] []`
+  with `settledCount == 1`, `promptCompletedCount "2" == 1`, `stretchOpen == false`,
+  `stretchOpeners == []`; the second teardown succeeds — closeStdin exactly once, one armed read
+  at `some budget` reaching EOF, terminate exactly once, `tornDown == true`; the final send is
+  exactly `.error .submissionAfterTeardown` with the log unchanged by it.
+- **Why:** an attached session is governed by the same final-settle guard as a fresh one: the
+  inherited stretch keeps teardown refused until the inherited work settles, the settle closes it
+  through the existing CV/SS semantics unchanged, and teardown then drains and terminates exactly
+  as SS18/SS20 pin — attach adds no new teardown rule.
+
+## Decision record — state snapshot and restore (SS47)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary directory
+  outside the repository>`): the rehydration-serialization boundary is absent under any name — a
+  detector scanning that tree for `Session.snapshot`, `Session.restore`,
+  `AssistantMessageAssembly.ofMessage`, `AssistantMessageAccumulator.snapshot`, and
+  `snapshotShapeError` finds no match, and no code at the base serializes or reconstructs a
+  driver state. Equivalent-exposure check, named: `OmpRpc/Wire.lean` at the base carries only the
+  public `encodeFrame`/`decodeFrame` pair and private frame/message codecs — they encode frames
+  and messages, never a `SessionDriverState`; the accumulator's public surface
+  (`apply`/`assemble?`/`forget`/`new`) serializes nothing. Affirmative control for the same
+  detector: it finds `encodeFrame`, `decodeFrame`, `AssistantMessageAccumulator.apply`,
+  `AssistantMessageAccumulator.assemble?`, `AssistantMessageAccumulator.forget`,
+  `AssistantMessageAccumulator.new`, `ChunkAssembler.new`, and the public
+  `ChunkAssembler.maxReassembledBytes` field at that revision — the exact vocabulary the snapshot
+  surface composes. No cut is constructed: the contract runs green against the current tree bytes.
+- **Mock shape (pure data; no hooks):** the mid-flight state is built by driving the real pure
+  core — `Session.step` over the `ready` fixture, `Session.submit` of a `.prompt` (id "2", opening
+  a settlement stretch with openers `["2"]`), then inline-constructed `message_start` and
+  `message_update` frames (the SS28–SS29 streaming convention) advancing an in-flight assembly for
+  `messageId` `"msg-1"`, so the queued event list is non-empty. No real child, network, model, or
+  clock; no `ScriptM` substrate.
+- **Relational assertions (extends the pure-core forms):** the round-trip binds both directions
+  through public values — the per-entry form (the restored accumulator's
+  public snapshot equals the original entry list `[(messageId, assembled)]` with
+  `assemble?`-equal messages, messageId and assembled message each bound) AND the full-state BEq
+  round-trip (`restore (snapshot st) == .ok { st with events := [], parseErrors := [] }`, every
+  serialized field carried at once, contiguous `contentIndex` construction); ephemeral emptiness
+  is asserted against a non-empty source queue; a malformed snapshot (missing field; embedded
+  frame decoding to a non-assistant payload) refuses with an error naming the `"session snapshot"`
+  context; and the documented non-contiguous caveat is pinned as observable behavior — a
+  `contentIndex`-1-only assembly restores `assemble?`-equal but not BEq-equal (blocks renumber
+  from zero on the `.done` rebuild).
+- **Snapshot fence (restated):** a snapshot is valid only between complete intakes — the chunk
+  assembler must be idle, because the snapshot records only its public reassembly cap
+  (`ChunkAssembler.pending` is private); restore resets the assembler idle at the recorded cap.
+  `events` and `parseErrors` are ephemeral and restore empty.
+- **Repository paths:** subject `OmpRpc/Message.lean` (the granted pair) and `OmpRpc/Session.lean`
+  (the snapshot/restore section); check source, record, fixtures, runner, and package files as the
+  first record section lists; no fixtures added by SS47 (55 total; the `ready` frame reuses the
+  existing fixture, message frames are inline per SS28–SS29).
+- **Focused command (runs SS1–SS47 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS47 — Snapshot serializes a mid-flight state and restore reconstitutes it
+
+- **Actor:** a session caller driving the pure `Session.submit`/`Session.step` core and the pure
+  `Session.snapshot`/`Session.restore` pair from `session_check`; no hooks are involved.
+- **Boundary:** `Session.snapshot` and `Session.restore` on the public surface of `OmpRpc.Session`;
+  the JSON object and the restored state are the external boundary the scenario observes.
+- **Given:** a mid-flight state built by real entry points: `Session.step` over the
+  `ready_v2_capability` fixture (negotiated, `nextId` 2); `Session.submit .prompt { message :=
+  "work", images := none, streamingBehavior := none }` (id "2"; stretch open, openers `["2"]`,
+  `pendingPrompts [("2", .awaitingResult)]`, `pendingCommands [("2", "prompt")]`, `nextId` 3);
+  `Session.step` of an inline `message_start` seeding the assembly for `"msg-1"` and an inline
+  `message_update` (`textStart` contentIndex 0, `textDelta` 0) advancing it — the state's queued
+  events are non-empty. A second construction varies only the assembly's `contentIndex` to 1 for
+  the caveat assertion.
+- **When:** `Session.snapshot` of both states; `Session.restore` of each JSON object, of a
+  field-removed tamper, and of a tampered `messageAssemblies` entry whose embedded frame decodes
+  to a non-assistant payload.
+- **Then:** each restore of an honest snapshot is `.ok restored` where the restored accumulator's
+  public snapshot equals the original's entry list with `assemble?`-equal messages;
+  `restored == { original with events := [], parseErrors := [] }` by BEq for the contiguous
+  construction; the restored event queue and parse errors are empty while the original's are not;
+  both tampered snapshots restore to `.error` with messages carrying the `"session snapshot"`
+  context; the contentIndex-1 construction restores `assemble?`-equal per entry but is not BEq
+  equal to its projected original.
+- **Why:** the rehydratable fields of a mid-flight driver state — pending tables, registry,
+  stretch bookkeeping, teardown flag, engine limits and flags, the in-flight message assemblies —
+  survive a serialize/restore round-trip faithfully enough to BEq, the ephemeral queues reset, a
+  malformed snapshot refuses instead of defaulting, and the one honest divergence (block
+  renumbering for non-contiguous streams) is exactly the documented caveat, not a hidden loss.
+
+## Decision record amendment — snapshot decode limit (SS47b)
+
+- **Amended behavior:** `Session.restore` decodes each embedded `message_end` frame under the
+  snapshot's own recorded `maxFrameBytes` frame limit instead of the default 1 MiB limit. No
+  field-order change: `maxFrameBytes` is the first field `restore` deserializes, before
+  `messageAssemblies`.
+- **Why the amendment:** a child advertising a frame limit above 1 MiB makes larger mid-flight
+  assemblies legitimately reachable — the engine honors any advertised limit — so a
+  legitimately-held state failed to rehydrate, with the hardcoded decode cap refusing it typed
+  (`WireError.frameTooLarge` inside the `"session snapshot"` error) and the failure documented
+  nowhere. The round-trip outcome now holds for every limit the driver honored live.
+- **Reachability: `red`.** Nominated pre-fix revision: the commit before the fix landed
+  (`2dea8d24f4a10a8bece6c562432681bf77b8689b`). The scenario's assertion group fails there with
+  exactly that typed refusal against a state the driver legitimately holds under the advertised
+  limit; the same scenario bytes are pinned green on the fixed tree. Reconstruction ran in an
+  isolated `git archive` copy of the pre-fix revision; scenario bytes are identical between the
+  red and green runs.
+
+### SS47b — An assembly held under the advertised limit rehydrates
+
+- **Actor:** a session caller driving `Session.snapshot` and `Session.restore` from
+  `session_check` over the pure core, with no hooks.
+- **Boundary:** `Session.restore`'s embedded-frame decode limit on the public driver surface; the
+  restored state and the refusal message are the external boundary the scenario observes.
+- **Given:** a mid-flight state built by real machines over an inline `ready` frame advertising
+  `maxFrameBytes := 2097152` (asserted onto the built state), then a prompt submission and inline
+  streaming frames advancing an in-flight assembly whose text is 1100000 bytes of `'a'` characters
+  (built with `String.ofList (List.replicate 1100000 'a')`, asserted `> defaultMaxFrameBytes`) and
+  whose encoded `message_end` frame is 1100376 bytes, so the assembly exceeds the default limit
+  while sitting under the advertised one; the queued event list is non-empty.
+- **When:** `Session.snapshot` of the state, then `Session.restore` of the JSON object.
+- **Then:** `.ok restored` where the restored accumulator's public snapshot equals the original's
+  entry list with `assemble?`-equal messages, and
+  `restored == { original with events := [], parseErrors := [] }` by BEq; both error paths are
+  explicit failing assertions.
+- **Why:** the decode limit a snapshot obeys is the limit the session itself advertised — a
+  state the driver legitimately holds always rehydrates, not only one assembled under the
+  default limit.
+
+## Decision record — attach precondition discipline (SS48)
+
+- **Reachability: `red`.** The pre-fix revision is
+  `2dea8d24f4a10a8bece6c562432681bf77b8689b`, the commit immediately before the guard landed.
+  The boundary — `Session.attach` over the public surface — exists at that revision, but the
+  precondition guard does not exist under any name: attach runs real hooks (spawn; readLine none
+  for the ready frame; write of the negotiate reply) and only then fails typed mid-machine with
+  `submissionAfterTeardown`, leaking the spawned child. Expected failure: the scenario's exact
+  action-log assertion (`current.log == []`) fails at the pre-fix revision because hooks ran —
+  that failing observation is the red; the typed-constructor assertion alone passes pre-fix (the
+  same constructor surfaces mid-machine) and is necessary but not sufficient. Reconstruction:
+  `git archive <pre-fix revision> | tar -x -C <fresh temporary directory outside the
+  repository>`, run the scenario there, capture the log-equality failure; then the same scenario
+  bytes green on the fixed tree, pinned green on the final bytes. The scenario's script is
+  provisioned for the pre-fix path (spawn ok; read ready; write ok) so the pre-fix run executes
+  real hooks; post-fix the guard refuses before any hook and the script goes unused (unused
+  pending entries are not a setup failure — the harness fails loudly only on a hook call with no
+  scripted entry).
+- **Ruling (what the fix implements):** attach joins the library's precondition-guard discipline:
+  a torn-down state refuses typed (`submissionAfterTeardown` — attach is a submission path) with
+  zero hooks before any spawn, mirroring `teardown`'s zero-hook refusals (SS17/SS19). Without it,
+  attach over a torn-down state leaks the spawned child after real side effects.
+- **Mock shape (extends the driver mock):** the torn-down state is built inside the same
+  `runScript` program by real machines — `handshakeM`; `sendM .get_state` (id "2"); `pumpM` →
+  `response_get_state_2`; `teardownM budget` (closeStdin; one armed read at `some budget` → EOF;
+  terminate; `tornDown := true`) — never hand-built. The attach attempt runs over a fresh script
+  provisioned spawn/read/write. All existing fixtures; none new. No real child, network, model,
+  or clock.
+- **Relational assertions (extends the driver forms):** the refusal asserts the exact typed
+  constructor (`.submissionAfterTeardown`) beside the whole-log assertion `log == []` with
+  `closeStdinCount == 0` and `terminateCount == 0` — binding "no hook runs" to the full log, the
+  assertion that carries the red; the error arm is matched exclusively (an `.ok` arm is an
+  explicit failing assertion); the same torn-down state refuses a plain `sendM .abort` with the
+  same constructor as the control proving the state really is torn down before attach runs.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the attach precondition guard); check
+  source, record, fixtures, runner, and package files as the first record section lists; no
+  fixtures added (55 total stays).
+- **Focused command (runs SS1–SS48 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS48 — Attach refuses a torn-down state before any hook
+
+- **Actor:** a session caller driving `Session.attach` from `session_check` over the scripted
+  `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.attach`'s precondition discipline on the public driver surface; the typed
+  refusal and the recorded hook-action log are the external boundary the scenario observes.
+- **Given:** a torn-down state built by real machines — handshake (negotiate id "1"); `sendM
+  .get_state` (id "2"); `pumpM` → `response_get_state_2`; `teardownM budget` succeeding with
+  `tornDown := true` — then a fresh script provisioned spawn ok; read ready; write ok, as if the
+  child were cooperative.
+- **When:** `Session.attach` over the scripted hooks with session id `"sess-1"` on the torn-down
+  state.
+- **Then:** exactly `.error .submissionAfterTeardown` — the constructor the submission path owns —
+  with the action log exactly empty, `closeStdinCount == 0`, `terminateCount == 0`, and no driver
+  state returned; the control `sendM .abort` on the same state refuses with the same constructor.
+- **Why:** a torn-down session is closed to every submission path, including attach: the refusal
+  is typed, precondition-guarded, and hook-free, so no child is ever spawned against a session
+  that has already torn down — the same discipline `teardown` has always obeyed.
+
