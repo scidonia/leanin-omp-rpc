@@ -92,8 +92,20 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P10 | Mismatch observation fidelity | P9 |
 | P15–P19 | 0.2.0 line (rename, leanin 0.18.0, machine form, REPL, CI) | serial, see prose |
 | P20 | Streaming delta surfacing and streaming REPL | P18 |
+| P21 | Typed completion accessors over command responses | P20 |
+| P22 | Session attach and resume | P21 |
+| P23 | Typed envelope observer for tier-3 events | P21 |
+| P24 | Driver wait combinators | P22 |
 
-Most of the chain is deliberately serial: each core module imports the one before it
+The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer is the
+highest-value gap — every non-prompt command's response currently arrives as a raw
+`Frame` inside `SessionEvent.completed`, and the application's first ten lines are manual
+frame parsing against it. Wave two is P22 and P23 together (disjoint after P21's typed
+response vocabulary exists: attach/resume touches the driver state lifecycle, the
+envelope observer touches the uncorrelated-frame path), with P24's wait combinators
+riding P22's pump work — the predicate-await shape falls out of the same surface.
+
+Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
 list sets the order. The first free pair is P2 and P3 — the spawn-options model reaches
 no further than the values it builds arguments from.
@@ -777,6 +789,73 @@ no further than the values it builds arguments from.
         "repl_check scenarios extended for streamed fragments; a reported live streaming run with a sanitized transcript"
       ],
       "commit": "feat: stream assistant message deltas through the session driver"
+    },
+    {
+      "id": "P21",
+      "title": "Typed completion accessors over command responses",
+      "outcome": "Every non-prompt command's completion surfaces as a typed value instead of a raw frame: `SessionEvent.completed` gains typed accessors binding each tier-1 command's response frame to its existing payload type (get_state to `SessionState`, get_subagents to its payload, follow_up/steer/bash/abort acks to their typed shapes), with the raw frame retained alongside for forward compatibility; unparseable responses surface as a typed failure naming the command and the parse refusal. The mapping is pinned per command by fake-child scenarios; a response frame that does not decode is a red at the item's base.",
+      "dependsOn": ["P20"],
+      "ownedPaths": ["OmpRpc/Session.lean", "tests/session"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p21-completions",
+      "evidence": [
+        "per-command fake-child scenarios binding each accessor to its payload type (both operands asserted, not sign checks)",
+        "a decode-refusal scenario red at base: a malformed response frame for a typed command currently completes as a raw frame, then surfaces as a typed failure",
+        "the full gate green with every existing session scenario holding"
+      ],
+      "commit": "feat: bind command completions to typed response payloads"
+    },
+    {
+      "id": "P22",
+      "title": "Session attach and resume",
+      "outcome": "The library offers attach-to-existing-session: a driver entry point that takes an omp session id and a rehydrated driver state (pending commands, settlement stretches, message assemblies serializable from the shipped state types), binds it to a freshly spawned child bound to that session id, and resumes event flow without re-submitting in-flight work. Teardown-after-attach obeys the same final-settle guard as a fresh session. The attach path is pinned against a fake child serving a mid-flight transcript; a resume onto a child that has never seen the session id is a typed failure.",
+      "dependsOn": ["P21"],
+      "consumes": [],
+      "ownedPaths": ["OmpRpc/Session.lean", "OmpRpc/Engine.lean", "tests/session", "tests/engine"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p22-attach",
+      "evidence": [
+        "a fake-child scenario serving a mid-session transcript whose red at base is the absence of any attach entry point (new surface, base-absence probe)",
+        "typed refusal for attach onto a child without the session id, red at base",
+        "teardown-after-attach obeys the final-settle guard: a pinned scenario reusing the existing CV/SS settlement semantics",
+        "state rehydration round-trips through serialization and back"
+      ],
+      "commit": "feat: attach to an existing omp session with rehydrated driver state"
+    },
+    {
+      "id": "P23",
+      "title": "Typed envelope observer for tier-3 events",
+      "outcome": "Frames outside the two typed tiers — the vocabulary observed in live captures: model_changed, thinking_level_changed, retry_fallback_applied/succeeded, auto_retry_start/end, extension_ui_request — surface through a typed envelope constructor naming the event kind with its raw JSON payload, so an application can react to them by pattern match without parsing raw JSON; genuinely unknown kinds keep the existing envelope. The observer is additive: no existing event changes, all tier-1/2 decoding unchanged.",
+      "dependsOn": ["P21"],
+      "ownedPaths": ["OmpRpc/Engine.lean", "OmpRpc/Session.lean", "tests/engine", "tests/session"],
+      "overlap": "advisory",
+      "overlapNote": "both P22 and P23 extend Engine/Session inductives; the conductor merges concurrent edits at acceptance and re-gates",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p23-envelope",
+      "evidence": [
+        "fake-child scenarios per observed kind binding the envelope constructor to its kind tag and payload",
+        "an unknown-kind scenario proving the existing envelope still catches what the observer does not name",
+        "additive-only: every existing engine and session scenario green unmodified except compile-only renderer arms"
+      ],
+      "commit": "feat: name tier-3 protocol events in a typed envelope observer"
+    },
+    {
+      "id": "P24",
+      "title": "Driver wait combinators",
+      "outcome": "The driver offers predicate-await combinators over the event queue — await the next event matching a predicate, await a specific correlation id's completion, await a prompt's settlement — each with the existing exactly-once and stale-completion semantics, non-blocking submission unchanged. The combinators ride the pump surface P22 reworks; a scenario proves an awaiting caller observes exactly the events the queue carried, in order, with no duplication.",
+      "dependsOn": ["P22"],
+      "ownedPaths": ["OmpRpc/Session.lean", "tests/session"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p24-waits",
+      "evidence": [
+        "predicate-await scenarios over a scripted queue: order preserved, exactly-once per event, no duplication",
+        "an await on a never-matching predicate combined with teardown surfaces the typed refusal rather than hanging"
+      ],
+      "commit": "feat: add predicate-await combinators over the session event queue"
     },
     {
       "id": "P9",
