@@ -1325,3 +1325,62 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** Every remaining non-prompt tier-1 payload family has an exact typed binding,
   including both nullable shapes, and accessors never read a refusal, failure, or
   uncorrelated observation as data.
+
+## Decision record amendment — no-data ack accessor (SS35)
+
+- **Amended boundary:** The accessor family additionally includes
+  `Session.completedAck? : SessionEvent → Option Unit`, binding the no-data command set
+  (`steer`, `follow_up`, `abort`, `resume`, `abort_bash`, `set_steering_mode`,
+  `set_follow_up_mode`, `set_interrupt_mode`, `set_auto_compaction`,
+  `set_auto_retry`, `abort_retry`, `set_thinking_level`, `set_session_name`,
+  `steer_subagent`, `set_label`) together with the response frame's command-name
+  equality and the `.noData` declared payload family through
+  `selectCompleted`/`completedPayloadFor?`. `abort_and_prompt` stays excluded under the
+  prompt fence.
+- **Reachability: `new surface` at base revision
+  `32092faa98f69177ca9eb5a851984bf60bd036fd`.** Base observation: the base tree was
+  extracted outside the repository with
+  `git archive 32092faa98f69177ca9eb5a851984bf60bd036fd | tar -x -C <fresh temporary
+  directory outside the repository>`.
+  The detector scan in that copy,
+  `grep -rn "completedAck?" --include="*.lean" .`,
+  found no matches (exit 1), and the extended scan adding `completedAck?` to the six
+  existing accessor symbols
+  (`completedData?`, `completedPayloadFor?`, `selectCompleted`,
+  `completedSessionState?`, `completedBashResult?`, `completedSubagents?`) likewise
+  found no matches (exit 1): the ack accessor boundary is absent under any name at the
+  base. Affirmative control for the same detector, run in the same copy,
+  `grep -rn "inductive SessionEvent\|inductive ResponseData\|def responseEvents" --include="*.lean" .`,
+  matched `OmpRpc/Session.lean:144:inductive SessionEvent where`,
+  `OmpRpc/Session.lean:546:private def responseEvents (id command : String) (response : Frame) :`,
+  and `OmpRpc/Value.lean:828:inductive ResponseData where`.
+  No cut is constructed; the contract is pinned green on the final bytes.
+- **No-record fallback event command (approved P2):** In `foldOutcome`'s no-record
+  fallback the event command now prefers the response frame's command over the engine's
+  registered command (`OmpRpc/Session.lean:970` in the correction tree; at base the
+  fallback passed the engine's command to `responseEvents`). The path stays explicitly
+  unpinned wiring under the C2 record's caveat.
+- **Actor:** A session caller driving `Session.submit` and `Session.step` and reading
+  the emitted event through `Session.completedAck?`.
+- **Boundary:** The `Session.completedAck?` accessor over `SessionEvent`, with
+  positives through the driver and near-miss controls.
+- **Given:** For each of the 15 no-data commands, a fresh state submitting that command
+  and stepping a constructed `.response (some "1") "<command>" true .noData none none`
+  success frame. Controls: a fresh state submitting `steer` then `get_state` and
+  stepping the protocol-valid fixture `response_get_state_2`; a constructed steer event
+  carrying `.raw` data; a fresh state submitting `steer`, `abort`, `get_state` and
+  stepping the data-less fixture `response_get_state_nodata_1` (driver-produced
+  `.completionRefused`); a constructed `.failed "steer" "9" (some "busy") (some
+  "session_busy")` event; and a fresh state submitting `set_slow_mode` and stepping a
+  constructed `.enabled true` success frame.
+- **When:** `Session.step` consumes each constructed or fixture response; the
+  constructed events are fed directly to `completedAck?`.
+- **Then:** Each no-data command's step emits its driver completion
+  `.completed "1" "<command>" <frame>` carrying the raw frame and
+  `completedAck? == some ()` for that command individually. `completedAck?` is `none` on
+  the driver-produced `get_state` completion, on the constructed steer event carrying
+  `.raw` data, on the driver-produced `completionRefused` event, on the constructed
+  `.failed` event, and on the driver-produced `set_slow_mode` completion.
+- **Why:** The no-data ack accessor binds set membership and the declared `.noData`
+  payload family while rejecting typed-command completions and refused or failed
+  observations.

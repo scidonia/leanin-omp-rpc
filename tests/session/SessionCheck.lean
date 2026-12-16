@@ -3636,6 +3636,99 @@ private def runSS34 : IO Nat := do
   | .ok assertions => report "SS34" none assertions
   | .error message => report "SS34" (some message) []
 
+private def runSS35 : IO Nat := do
+  let getStateFrame ← loadFrame "response_get_state_2.jsonl"
+  let nodataFrame ← loadFrame "response_get_state_nodata_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let refusalDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got noData"
+  let renderAck : Option Unit → String := fun o =>
+    match o with
+    | some _ => "some ()"
+    | none => "none"
+  let checkOne (request : SessionRequest) (command : String) :
+      Except String (List Assertion) := do
+    let (_, st) ← submitOk SessionDriverState.new request
+    let frame : Frame := .response (some "1") command true .noData none none
+    let stepped ← stepOk st frame
+    let event :=
+      match stepped.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq s!"{command} response emits its completion"
+          stepped.events [.completed "1" command frame] eventsStr,
+        checkEq s!"completedAck? == some () for {command}"
+          (Session.completedAck? event) (some ()) renderAck ]
+  let steerRawFrame : Frame :=
+    .response (some "9") "steer" true (.raw (Lean.Json.mkObj [])) none none
+  let steerRawEvent : SessionEvent := .completed "9" "steer" steerRawFrame
+  let failedEvent : SessionEvent :=
+    .failed "steer" "9" (some "busy") (some "session_busy")
+  let slowFrame : Frame := .response (some "1") "set_slow_mode" true (.enabled true) none none
+  let result : Except String (List Assertion) := do
+    let a1 ← checkOne (.steer steerParams) "steer"
+    let a2 ← checkOne (.follow_up { message := "go", images := none }) "follow_up"
+    let a3 ← checkOne .abort "abort"
+    let a4 ← checkOne .resume "resume"
+    let a5 ← checkOne .abort_bash "abort_bash"
+    let a6 ← checkOne (.set_steering_mode { mode := .oneAtATime }) "set_steering_mode"
+    let a7 ← checkOne (.set_follow_up_mode { mode := .oneAtATime }) "set_follow_up_mode"
+    let a8 ← checkOne (.set_interrupt_mode { mode := .immediate }) "set_interrupt_mode"
+    let a9 ← checkOne (.set_auto_compaction { enabled := true }) "set_auto_compaction"
+    let a10 ← checkOne (.set_auto_retry { enabled := true }) "set_auto_retry"
+    let a11 ← checkOne .abort_retry "abort_retry"
+    let a12 ← checkOne (.set_thinking_level { level := .off }) "set_thinking_level"
+    let a13 ← checkOne (.set_session_name { name := "session-name" }) "set_session_name"
+    let a14 ← checkOne (.steer_subagent { subagentId := "sub-1", message := "go" })
+      "steer_subagent"
+    let a15 ← checkOne (.set_label { entryId := "e1", label := some "bug" }) "set_label"
+    let (_, gst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, gst2) ← submitOk gst1 .get_state
+    let getStateStep ← stepOk gst2 getStateFrame
+    let getStateEvent :=
+      match getStateStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, rst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, rst2) ← submitOk rst1 .abort
+    let (_, rst3) ← submitOk rst2 .get_state
+    let refusedStep ← stepOk rst3 nodataFrame
+    let refusedEvent :=
+      match refusedStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, sst) ← submitOk SessionDriverState.new (.set_slow_mode { enabled := true })
+    let slowStep ← stepOk sst slowFrame
+    let slowEvent :=
+      match slowStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      (a1 ++ a2 ++ a3 ++ a4 ++ a5 ++ a6 ++ a7 ++ a8 ++ a9 ++ a10 ++ a11 ++ a12
+        ++ a13 ++ a14 ++ a15 ++
+        [ checkEq "get_state completion emits no ack"
+            getStateStep.events [.completed "2" "get_state" getStateFrame] eventsStr,
+          checkEq "completedAck? none on a driver-produced get_state completion"
+            (Session.completedAck? getStateEvent) none renderAck,
+          checkEq "completedAck? none on a constructed steer event carrying raw data"
+            (Session.completedAck? steerRawEvent) none renderAck,
+          checkEq "driver-produced refusal emits the typed refusal event"
+            refusedStep.events
+            [.completionRefused "3" "get_state" refusalDetail] eventsStr,
+          checkEq "completedAck? none on a completionRefused event"
+            (Session.completedAck? refusedEvent) none renderAck,
+          checkEq "completedAck? none on a failed event"
+            (Session.completedAck? failedEvent) none renderAck,
+          checkEq "set_slow_mode completion emits its raw frame"
+            slowStep.events [.completed "1" "set_slow_mode" slowFrame] eventsStr,
+          checkEq "completedAck? none on a set_slow_mode completion"
+            (Session.completedAck? slowEvent) none renderAck ])
+  match result with
+  | .ok assertions => report "SS35" none assertions
+  | .error message => report "SS35" (some message) []
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3673,6 +3766,7 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS32)
   failures := failures + (← runSS33)
   failures := failures + (← runSS34)
+  failures := failures + (← runSS35)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

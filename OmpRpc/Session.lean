@@ -35,14 +35,20 @@ observation. Engine yield, settled, and message-streaming outcomes — including
 The decoded payload of a `completed` event is also available as a typed value.
 `Session.completedData?` returns the decoded `ResponseData`, and one
 `Session.completed<Family>?` accessor covers each distinct response-data payload family
-reachable from non-prompt tier-1 commands. Each accessor binds both operands: the
-submitted command name and the response payload constructor. For example,
-`Session.completedSessionState?` yields the `SessionState` of a `get_state` completion
-and `none` for any other command or payload family. Families shared by several commands
-(`completedEnabled?` for `set_slow_mode` and `set_ask_dialog`, `completedCancellation?`
-for `new_session`, `switch_session`, and `cancel_subagent`) bind the declared command
-set. No-data commands have no dedicated accessor: their typed shape is the data-less
-ack, and the raw response frame remains on `SessionEvent.completed`.
+reachable from non-prompt tier-1 commands. Each accessor binds three things: the
+event's submitted command name, the response frame's own command name (which must match
+it), and the response payload constructor. For example, `Session.completedSessionState?`
+yields the `SessionState` of a `get_state` completion and `none` for any other command
+or payload family. Families shared by several commands (`completedEnabled?` for
+`set_slow_mode` and `set_ask_dialog`, `completedCancellation?` for `new_session`,
+`switch_session`, and `cancel_subagent`) bind the declared command set. No-data ack
+commands expose their typed shape through `Session.completedAck?`, which yields
+`some ()` only for a success completion from `steer`, `follow_up`, `abort`, `resume`,
+`abort_bash`, `set_steering_mode`, `set_follow_up_mode`, `set_interrupt_mode`,
+`set_auto_compaction`, `set_auto_retry`, `abort_retry`, `set_thinking_level`,
+`set_session_name`, `steer_subagent`, or `set_label` whose response carries the
+`noData` payload family, and `none` otherwise; `abort_and_prompt` stays outside that
+set under the prompt fence. The raw response frame remains on `SessionEvent.completed`.
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
@@ -642,6 +648,19 @@ def completedMessagesPage? (event : SessionEvent) : Option MessagesPage :=
   selectCompleted ["get_messages_page"] (fun
     | .messagesPage page => some page
     | _ => none) event
+
+/-- The data-less ack of a no-data command completion, binding the event's command name
+to the ack command set, the response frame's command name to it, and the payload family
+to `noData`. `abort_and_prompt` stays outside the set under the prompt fence. -/
+def completedAck? (event : SessionEvent) : Option Unit :=
+  selectCompleted
+    ["steer", "follow_up", "abort", "resume", "abort_bash", "set_steering_mode",
+     "set_follow_up_mode", "set_interrupt_mode", "set_auto_compaction",
+     "set_auto_retry", "abort_retry", "set_thinking_level", "set_session_name",
+     "steer_subagent", "set_label"]
+    (fun
+      | .noData => some ()
+      | _ => none) event
 
 /-- Render one caller-facing request to its command name and public frame under `id`. -/
 private def renderCommand (id : String) : SessionRequest → String × Frame
