@@ -70,6 +70,12 @@ empty line or EOF (P18). The methodology spike's findings (scratch replay 46/46 
 form, raise-form match collapse, `IO.Error`-channel blocker now resolved) are recorded in
 the run state and retro corpus.
 
+**Streaming (P20).** The wire is already streaming-shaped — `message_start`/`text_delta`/
+`message_end` with the engine's reassembler accumulating fragments — but the driver only
+surfaces an event at the end frame, so consumers print per-message. P20 surfaces delta
+events at pump time and makes the REPL stream answers fragment-by-fragment, reconciling to
+the end frame's full text; the divergence case rides the existing mismatch machinery.
+
 ## Items
 
 | Id | Item | Depends on |
@@ -84,6 +90,8 @@ the run state and retro corpus.
 | P8 | 0.1.0 documentation | P7 |
 | P9 | Transport child reaping | P7 |
 | P10 | Mismatch observation fidelity | P9 |
+| P15–P19 | 0.2.0 line (rename, leanin 0.18.0, machine form, REPL, CI) | serial, see prose |
+| P20 | Streaming delta surfacing and streaming REPL | P18 |
 
 Most of the chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -711,6 +719,31 @@ no further than the values it builds arguments from.
         "the workflow file contains no secret-bearing steps and runs only the flake gate"
       ],
       "commit": "ci: run the repository gate on push and pull requests"
+    },
+    {
+      "id": "P20",
+      "title": "Streaming delta surfacing and streaming REPL",
+      "outcome": "The session driver surfaces assistant message deltas as they arrive — `text_delta`/`thinking_delta` fragments already carried by the wire and reassembled by the engine become `SessionEvent` values the caller observes at pump time — and the stdio REPL streams each answer's text fragment-by-fragment as it is delivered, reconciling to the full message text at the end frame. The delta transcript over a fake child is pinned; the live streaming run is reported, not gated.",
+      "dependsOn": [
+        "P18"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Session.lean",
+        "tests/engine/",
+        "tests/session/",
+        "demo/Repl.lean",
+        "demo/repl_check/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p20-streaming",
+      "evidence": [
+        "a fake-child scenario emitting text_delta frames whose red at the item's base is the absence of any delta event at pump time, pinned green after surfacing",
+        "the reconciliation contract: a streamed transcript that ends exactly at the end frame's full text, with a divergence case exercised against the mismatch machinery",
+        "repl_check scenarios extended for streamed fragments; a reported live streaming run with a sanitized transcript"
+      ],
+      "commit": "feat: stream assistant message deltas through the session driver"
     },
     {
       "id": "P9",
