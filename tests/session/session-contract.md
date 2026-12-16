@@ -12,12 +12,14 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries seven record sections — the pure submission/correlation core (SS1–SS10), the
+carries ten record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
-machine-form driver boundary (SS11–SS27), and streaming delta surfacing (SS28–SS29). The
-scenarios SS1–SS29 and fixtures below are the pinned contract surface; the observed red
-and green results against each base are run records, not recorded here.
+machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
+completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with the no-data
+ack amendment (SS35), and session attach (SS36). The scenarios SS1–SS36 and fixtures
+below are the pinned contract surface; the observed red and green results against each
+base are run records, not recorded here.
 
 ## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
@@ -1384,3 +1386,95 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** The no-data ack accessor binds set membership and the declared `.noData`
   payload family while rejecting typed-command completions and refused or failed
   observations.
+
+## Decision record — session attach (SS36)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, clean HEAD; extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary directory
+  outside the repository>`): the attach boundary is absent under any name — a detector scanning
+  that tree's `OmpRpc/Session.lean` for `Session.attach`, `attachNegotiateLoop`, `attachBindLoop`,
+  `attachSessionUnknown`, `submissionFinished`, and `bindVerified` finds no match, and the module
+  ends at `Session.teardown`. Equivalent-exposure check, named: `Session.handshake` at that
+  revision takes no caller state and starts from `SessionDriverState.new`, and `Session.send`,
+  `Session.pump`, and `Session.teardown` take no spawn step, so no public entry spawns a child
+  against a caller-provided rehydrated state — the attach boundary is genuinely absent, not renamed.
+  Affirmative control for the same detector: it finds `Session.handshake`, `Session.send`,
+  `Session.pump`, `Session.teardown`, `handshakeLoop`, and `drainToEof` at that revision. No cut is
+  constructed: the contract runs green against the current tree bytes.
+- **Mock shape (extends the driver mock):** the scripted fake child serves the attach script from
+  the `IO.Ref ScriptState` through `HookInterface` callbacks — spawn ok; ready bytes; two writes;
+  negotiate response id "3"; open_session response id "4"; then the pump leg reads the steer
+  response id "2". The rehydrated state is built inside the same `runScript` program by
+  `handshakeM` and `sendM` (negotiate id "1" correlated; `.steer` id "2" in flight; `nextId` 3) —
+  a previous driver's state, never a hand-built record. Recorded actions carry exact write bytes
+  and armed budgets; an exhausted script is a loud setup failure. No real child, network, model, or
+  clock.
+- **Relational assertions (extends the driver forms):** the action log asserts exact order and
+  exact write bytes, binding each of attach's exactly two writes — the negotiate reply under id "3"
+  and the `open_session` bind under id "4" — to its full frame and log position; the returned state
+  asserts the rehydrated registry, pending tables, stretch flag, negotiated flag, `nextId`, and
+  empty `parseErrors` exactly, with the bind entry appended and the steer entry still awaiting —
+  the engine-generated negotiate reply never enters the driver registry (only `Session.submit`
+  appends, the handshake semantics SS11 pin); its completion is pinned through
+  `engine.pendingCommands` consumption and the counted predicate `completedCount "3" == 1`;
+  completion counts are counted predicates per id (each of "2", "3", "4" exactly
+  once), and the pump leg asserts its exact event list; the steer frame appears in no attach write,
+  pinning "resumes without re-submitting in-flight work" at the wire.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the attach section); check source, record,
+  fixtures, runner, and package files as the first record section lists; three fixtures added
+  (`response_negotiate_protocol_3.jsonl`, `response_open_session_4.jsonl`,
+  `response_steer_2.jsonl`; 42 total).
+
+- New fixtures (exact bytes):
+  - `response_negotiate_protocol_3.jsonl`:
+    `{"id":"3","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
+  - `response_open_session_4.jsonl`:
+    `{"id":"4","type":"response","command":"open_session","success":true,"data":{"cancelled":false,"resumed":true,"sessionId":"sess-1"}}`
+  - `response_steer_2.jsonl`:
+    `{"id":"2","type":"response","command":"steer","success":true}`
+- **Focused command (runs SS1–SS36 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Negotiation ruling:** the rehydrated engine copy has its `negotiated` flag cleared before
+  intake, so the fresh child's `ready` frame re-runs the ready/negotiate handshake against the
+  preserved pending tables — `handleReady` re-advertises the frame limits and bash capability,
+  resets the chunk assembler, and registers the negotiate reply under the next minted id ("3").
+  Because `negotiated` flips true on the ready frame itself, attach's negotiate loop exits before
+  the negotiate response arrives; the bind is submitted and written immediately after the negotiate
+  reply, and both responses are consumed inside the bind read-loop, which exits only when the
+  bind's own correlation id ("4") is finished. The negotiate completion inside the bind loop is
+  accepted exactly once — correlation is id-owned and emission-order independent (SS2 semantics).
+  Attach writes exactly two frames: the negotiate reply and the bind frame.
+
+### SS36 — Attach binds a rehydrated state to a fresh child and resumes without re-submission
+
+- **Actor:** a session caller driving `Session.attach` and `Session.pump` from `session_check`
+  over the scripted `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.attach` on the public driver surface; the recorded hook-action log, the
+  returned driver state, and the pump result are the external boundary the scenario observes.
+- **Given:** a rehydrated state built by driving real machines: `handshakeM` over spawn ok → ready
+  → write → negotiate response id "1", then `sendM` `.steer { message := "go", images := none }`
+  (id "2" written and registered awaiting, `nextId` 3). Fresh child script continues on the same
+  ref: spawn ok; read none → `ready_v2_capability`; write ok; write ok; read none →
+  `response_negotiate_protocol_3`; read none → `response_open_session_4` (`sessionId` "sess-1").
+- **When:** `Session.attach` over the scripted hooks with session id "sess-1", then one `pumpM`
+  with the script extended by read none → `response_steer_2`.
+- **Then:** `.ok state` where `engine.negotiated` is true, `submissions` is exactly
+  `[("2", { command := "steer", status := .awaiting }), ("4", { command := "open_session",
+  status := .finished })]` — the engine-generated negotiate reply is never registered in the
+  driver registry (only `Session.submit` appends; the handshake semantics SS11 pin), and the
+  negotiate completion is pinned through `engine.pendingCommands` consumption and
+  `completedCount "3" == 1` —
+  `engine.pendingCommands` is exactly `[("2", "steer")]`, `engine.pendingPrompts` is empty,
+  `stretchOpen` is false, `engine.nextId` is 5, `parseErrors` is empty; the attach-stage action log
+  is exactly spawn; readLine none; write `String.toUTF8 (encodeFrame (.negotiate_protocol (some
+  "3") { protocolVersion := 2 }) ++ "\n")`; write `String.toUTF8 (encodeFrame (.open_session (some
+  "4") { sessionDir := none, sessionId := some "sess-1", provider := none, modelId := none })
+  ++ "\n")`; readLine none; readLine none — two writes total, the steer frame among none of them;
+  the pump result is exactly `.line [.completed "2" "steer" <decoded steer frame>] []` and the
+  accumulated queue counts `completedCount "3"`, `completedCount "4"`, and `completedCount "2"`
+  all exactly 1, with the steer registry entry now `finished`.
+- **Why:** attach binds a rehydrated state to a freshly spawned child under the requested session
+  id — renegotiating over the preserved tables, verifying the bind against the decoded
+  `openSession` payload's session id, disturbing no in-flight bookkeeping — and the session's
+  in-flight work completes exactly once on the resumed stream without ever being re-sent.

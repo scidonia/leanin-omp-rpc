@@ -88,6 +88,15 @@ encoded JSONL line including its trailing newline, recoverable decode failures
 accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
 raised `SessionError`.
 
+`Session.attach` binds a rehydrated driver state to a freshly spawned child: it spawns
+the child, clears the rehydrated engine's `negotiated` flag so the child's `ready`
+frame re-runs the ready/negotiate handshake against the existing pending tables, then
+submits `open_session` for the requested session id and verifies the completion's
+decoded `OpenSessionResult.sessionId` matches it. Every other rehydrated field passes
+through unchanged, so in-flight commands and prompts resume by correlation without
+re-submission. A child that does not report the requested session id is refused typed
+as `SessionError.attachSessionUnknown`.
+
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
 completed, with no hook call. After the final settle it closes stdin, drains the
@@ -214,6 +223,10 @@ inductive SessionError where
   | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
+  /-- The freshly spawned child's `open_session` completion did not report the
+  requested session id: the bind failed, was refused, or decoded to a different
+  session id. -/
+  | attachSessionUnknown (sessionId : String)
   /-- The raw machine-level failure carrier for an `IO.Error` entering the raise
   channel through `IntoRaise`. -/
   | hookFailed (detail : String)
@@ -245,6 +258,8 @@ instance : LeanIn.Runtime.OutOfRaise SessionError where
         IO.userError "SessionError.shutdownDeadlineExpired"
     | .engineFailed error =>
         IO.userError s!"SessionError.engineFailed {reprStr error}"
+    | .attachSessionUnknown sessionId =>
+        IO.userError s!"SessionError.attachSessionUnknown {sessionId}"
     | .hookFailed detail =>
         IO.userError s!"SessionError.hookFailed {detail}"
 
@@ -1197,5 +1212,127 @@ async def teardown (ops : HookInterface) (budget : Nat)
         let _reaped : Unit :=
           await (LeanIn.Async.Machine.awaitOp ops (HookOp.terminate))
         throw caught
+
+/-- Whether the submission under `id` has reached its terminal response in the
+driver-side completion registry. -/
+private def submissionFinished (id : String) (state : SessionDriverState) : Bool :=
+  match findSubmission id state.submissions with
+  | some record => record.status == .finished
+  | none => false
+
+/-- Whether the state's queued events carry a verified `open_session` completion under
+`bindId` whose decoded payload reports the requested `sessionId`. -/
+private def bindVerified (bindId sessionId : String) (events : List SessionEvent) : Bool :=
+  events.any fun event =>
+    match event with
+    | .completed id _ _ =>
+        id == bindId &&
+          match completedOpenSession? event with
+          | some result => result.sessionId == sessionId
+          | none => false
+    | _ => false
+
+/-- Read unarmed lines one at a time until the freshly spawned child's `ready` frame
+renegotiates the protocol on the rehydrated state, decoding, stepping, and writing
+engine replies like intake. Recoverable decode failures accumulate in `parseErrors`;
+read failures, EOF, and engine refusals raise typed. -/
+async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
+    SessionDriverState raises SessionError := do
+  if state.engine.negotiated then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach negotiation completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Read unarmed lines one at a time until the bind submission under `bindId` is
+finished in the driver-side completion registry, decoding, stepping, and writing engine
+replies like intake. Recoverable decode failures accumulate in `parseErrors`; read
+failures, EOF, and engine refusals raise typed. -/
+async def attachBindLoop (ops : HookInterface) (bindId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if submissionFinished bindId state then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach bind completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Attach a rehydrated driver state to a freshly spawned child bound to `sessionId`.
+
+The child is spawned first; a spawn failure raises `SessionError.spawnFailed` without
+running any other hook. The rehydrated state's engine copy has its `negotiated` flag
+cleared so the child's `ready` frame re-runs the ready/negotiate handshake against the
+existing pending tables, while every other rehydrated field (`submissions`,
+`pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
+`messageAssembly`, `nextId`, `settled`, `tornDown`) passes through untouched. The
+machine reads unarmed lines and writes each engine reply immediately until the engine
+has negotiated again — a dedicated loop, not `handshakeLoop`, because a rehydrated
+state may still hold in-flight pending commands.
+
+It then submits `open_session` for `sessionId` with no session directory, provider, or
+model override, writes its frame, and reads unarmed lines — same decode/step/reply
+discipline, recoverable parse failures accumulating in `parseErrors` — until the bind
+submission's own correlation id is finished in `submissions`. The bind outcome is
+verified from the state's queued events: an `open_session` completion whose decoded
+payload reports `sessionId` returns the bound state; a failure, refused completion, or a
+completion reporting another session id raises
+`SessionError.attachSessionUnknown sessionId`. -/
+async def attach (ops : HookInterface) (sessionId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  let spawned : Except String Unit :=
+    await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
+  match spawned with
+  | .error detail => throw (.spawnFailed detail)
+  | .ok () =>
+      let s0 : SessionDriverState :=
+        { state with engine := { state.engine with negotiated := false } }
+      let s1 : SessionDriverState :=
+        await (attachNegotiateLoop.run ops s0)
+      let bindId : String := toString s1.engine.nextId
+      let s2 : SessionDriverState :=
+        await (send.run ops s1
+          (.open_session { sessionDir := none, sessionId := some sessionId,
+                           provider := none, modelId := none }))
+      let s3 : SessionDriverState :=
+        await (attachBindLoop.run ops bindId s2)
+      if bindVerified bindId sessionId s3.events then
+        return s3
+      else
+        throw (.attachSessionUnknown sessionId)
 
 end Session

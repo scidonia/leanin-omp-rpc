@@ -897,6 +897,11 @@ private def pumpM (state : SessionDriverState) :
     ScriptM (Except SessionError (SessionPump × SessionDriverState)) :=
   runMachine (fun hooks completion => Session.pump.run hooks state completion)
 
+private def attachM (sessionId : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion =>
+    Session.attach.run hooks sessionId state completion)
+
 private def teardownM (budget : Nat) (state : SessionDriverState) :
     ScriptM (Except SessionError SessionDriverState) :=
   runMachine (fun hooks completion =>
@@ -3729,6 +3734,144 @@ private def runSS35 : IO Nat := do
   | .ok assertions => report "SS35" none assertions
   | .error message => report "SS35" (some message) []
 
+private def runSS36 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let steer2Bytes ← readBytes "response_steer_2.jsonl"
+  let steer2 ← loadFrame "response_steer_2.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line steer2Bytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let optionStatusStr : Option SubmissionState → String
+    | some status => statusStr status
+    | none => "none"
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 =>
+        withOk "attach succeeds" (attachM requestedSessionId s1) fun sAttached =>
+          withOk "pump steer response succeeds" (pumpM sAttached)
+            fun (pumpOut, sFinal) => do
+              let current ← get
+              let attachStage := (current.log.drop 5).take 6
+              let openSessionId? : Option String :=
+                match sAttached.events.filter (fun event =>
+                    match event with
+                    | .completed id _ _ => id == "4"
+                    | _ => false) with
+                | [event] =>
+                    (Session.completedOpenSession? event).map
+                      (fun result => result.sessionId)
+                | _ => none
+              let steerStatus? : Option SubmissionState :=
+                match sFinal.submissions.filter (fun entry => entry.1 == "2") with
+                | [(_, record)] => some record.status
+                | _ => none
+              pure
+                [ checkEq "rehydration leaves steer awaiting under id 2"
+                    s1.submissions
+                    [("2", { command := "steer", status := .awaiting })]
+                    submissionsStr,
+                  checkEq "rehydration advances nextId to 3"
+                    s1.engine.nextId 3 toString,
+                  checkEq "attach returns the preserved registry"
+                    sAttached.submissions
+                    [("2", { command := "steer", status := .awaiting }),
+                     ("4", { command := "open_session", status := .finished })]
+                    submissionsStr,
+                  checkEq "attach preserves pendingCommands with only steer left"
+                    sAttached.engine.pendingCommands [("2", "steer")]
+                    (fun entries => reprStr entries),
+                  checkEq "attach leaves no pending prompts"
+                    sAttached.engine.pendingPrompts
+                    ([] : List (String × PromptProgress)) promptTableStr,
+                  checkBool "attach leaves the settlement stretch closed"
+                    (!sAttached.stretchOpen)
+                    s!"stretchOpen={sAttached.stretchOpen}",
+                  checkBool "attach renegotiates the engine"
+                    sAttached.engine.negotiated
+                    s!"negotiated={sAttached.engine.negotiated}",
+                  checkEq "attach advances nextId to 5"
+                    sAttached.engine.nextId 5 toString,
+                  checkEq "attach records no parse errors"
+                    sAttached.parseErrors ([] : List WireError)
+                    (fun errs => reprStr errs),
+                  checkEq "bind completion decodes the requested session id"
+                    openSessionId? (some requestedSessionId) (fun o => reprStr o),
+                  checkEq "pump emits only the steer completion with no replies"
+                    pumpOut
+                    (.line [.completed "2" "steer" steer2] []) pumpStr,
+                  checkEq "negotiate completion counted once"
+                    (completedCount "3" sFinal.events) 1 toString,
+                  checkEq "bind completion counted once"
+                    (completedCount "4" sFinal.events) 1 toString,
+                  checkEq "steer completion counted once"
+                    (completedCount "2" sFinal.events) 1 toString,
+                  checkEq "steer registry entry finishes after pump"
+                    steerStatus? (some .finished) optionStatusStr,
+                  checkEq "full action log"
+                    current.log expectedFullLog actionsStr,
+                  checkEq "attach-stage action log"
+                    attachStage expectedAttachStage actionsStr,
+                  checkEq "attach writes exactly the negotiate reply and bind frame"
+                    (writesOf attachStage)
+                    [.write (writeBytes negotiate3Frame),
+                     .write (writeBytes bindFrame)]
+                    actionsStr,
+                  checkBool "attach writes never carry the in-flight steer frame"
+                    ((writesOf attachStage).filter
+                      (fun action => action == .write (writeBytes steerFrame))).isEmpty
+                    (actionsStr attachStage) ]
+  let (assertions, st) ← runScript program script
+  report "SS36" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3767,6 +3910,7 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS33)
   failures := failures + (← runSS34)
   failures := failures + (← runSS35)
+  failures := failures + (← runSS36)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
