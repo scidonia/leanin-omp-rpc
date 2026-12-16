@@ -160,7 +160,7 @@ the transport's own `runSession` runner. -/
 def main (args : List String) : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push ({ model := args.head? } : SpawnOptions)
+  let hooks ← makeHooks push (.omp { model := args.head? })
   let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
     captureError (drive hooks push)
   let terminateFinalizer : LeanIn.Task.Async Unit :=

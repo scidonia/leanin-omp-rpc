@@ -118,13 +118,12 @@ private def runTX2 : IO Nat := do
 
 private def runTX4 : IO Nat := do
   let delta : List (String × String) := [("OMP_RPC_TXCHECK_XYZ", "1")]
-  let rendered : RenderedSpawn := { argv := ["omp", "--mode", "rpc"], env := delta }
   let parentBytes ← IO.FS.readBinFile "/proc/self/environ"
   let expected : Except EnvError (Array (String × String)) :=
     match parseEnviron parentBytes with
     | .ok parent => .ok (merge parent delta).toArray
     | .error err => .error err
-  let actual ← childEnv rendered
+  let actual ← childEnv delta
   let assertion : Assertion :=
     checkExcept "childEnv over real parent environment" actual expected exceptArrayStr
   report "TX4" [assertion]
@@ -146,8 +145,8 @@ private def decodeFixtureFrame (label text : String) : IO Frame := do
 private def promptParams (message : String) : PromptParams :=
   { message := message, images := none, streamingBehavior := none }
 
-private def sessionConfig (deadline : Nat) : SessionRunConfig :=
-  { prompt := promptParams "hello", shutdownDeadlineMs := deadline }
+private def sessionConfig (deadline : Nat) (plan : SpawnPlan := .omp {}) : SessionRunConfig :=
+  { prompt := promptParams "hello", shutdownDeadlineMs := deadline, spawn := plan }
 
 private def containsSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -291,7 +290,7 @@ private def runTX5 (fakeChild : String) : IO Nat := do
         [ .completed "1" "negotiate_protocol" negotiateFrame,
           .promptCompleted "2" (.result true .completed none),
           .settled ]
-      let result ← runSession options (sessionConfig 10000)
+      let result ← runSession (sessionConfig 10000 (.omp options))
       let assertions : List Assertion :=
         match result with
         | .error err =>
@@ -311,8 +310,7 @@ private def runTX5 (fakeChild : String) : IO Nat := do
             s!"line count {lines.length}" ]
 
 private def runTX6 : IO Nat := do
-  let config := sessionConfig 10000
-  let renderResult ← runSession { extraArgs := ["@blocked"] } config
+  let renderResult ← runSession (sessionConfig 10000 (.omp { extraArgs := ["@blocked"] }))
   let renderAssertion : Assertion :=
     match renderResult with
     | .error (.spawnFailed detail) =>
@@ -324,7 +322,7 @@ private def runTX6 : IO Nat := do
         checkBool "render refusal surfaces typed spawnFailed with route prefix" false
           s!"got {resultStr other}"
   let spawnResult ← runSession
-    { program := "/nonexistent/omp-rpc-txcheck-binary" } config
+    (sessionConfig 10000 (.omp { program := "/nonexistent/omp-rpc-txcheck-binary" }))
   let spawnAssertion : Assertion :=
     match spawnResult with
     | .error (.spawnFailed detail) =>
@@ -341,7 +339,7 @@ private def runTX7 (fakeChild : String) : IO Nat := do
   let options : SpawnOptions :=
     { program := fakeChild,
       extraArgs := [fixturePath "fake_hold.jsonl", "--hold"] }
-  let result ← runSession options (sessionConfig 1000)
+  let result ← runSession (sessionConfig 1000 (.omp options))
   let assertions : List Assertion :=
     match result with
     | .error .shutdownDeadlineExpired =>
@@ -395,12 +393,12 @@ private def refusalSequence (hooks : HookInterface) :
     { writeBeforeSpawn := writeBeforeSpawn
       readBeforeSpawn := readBeforeSpawn }
 
-private def runWithFreshHooks {α : Type} (options : SpawnOptions)
+private def runWithFreshHooks {α : Type} (plan : SpawnPlan)
     (program : HookInterface → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push options
+  let hooks ← makeHooks push plan
   LeanIn.Runtime.run executor (program hooks)
 
 private def runTX8 (fakeChild : String) : IO Nat := do
@@ -415,7 +413,7 @@ private def runTX8 (fakeChild : String) : IO Nat := do
           extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
       let sequence ←
         try
-          runWithFreshHooks options hookSequence
+          runWithFreshHooks (.omp options) hookSequence
         catch e =>
           pure (.error e)
       let mainAssertions : List Assertion :=
@@ -441,7 +439,7 @@ private def runTX8 (fakeChild : String) : IO Nat := do
                     "write succeeded",
               checkIoUnitOk "terminate completes without error after child self-exit"
                 r.terminate ]
-      let refusal ← runWithFreshHooks options refusalSequence
+      let refusal ← runWithFreshHooks (.omp options) refusalSequence
       let refusalAssertions : List Assertion :=
         match refusal with
         | .error _ =>
@@ -503,7 +501,7 @@ private def runTX10 (fakeChild : String) : IO Nat := do
       for cycle in List.range 100 do
         let cycleResult ←
           try
-            runWithFreshHooks options teardownCycle
+            runWithFreshHooks (.omp options) teardownCycle
           catch e =>
             pure (.error e)
         let assertions : List Assertion :=
@@ -540,7 +538,7 @@ private def runTX11 (fakeChild : String) : IO Nat := do
       extraArgs := [fixturePath "fake_lifecycle.jsonl", "--close-stdin"] }
   let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
     try
-      pure (.ok (← runSession options (sessionConfig 10000)))
+      pure (.ok (← runSession (sessionConfig 10000 (.omp options))))
     catch e =>
       pure (.error e)
   let assertions : List Assertion :=
@@ -572,7 +570,7 @@ private def runTX12 (fakeChild : String) : IO Nat := do
       extraArgs := [fixturePath "fake_lifecycle.jsonl", "--oversize"] }
   let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
     try
-      pure (.ok (← runSession options (sessionConfig 10000)))
+      pure (.ok (← runSession (sessionConfig 10000 (.omp options))))
     catch e =>
       pure (.error e)
   let assertions : List Assertion :=
@@ -645,7 +643,7 @@ private def runTX13 (fakeChild : String) : IO Nat := do
           extraArgs := [fixturePath "fake_tail.jsonl", "--tail-no-newline"] }
       let sequence ←
         try
-          runWithFreshHooks options tailSequence
+          runWithFreshHooks (.omp options) tailSequence
         catch e =>
           pure (.error e)
       let assertions : List Assertion :=
@@ -920,7 +918,7 @@ private def runTX9 (ompPath : String) : IO Nat := do
         s!"TX9 transcript: rendered argv={reprStr rendered.argv} env={reprStr rendered.env} (env is a delta over inherited /proc/self/environ)"
   | .error err =>
       IO.println s!"TX9 transcript: render error={reprStr err}"
-  let sequence ← runWithFreshHooks options liveSequence
+  let sequence ← runWithFreshHooks (.omp options) liveSequence
   match sequence with
   | .error _ =>
       IO.println "TX9 transcript: outer IO error"

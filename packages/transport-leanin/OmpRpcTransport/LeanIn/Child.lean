@@ -20,17 +20,22 @@ machines over those callbacks inside one LeanIn program.
 
 ## Public names
 
-- `makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions) :
-  IO HookInterface` — builds the hook callback record for one session. Each callback schedules
-  its existing `EAsync IO.Error` hook action through `push` and delivers the action's value to
+- `makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
+  IO HookInterface` — builds the hook callback record for one session. The spawn hook
+  launches the child described by `plan`: `.omp` renders its `SpawnOptions` through
+  `OmpRpc.Spawn.render`, and `.custom` passes its argv and environment delta verbatim. Each
+  callback schedules its existing `EAsync IO.Error` hook action through `push` and delivers
+  the action's value to
   the machine's value continuation (`.ok x`, or the `Except String ...` result for the
   Except-carrying hooks) and an outer `IO.Error` to its failure continuation. The callbacks own
   a mutable child handle, stdout line reader, and the live clock; they are called sequentially
   by the session machines (or directly by a check such as the live handshake).
-- `SessionRunConfig` — transport-local configuration for one runner invocation: the single
-  prompt and the shutdown deadline budget in milliseconds.
-- `runSession (options : SpawnOptions) (config : SessionRunConfig) :
-  IO (Except SessionError SessionDriverState)` — the top-level entry: builds the hooks,
+- `SessionRunConfig` — transport-local configuration for one runner invocation: the spawn
+  plan (`spawn : SpawnPlan`, defaulting to `.omp` with all-default `SpawnOptions`), the
+  single prompt, and the shutdown deadline budget in milliseconds.
+- `runSession (config : SessionRunConfig) :
+  IO (Except SessionError SessionDriverState)` — the top-level entry: builds the hooks
+  from `config.spawn`,
   creates the LeanIn executor (`LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1`), and runs
   the session program to completion with `LeanIn.Runtime.run`. The program walks
   `Session.handshake`, sends the configured prompt through `Session.send`, pumps lines until
@@ -43,9 +48,12 @@ machines over those callbacks inside one LeanIn program.
 
 ## Child open
 
-The spawn hook renders `SpawnOptions` with `OmpRpc.Spawn.render`, assembles the complete child
-environment with `OmpRpcTransport.LeanIn.Env.childEnv` (a typed refusal if the parent
-environment is unreadable or malformed), and calls `LeanIn.Net.Process.withSpawn` with
+The spawn hook resolves the spawn plan: `.omp options` renders with `OmpRpc.Spawn.render`
+(so the plan's `argv` and environment delta come from the renderer), while `.custom argv env`
+supplies that argv and delta directly with no interpretation. The resolved argv must be
+nonempty; an empty argv is refused with a detail string. The hook assembles the complete
+child environment from the delta with `OmpRpcTransport.LeanIn.Env.childEnv` (a typed refusal
+if the parent environment is unreadable or malformed), and calls `LeanIn.Net.Process.withSpawn` with
 `argv[0]` as the executable, `argv[1..]` as the arguments, the inherited working directory
 (the empty string), and the merged environment as `env := some ...`. The bracket runs as a
 concurrent task: its body stores the delivered `Process` in the hook state, releases the
@@ -176,19 +184,31 @@ frame size (`defaultMaxFrameBytes`). A line that reaches the cap without a newli
 as a typed read failure rather than retried. -/
 private def readLineCap : Nat := defaultMaxFrameBytes
 
-/-- The spawn hook: render the options, assemble the complete child environment, start the
+/-- Resolve a spawn plan into the complete argument vector and environment delta: `.omp`
+renders its options through `OmpRpc.Spawn.render` and maps a render refusal to the hook's
+detail string, while `.custom` supplies its argv and delta verbatim. -/
+private def resolvePlan (plan : SpawnPlan) :
+    Except String (List String × List (String × String)) :=
+  match plan with
+  | .omp options =>
+      match render options with
+      | .error err => .error (renderErrorDetail err)
+      | .ok rendered => .ok (rendered.argv, rendered.env)
+  | .custom argv env => .ok (argv, env)
+
+/-- The spawn hook: resolve the spawn plan, assemble the complete child environment, start the
 scoped-spawn bracket as a concurrent task, and race child delivery against bracket
 settlement. A launch failure maps to the hook's detail string and frees the parked delivery
 branch. -/
-private def openChild (options : SpawnOptions) (state : IO.Ref ChildState) :
+private def openChild (plan : SpawnPlan) (state : IO.Ref ChildState) :
     LeanIn.Task.EAsync IO.Error (Except String Unit) := do
-  match render options with
-  | .error err => pure (.error (renderErrorDetail err))
-  | .ok rendered =>
-      match rendered.argv with
-      | [] => pure (.error "spawn render produced an empty argv")
+  match resolvePlan plan with
+  | .error detail => pure (.error detail)
+  | .ok (argv, envDelta) =>
+      match argv with
+      | [] => pure (.error "spawn plan produced an empty argv")
       | file :: args => do
-          let envResult ← ioAct (childEnv rendered)
+          let envResult ← ioAct (childEnv envDelta)
           match envResult with
           | .error err => pure (.error (envErrorDetail err))
           | .ok env => do
@@ -321,11 +341,11 @@ private def runHookAction {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     | .ok value => resume value
     | .error ioErr => fail ioErr)
 
-/-- Build the `HookInterface` over a child launched from `options`. Each hook callback schedules
+/-- Build the `HookInterface` over a child launched from `plan`. Each hook callback schedules
 its existing `EAsync` action through `push` and delivers the action's value or outer
 `IO.Error`; the callbacks own the mutable child state and are meant to be driven by one
 session program on a LeanIn executor. -/
-def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions) :
+def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
     IO HookInterface := do
   let runtimeHooks ← LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live runtimeHooks
@@ -334,7 +354,7 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions)
     LeanIn.Net.Pipe.connectedStream
   pure
     { spawnFn := fun resume fail =>
-        runHookAction push (openChild options state) resume fail
+        runHookAction push (openChild plan state) resume fail
     , writeFn := fun bytes resume fail =>
         runHookAction push (do
           let st ← ioAct state.get
@@ -382,10 +402,13 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions)
         runHookAction push (terminateChild state) resume fail
     }
 
-/-- Configuration for one transport runner invocation: the single prompt submitted through
-`Session.send` and the deadline budget in milliseconds handed to each armed drain read of
-`Session.teardown`. -/
+/-- Configuration for one transport runner invocation: the spawn plan that launches the
+child (the default is `.omp` with all-default `SpawnOptions`), the single prompt submitted
+through `Session.send`, and the deadline budget in milliseconds handed to each armed drain
+read of `Session.teardown`. -/
 structure SessionRunConfig where
+  /-- How the child process is spawned. -/
+  spawn : SpawnPlan := default
   /-- Parameters of the single `prompt` command the runner submits. -/
   prompt : PromptParams
   /-- Deadline budget in milliseconds handed to each teardown drain read. -/
@@ -434,8 +457,8 @@ private def hookEAsync {α : Type}
     (fun v => k (.ok v) ctx)
     (fun e => k (.error e) ctx)⟩
 
-/-- Run one prompt session against a child spawned from `options`: build the hooks, create
-the single-worker LeanIn executor, and drive the session lifecycle to completion with
+/-- Run one prompt session against a child spawned from `config.spawn`: build the hooks,
+create the single-worker LeanIn executor, and drive the session lifecycle to completion with
 `LeanIn.Runtime.run`. The program's typed result is returned as
 `Except SessionError SessionDriverState`: the drive machine's typed raises deliver through
 that value (a raw hook `IO.Error` maps into `SessionError.hookFailed` exactly once via
@@ -443,11 +466,11 @@ that value (a raw hook `IO.Error` maps into `SessionError.hookFailed` exactly on
 `finally` finalizer before the loop releases. The program's outer `IO.Error` channel now
 carries only a reap failure from the finalizer; that failure is surfaced instead of the
 result and rethrown at the `IO` boundary. -/
-def runSession (options : SpawnOptions) (config : SessionRunConfig) :
+def runSession (config : SessionRunConfig) :
     IO (Except SessionError SessionDriverState) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push options
+  let hooks ← makeHooks push config.spawn
   let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
     let result ← captureError (driveSession hooks config)
     pure result

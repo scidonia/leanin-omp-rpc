@@ -302,7 +302,7 @@ with a diagnostic on any typed failure or outer `IO.Error`. -/
 def main (args : List String) : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push ({ model := args.head? } : SpawnOptions)
+  let hooks ← makeHooks push (.omp { model := args.head? })
   let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
     let result ← captureError (drive hooks push)
     match result with

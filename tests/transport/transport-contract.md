@@ -130,13 +130,12 @@ boundary, given, when, and observable outcome.
   process environment.
 - **Boundary:** the public `childEnv` entry point of `OmpRpcTransport.LeanIn.Env`; its
   `IO (Except EnvError (Array (String × String)))` result is the observable.
-- **Given:** a `RenderedSpawn` constructed directly with
-  `argv := ["omp","--mode","rpc"]` and `env := [("OMP_RPC_TXCHECK_XYZ","1")]` (a
-  key absent from any normal environment, so the delta appends).
+- **Given:** an environment delta `[("OMP_RPC_TXCHECK_XYZ","1")]` (a key absent from
+  any normal environment, so the delta appends).
 - **When:** the check reads `/proc/self/environ` itself, computes the expected value as
-  `(parseEnviron bytes >>= merge · delta).toArray`, and calls `childEnv rendered`.
-- **Then:** `childEnv rendered` is `.ok <expected array>`, exact equality — the delta
-  key is appended after the inherited entries and the inherited entries match the real
+  `(parseEnviron bytes >>= merge · delta).toArray`, and calls `childEnv delta`.
+- **Then:** `childEnv delta` is `.ok <expected array>`, exact equality — the delta key
+  is appended after the inherited entries and the inherited entries match the real
   parent environment.
 - **Why:** pins the IO glue — the real `/proc/self/environ` read, Except threading, and
   `Array` conversion — against the actual parent environment; the pure semantics it
