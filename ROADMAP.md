@@ -96,6 +96,7 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P22 | Session attach and resume | P21 |
 | P23 | Typed envelope observer for tier-3 events | P21 |
 | P24 | Driver wait combinators | P22 |
+| P25 | Transport shim contract (bidirectional stream) | P24 |
 
 The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer is the
 highest-value gap — every non-prompt command's response currently arrives as a raw
@@ -104,6 +105,20 @@ frame parsing against it. Wave two is P22 and P23 together (disjoint after P21's
 response vocabulary exists: attach/resume touches the driver state lifecycle, the
 envelope observer touches the uncorrelated-frame path), with P24's wait combinators
 riding P22's pump work — the predicate-await shape falls out of the same surface.
+
+P25 is the shim-enabling wave, and it is mostly a *contract*, not code: the driver
+already runs over the injected `HookInterface` (spawn/write/readLine/closeStdin/
+terminate, typed as a GADT with an `Awaitable` instance), and the only stdio coupling in
+the repository lives in the transport's `makeHooks`. The item promotes that observation
+into the library's own contract: the hook operations documented as the transport
+abstraction (spawn a frame source, write bytes, read a capped line, close the write side,
+tear down), the child-spawn-specific vocabulary in the driver's public docs made
+transport-neutral, and a second HookInterface implementation over a scripted bidirectional
+stream — no process at all — driven by the same fake-child scenarios through the same
+gate. A NATS-style shim is then a small application-side implementation of five callbacks,
+and the readLine cap/EOF semantics that P16 pinned become the contract any stream shim
+must satisfy. A concrete NATS implementation is deliberately out of scope: this library
+offers the abstraction; the shim is the consumer's.
 
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -856,6 +871,22 @@ no further than the values it builds arguments from.
         "an await on a never-matching predicate combined with teardown surfaces the typed refusal rather than hanging"
       ],
       "commit": "feat: add predicate-await combinators over the session event queue"
+    },
+    {
+      "id": "P25",
+      "title": "Transport shim contract (bidirectional stream)",
+      "outcome": "The session driver's transport abstraction is the library's own documented contract: the HookInterface operations (spawn a frame source, write bytes, read a capped line, close the write side, tear down) are stated transport-neutrally in the driver's public documentation with the readLine cap/EOF semantics any implementation must satisfy, the child-spawn vocabulary in driver docs is rewritten to transport-neutral wording, and a second HookInterface implementation over a scripted bidirectional stream (no child process) runs the existing fake-child scenarios green through the same gate. A concrete NATS (or other) shim remains application-side: this item proves the abstraction by example, not by shipping a broker client.",
+      "dependsOn": ["P24"],
+      "ownedPaths": ["OmpRpc/Session.lean", "packages/transport-leanin", "tests/session", "tests/transport"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p25-shim",
+      "evidence": [
+        "the stream HookInterface implementation drives the existing fake-child scenario corpus green (same scenarios, no process spawned)",
+        "census: no child-spawn vocabulary in the driver's public docstrings; the transport-neutral contract stated where the hooks are documented",
+        "the readLine cap/EOF contract from P16 stated as the shim contract and pinned by a stream scenario exercising cap refusal and EOF mid-transcript"
+      ],
+      "commit": "docs: state the transport shim contract over HookInterface"
     },
     {
       "id": "P9",
