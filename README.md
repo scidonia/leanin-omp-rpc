@@ -78,6 +78,33 @@ Q3: What do the previous two questions have in common? Answer in one short sente
 A3: Both are simple factual questions unrelated to the repository.
 ```
 
+`demo/Repl.lean` reads questions from the program's own stdio — LeanIn's self-stdio
+carriers over its real stdin and stdout — and answers each through one live session,
+printing each answer line (`A<n>: ...`) as it arrives. An empty line or end of input ends
+the loop; the child then tears down with a settle guard and the process exits 0. Like
+`session_demo`, the optional argument is the model pattern, passed to omp as its `--model`
+value; without it, omp's configured default answers. Interactive use on a terminal and
+pipe-driven use both work.
+
+```sh
+cd demo
+nix develop "path:$PWD/.." -c lake build
+nix develop "path:$PWD/.." -c ./.lake/build/bin/repl
+```
+
+The REPL does not echo questions. With three questions typed on stdin, one per line, and
+an empty line to end, its stdout is the three answer lines the live session returned:
+
+```text
+A1: The capital of France is Paris.
+A2: A cow makes a mooing sound.
+A3: Both are one-sentence factual answers, each naming a single well-known thing.
+```
+
+The demo's build is checked, and `demo/repl_check/run.sh` drives the REPL over pipes
+against a scripted fake child with no model call (`nix develop "path:$PWD" -c bash
+demo/repl_check/run.sh` from the repository root).
+
 ## License
 
 Apache License 2.0. Copyright 2026 Scidonia Limited. See [LICENSE](LICENSE) and
