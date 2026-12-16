@@ -33,9 +33,10 @@ lifecycle events. The callbacks deliver their continuations synchronously from p
 
 A fresh hooks record is not spawned: `writeFn` and `readLineFn` before `spawnFn` are
 refused with the typed detail `"frame source is not spawned"`, while `closeStdinFn`
-and `terminateFn` before spawn are no-ops. A successful `spawnFn` marks the source
-spawned and logs a `spawn` event; a repeated spawn before termination succeeds without
-starting anything new, and a spawn after termination is refused with the typed detail
+and `terminateFn` before spawn change no stream state (their lifecycle events are still
+logged, like every accepted call). A successful `spawnFn` marks the source spawned and
+logs a `spawn` event; a repeated spawn before termination succeeds without starting
+anything new, and a spawn after termination is refused with the typed detail
 `"frame source is terminated"`.
 
 An accepted `writeFn` appends the bytes verbatim to `writeLog` and succeeds; once
@@ -43,9 +44,9 @@ An accepted `writeFn` appends the bytes verbatim to `writeLog` and succeeds; onc
 detail `"frame sink is closed"`. `closeStdinFn` does not disturb the read side, so the
 remaining transcript can still drain after close. `terminateFn` clears the spawned
 state and marks the source terminated (later writes and reads are refused as not
-spawned); repeating it is a no-op, and a terminate before spawn leaves the source
-unspawned so a later spawn still succeeds. Every accepted close and terminate call is
-appended to `events`.
+spawned); repeating it changes no stream state (the repeat is still logged), and a
+terminate before spawn leaves the source unspawned so a later spawn still succeeds.
+Every accepted close and terminate call is appended to `events`.
 
 ## Read contract
 
