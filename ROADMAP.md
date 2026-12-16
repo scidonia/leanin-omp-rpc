@@ -271,6 +271,28 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#steering",
+      "reason": "P19's binding constraint (fake-child scenarios still run on CI) requires a skip-live mode in TransportCheck.lean itself; run.sh alone can only skip the whole invocation",
+      "changes": [
+        {
+          "item": "P19",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            ".github/workflows",
+            "tests/transport/run.sh"
+          ],
+          "to": [
+            ".github/workflows",
+            "tests/transport/run.sh",
+            "tests/transport/TransportCheck.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -676,8 +698,9 @@ no further than the values it builds arguments from.
         "P16"
       ],
       "ownedPaths": [
-        ".github/workflows/",
-        "tests/transport/run.sh"
+        ".github/workflows",
+        "tests/transport/run.sh",
+        "tests/transport/TransportCheck.lean"
       ],
       "profile": "Focused",
       "workflow": "build-first",
