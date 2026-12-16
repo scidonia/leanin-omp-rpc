@@ -13,15 +13,16 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries seventeen record sections — the pure submission/correlation core (SS1–SS10), the
+carries nineteen record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
 machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
 completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with the no-data
 ack amendment (SS35), the tier-3 envelope pass-through (SS36–SS43), session attach (SS44),
 the attach typed refusal (SS45), teardown after attach (SS46), state snapshot and restore
-(SS47) with its decode-limit amendment (SS47b), and attach precondition discipline (SS48).
-The scenarios SS1–SS48 and fixtures
+(SS47) with its decode-limit amendment (SS47b), attach precondition discipline (SS48),
+prompt completion awaiting (SS49), and driver event waits (SS50–SS53).
+The scenarios SS1–SS53 and fixtures
 below are the pinned contract surface; the observed red and green results against each
 base are run records, not recorded here.
 
@@ -2006,4 +2007,229 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **Why:** a torn-down session is closed to every submission path, including attach: the refusal
   is typed, precondition-guarded, and hook-free, so no child is ever spawned against a session
   that has already torn down — the same discipline `teardown` has always obeyed.
+
+## Decision record — prompt completion awaiting (SS49)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0c2b3a9741703b853242227c03474ae6d6421c14` (the pinned item base): the await-completion
+  boundary is absent under any name — a detector scanning that revision's
+  `OmpRpc/Session.lean` for `awaitCompletion`, `awaitEvent`, `awaitPromptSettlement`,
+  `completionAlreadyFinished`, `promptStillAwaitingResult`, and `takeFirstMatch` finds no
+  match, and the base `SessionError` declares no completion-refusal constructors.
+  `tests/session/session-contract.md:1-8` at that revision lists the session public
+  boundaries (`Session.submit`/`Session.step`, `Session.snapshot`/`Session.restore`,
+  `Session.handshake`, `Session.send`, `Session.pump`, `Session.attach`, and
+  `Session.teardown`) and no waiter. Equivalent-exposure check, named: `Session.step`
+  (base `OmpRpc/Session.lean:1064`) processes one decoded frame and emits typed events and
+  replies; `Session.pump` (base `OmpRpc/Session.lean:1164`) reads one line, decodes and
+  steps it, writes replies, and exposes the step's events through `SessionPump`; and the
+  bind-only `Session.attachBindLoop` (base `OmpRpc/Session.lean:1299`) reads unarmed lines
+  and steps frames until `submissionFinished bindId state`, returning the whole
+  `SessionDriverState` with its queued events left unconsumed. `attachBindLoop` waits only
+  for `SubmissionRecord.finished`, and a prompt acknowledgement marks that record finished
+  while `pendingPrompts` still awaits the terminal result, so it selects no queued event by
+  caller predicate, awaits no correlation id's terminal completion, and awaits no prompt
+  settlement. None of the three provides the driver-level ID-specific waiter that consumes
+  one matching event from the queue or waits across incoming lines for a correlation id.
+  Affirmative control for the same public-declaration/boundary detector: at that revision
+  it finds `Session.submit` (`OmpRpc/Session.lean:816`), `Session.step` (`:1064`),
+  `Session.handshake` (`:1134`), `Session.send` (`:1147`), `Session.pump` (`:1164`),
+  `Session.attachBindLoop` (`:1299`), `Session.attach` (`:1349`), and `Session.teardown`
+  (`:1225`). No pre-fix run is made: the base has no await-completion route to invoke, a
+  failed compile or invocation is not a red, and no cut is staged; the approved contract
+  is pinned and green on the final bytes.
+- **Mock shape:** the existing scripted `HookInterface`/`runScript` harness and its
+  IO-Ref-backed script state; existing fixtures `response_prompt_ack_1.jsonl` (prompt ack
+  with `agentInvoked := true`) and `prompt_result_completed_1.jsonl`; no real child,
+  network, model, clock, or new fixture.
+- **Relational assertions (extends the driver forms):** the returned `SessionEvent` and
+  raised `SessionError` are compared as typed constructors with their embedded correlation
+  ids bound to the requested correlation id (also bound to the submitted prompt frame's id),
+  never by rendered tokens alone; the hook-action log binds the second call's exactly-one
+  scripted read (`[.readLine none]`) and the third call's zero additional reads (log
+  unchanged), and no private helper or implementation field is pinned.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the await-completion combinators);
+  check source, record, fixtures, runner, and package files as the first record section
+  lists; no fixtures added (55 total stays).
+- **Focused command (runs SS1–SS49 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS49 — Prompt completion remains awaitable after its acknowledgement
+
+- **Actor:** an RPC session caller using the public `OmpRpc.Session` API (`Session.submit`,
+  `Session.step`, and `Session.awaitCompletion`) from `session_check` over the scripted
+  `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** public `Session.awaitCompletion` over a submitted prompt's correlation id,
+  driven by the existing scripted `HookInterface` harness; the returned typed event, the
+  raised typed error, and the recorded hook-action log are the external boundary the
+  scenario observes.
+- **Given:** a fresh driver state; `Session.submit` of a prompt (id `"1"`) and `Session.step`
+  of the existing successful prompt-ack fixture `response_prompt_ack_1.jsonl`
+  (`agentInvoked := true`); one `Session.awaitCompletion "1"` call that consumes the
+  queued `.completed "1" "prompt" ...` acknowledgement. The prompt's terminal result has not
+  arrived yet; the scripted hook then supplies the existing `prompt_result_completed_1.jsonl`
+  line.
+- **When:** call `Session.awaitCompletion "1"` again, then, after consuming that result,
+  call it a third time.
+- **Then:** the second call returns exactly `.promptCompleted "1" (.result true .completed none)`
+  for requested id `"1"` and reads exactly one scripted line; the third call raises exactly
+  `.completionAlreadyFinished "1"` and performs no additional hook read. This pins both
+  the live pending-prompt case and the terminal-consumed case. `awaitPromptSettlement` is a
+  distinct boundary and is not exercised here.
+- **Why:** a prompt acknowledgement finishes only the response submission record, not the
+  prompt's terminal completion: `awaitCompletion` must keep waiting for the prompt's
+  `prompt_result` after the ack was consumed, and once that terminal completion has been
+  consumed the same id must refuse typed without reading another line.
+
+## Decision record — driver event waits (SS50–SS53)
+
+- **Reachability: `new surface` for each of SS50–SS53.** Base observation at revision
+  `0c2b3a9741703b853242227c03474ae6d6421c14` (the pinned item base), with two named roles
+  on the same public-declaration/boundary detector:
+  - **Absence evidence:** the base `OmpRpc/Session.lean` contains no `awaitEvent`,
+    `awaitCompletion`, or `awaitPromptSettlement` route under any name, and the base
+    `tests/session/session-contract.md:1-8` lists only `submit`/`step`, snapshot/restore,
+    handshake, send, pump, attach, and teardown — no waiter of any kind.
+  - **Detector-validity control:** the same public-declaration/boundary inventory finds
+    the existing routes at that revision — `Session.submit` (`OmpRpc/Session.lean:816`),
+    `Session.step` (`:1064`), `Session.handshake` (`:1134`), `Session.send` (`:1147`),
+    `Session.pump` (`:1164`), `Session.attachBindLoop` (`:1299`), `Session.attach`
+    (`:1349`), and `Session.teardown` (`:1225`).
+  - **Equivalent-exposure check, named:** `step` handles one frame and emits that frame's
+    typed events; `pump` admits one line and returns that step's events; neither selects a
+    queued event by predicate or waits across lines for one; `send` writes only and
+    `teardown` drains to EOF; `attachBindLoop` (base `OmpRpc/Session.lean:1299`) is a
+    bind-only read/step loop that returns the whole `SessionDriverState` with queued events
+    left unconsumed and waits only for `submissionFinished bindId state`
+    (`SubmissionRecord.finished`), so a prompt acknowledgement can finish its submission
+    record while `pendingPrompts` still awaits the terminal result; it selects no queued
+    event by predicate, awaits no correlation id's terminal completion, and awaits no
+    active-prompt settlement. No queued predicate waiter, correlation-id completion waiter,
+    or active-prompt settlement waiter exists under another name.
+  No pre-fix invocation, staged cut, or manufactured red is used: the public waiter
+  boundary is absent at the base, and the same scenario bytes are pinned green on the
+  final tree.
+- **Mock shape:** the existing scripted `HookInterface`/`runScript` harness and its
+  IO-Ref-backed script state; existing fixtures only (`response_abort_1.jsonl`,
+  `response_get_state_2.jsonl`, `response_steer_3.jsonl`, `ready_v2_capability.jsonl`,
+  `response_negotiate_protocol_1.jsonl`, `response_prompt_ack_2.jsonl`,
+  `prompt_result_settled_2.jsonl`, `response_abort_and_prompt_3.jsonl`,
+  `prompt_result_settled_3.jsonl`, `response_prompt_failure_1.jsonl`); no real child,
+  network, model, clock, or new fixture.
+- **Relational assertions (extends the driver forms):** queued-event states assert exact
+  event lists in emission order with every event's correlation id, command name, and full
+  frame bound together and to the submitted frame's id; one-time observation asserts by
+  exact residual lists and counted predicates (`settledCount`, `promptCompletedCount`,
+  `completedCount`); hook-action logs bind reads and teardown actions by exact list
+  equality so zero-hook refusals and exactly-one-read waits are observable; the
+  never-matching wait uses one predicate variable for its affirmative control, its bounded
+  scripted `.eof` refusal, and its post-teardown refusal.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the wait combinators); check
+  source, record, fixtures, runner, and package files as the first record section lists;
+  no fixtures added (55 total stays).
+- **Focused command (runs SS1–SS53 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS50 — Matching awaits consume events once in queue order; stale is not completion
+
+- **Actor:** a session caller driving the public `OmpRpc.Session` API from
+  `session_check` over the scripted `HookInterface` callbacks.
+- **Boundary:** public `Session.awaitCompletion` and `Session.awaitEvent` calls over the
+  driver's event queue; the returned typed events, typed refusal, residual queue, and
+  recorded hook-action log are the external boundary the scenario observes.
+- **Given:** a queue built only through public `Session.submit`/`Session.step`: submit
+  `.abort` (id `"1"`), step `response_abort_1.jsonl`, step the same response again to
+  append `.staleCompletion "1" "abort" ...`, then submit `.get_state` (id `"2"`) and step
+  `response_get_state_2.jsonl`, then submit `.steer` (id `"3"`) and step
+  `response_steer_3.jsonl`; the queue is structurally `[.completed "1" "abort" ...,
+  .staleCompletion "1" "abort" ..., .completed "2" "get_state" ...,
+  .completed "3" "steer" ...]` with each id bound to its submitted frame and each event
+  carrying its correlated response frame. No hook is scripted.
+- **When:** call `Session.awaitCompletion "1"`; call it again for `"1"`; then call
+  `Session.awaitEvent` twice with the same predicate matching `.completed` constructors
+  only.
+- **Then:** the first `awaitCompletion` returns `.completed "1" "abort" ...` and removes
+  only that event, leaving the stale ID1 event and the ID2/ID3 completions; the second
+  returns exactly `.error .completionAlreadyFinished "1"` despite the stale ID1 event
+  remaining (stale is never a completion); the generic waits return matching ID2 then ID3
+  in emission order, removing only those events and leaving exactly `.staleCompletion "1"
+  "abort" ...`; every wait performs no hook action and the hook-action log stays empty.
+- **Why:** the queue is consumed once in emission order by matching predicates and by
+  correlation-id completion waits, and a stale terminator for a finished id can never
+  masquerade as that id's completion.
+
+### SS51 — Prompt settlement ignores a buffered prior settle
+
+- **Actor:** a session caller driving `Session.awaitPromptSettlement` from
+  `session_check` over the scripted `HookInterface` callbacks.
+- **Boundary:** public `Session.awaitPromptSettlement` for a live stretch opener; the
+  returned settlement event, residual queue, stretch/openers/engine-settled state, and
+  recorded hook-action log are the external boundary the scenario observes.
+- **Given:** the scripted handshake flow (`ready_v2_capability.jsonl`,
+  `response_negotiate_protocol_1.jsonl`) yields the live state; first prompt ID `"2"` is
+  submitted, stepped with `response_prompt_ack_2.jsonl`, and stepped with
+  `prompt_result_settled_2.jsonl`, leaving the old `.settled` buffered before invocation;
+  then `.abort_and_prompt` ID `"3"` is submitted, stepped with
+  `response_abort_and_prompt_3.jsonl`, and ID `"3"` is the active stretch opener
+  (`stretchOpen`, openers `["3"]`, engine settlement re-armed false); the script provides
+  `prompt_result_settled_3.jsonl` only for the await.
+- **When:** call `Session.awaitPromptSettlement "3"` on that active-opener state.
+- **Then:** the wait performs exactly one scripted read and returns exactly `.settled`
+  (the new settlement, not the old buffered one); the old `.settled` remains in the
+  returned state's event list in its original order, the ID3 `.promptCompleted` remains,
+  the new settlement is consumed exactly once (only the old `.settled` remains queued and
+  counted once), and the returned state has the stretch closed, openers empty, and
+  `engine.settled == true`; ID3 is bound to the active opener, the submitted
+  `abort_and_prompt` frame carrying id `"3"`, the fixture's settlement frame id `"3"`,
+  and the `.promptCompleted "3" (.result true .completed none)` payload.
+- **Why:** a settlement buffered from an earlier stretch cannot satisfy a new active
+  prompt's wait; only a settlement emitted after the wait begins closes the wait, while
+  earlier queued events are preserved in place.
+
+### SS52 — Rejected active prompt surfaces a typed settlement refusal
+
+- **Actor:** a session caller driving `Session.awaitPromptSettlement` from
+  `session_check` over the scripted `HookInterface` callbacks.
+- **Boundary:** public `Session.awaitPromptSettlement` for an active prompt; the raised
+  typed refusal and recorded hook-action log are the external boundary the scenario
+  observes.
+- **Given:** a live active prompt ID `"1"` built with public `Session.submit` of a
+  `.prompt` request — frame id `"1"`, `stretchOpen`, openers `["1"]`; the scripted hook
+  returns existing `response_prompt_failure_1.jsonl` (response id `"1"`) on the wait's
+  first read.
+- **When:** call `Session.awaitPromptSettlement "1"`.
+- **Then:** exactly `.error .promptRejected "1" (some "rejected") (some "context_full")`
+  is raised after exactly one scripted read (`[.readLine none]`); the wait does not return
+  a settlement and does not keep waiting; the requested ID is the active opener and equals
+  the fixture response ID.
+- **Why:** a prompt rejected while its settlement is awaited terminates the wait typed
+  with the rejection detail and code, without waiting for a settlement that cannot arrive.
+
+### SS53 — A never-matching wait refuses typed at EOF and after real teardown without another read
+
+- **Actor:** a session caller driving `Session.awaitEvent` and `Session.teardown` from
+  `session_check` over the scripted `HookInterface` callbacks.
+- **Boundary:** public `Session.awaitEvent` with one stable predicate before and after a
+  successful public `Session.teardown`; the returned event, typed refusals, residual
+  queue, and recorded hook-action log are the external boundary the scenario observes.
+- **Given:** a fresh state with no queued events, one predicate matching `.completed`
+  events for ID `"1"`, and a scripted hook whose first read is a bounded `.eof`; then a
+  state built through public `Session.submit .abort` and `Session.step` with
+  `response_abort_1.jsonl` queuing `.completed "1" "abort" ...`; the first `awaitEvent`
+  with that same predicate returns the queued completion (affirmative control for the
+  exact same detector); a second `Session.step` with the same response leaves only
+  `.staleCompletion "1" "abort" ...`; real `Session.teardown` then runs over scripted
+  hooks through EOF (closeStdin, armed read EOF, terminate), obtaining a torn-down state.
+- **When:** call `Session.awaitEvent` with the same predicate first on the fresh state
+  against the bounded scripted `.eof`, then on the torn-down state.
+- **Then:** the bounded EOF call raises exactly `.error .awaitEndOfStream` after exactly
+  one scripted unarmed read (`[.readLine none]`); the post-teardown call raises exactly
+  `.error .awaitAfterTeardown`, not a stale-completion or end-of-stream error, and performs
+  no hook action after teardown: the hook-action log is unchanged from the teardown log
+  (`[.readLine none, .closeStdin, .readLine (some budget), .terminate]`), and the stale
+  ID1 event remains queued in the torn-down state.
+- **Why:** a never-matching wait refuses typed at end of stream without re-reading and on
+  a torn-down state refuses typed immediately without reading another hook, and the same
+  predicate that matched a queued event before teardown proves the refusal is the teardown
+  guard rather than a broken predicate.
 

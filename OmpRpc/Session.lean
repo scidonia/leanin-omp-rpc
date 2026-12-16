@@ -90,6 +90,18 @@ encoded JSONL line including its trailing newline, recoverable decode failures
 accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
 raised `SessionError`.
 
+The wait combinators `Session.awaitEvent`, `Session.awaitCompletion`, and
+`Session.awaitPromptSettlement` select over the same queued event stream and pump
+incoming lines until a match arrives. Each consumes only the matched event, preserving
+every other queued event in emission order. `awaitEvent` returns the first queued event
+satisfying a caller predicate. `awaitCompletion` returns the terminal completion event
+for a correlation id and never a stale terminator, refusing unknown or already-consumed
+ids typed. `awaitPromptSettlement` requires its prompt id to be an active stretch opener
+at invocation, accepts only a `.settled` event emitted after the wait began so an older
+buffered settlement cannot satisfy it, and refuses a rejected target prompt typed. A
+torn-down state with no queued match raises a typed refusal without another hook read,
+and end of stream ends a wait with a typed refusal rather than re-reading.
+
 `Session.attach` binds a rehydrated driver state to a freshly spawned child: it spawns
 the child, clears the rehydrated engine's `negotiated` flag so the child's `ready`
 frame re-runs the ready/negotiate handshake against the existing pending tables, then
@@ -258,6 +270,20 @@ inductive SessionError where
   /-- The raw machine-level failure carrier for an `IO.Error` entering the raise
   channel through `IntoRaise`. -/
   | hookFailed (detail : String)
+  /-- An await found no matching queued event on a torn-down state. -/
+  | awaitAfterTeardown
+  /-- The stream reached end of file before a matching event arrived. -/
+  | awaitEndOfStream
+  /-- No submission is registered under the awaited correlation id. -/
+  | completionUnknown (id : String)
+  /-- The awaited correlation id already reached its terminal response and its
+  completion event is no longer queued. -/
+  | completionAlreadyFinished (id : String)
+  /-- The awaited prompt id is not an active stretch opener. -/
+  | promptNotActive (id : String)
+  /-- The awaited prompt was not accepted: the id, failure detail, and optional code
+  carried by its `promptNotAccepted` event. -/
+  | promptRejected (id : String) (error : Option String) (code : Option String)
   deriving BEq, Repr, Inhabited
 
 /-- Map every raw `IO.Error` entering a session machine's raise channel exactly once to
@@ -290,6 +316,19 @@ instance : LeanIn.Runtime.OutOfRaise SessionError where
         IO.userError s!"SessionError.attachSessionUnknown {sessionId}"
     | .hookFailed detail =>
         IO.userError s!"SessionError.hookFailed {detail}"
+    | .awaitAfterTeardown =>
+        IO.userError "SessionError.awaitAfterTeardown"
+    | .awaitEndOfStream =>
+        IO.userError "SessionError.awaitEndOfStream"
+    | .completionUnknown id =>
+        IO.userError s!"SessionError.completionUnknown {id}"
+    | .completionAlreadyFinished id =>
+        IO.userError s!"SessionError.completionAlreadyFinished {id}"
+    | .promptNotActive id =>
+        IO.userError s!"SessionError.promptNotActive {id}"
+    | .promptRejected id error code =>
+        IO.userError
+          s!"SessionError.promptRejected {id} error={reprStr error} code={reprStr code}"
 
 /-- One caller-facing tier-1 command request. Every constructor renders to its public
 `Frame` constructor with an engine-assigned correlation id. `negotiate_protocol` is
@@ -1181,6 +1220,135 @@ async def pump (ops : HookInterface) (state : SessionDriverState) :
               let _written : Unit :=
                 await (writeFrames.run ops stepped.replies)
               return (.line stepped.events stepped.replies, stepped.state)
+
+/-! ## Event wait combinators -/
+
+/-- Whether `event` is a terminal completion for correlation `id`: a completed, failed,
+or refused completion, a prompt's terminal completion, or a prompt rejection. A
+duplicate or stale terminator never matches. -/
+private def completionMatches (id : String) : SessionEvent → Bool
+  | .completed eventId _ _ => eventId == id
+  | .failed _ eventId _ _ => eventId == id
+  | .completionRefused eventId _ _ => eventId == id
+  | .promptCompleted eventId _ => eventId == id
+  | .promptNotAccepted eventId _ _ => eventId == id
+  | _ => false
+
+/-- Remove the first event satisfying `predicate`, preserving every other queued event in
+its original order. -/
+private def takeFirstMatch (predicate : SessionEvent → Bool) :
+    List SessionEvent → Option (SessionEvent × List SessionEvent)
+  | [] => none
+  | event :: rest =>
+      if predicate event then
+        some (event, rest)
+      else
+        match takeFirstMatch predicate rest with
+        | some (matched, remaining) => some (matched, event :: remaining)
+        | none => none
+
+/-- Whether `event` satisfies a prompt-settlement wait for `id`: any settlement, or the
+target prompt's own rejection. -/
+private def promptSettlementMatches (id : String) : SessionEvent → Bool
+  | .settled => true
+  | .promptNotAccepted eventId _ _ => eventId == id
+  | _ => false
+
+/-- Whether the engine still owes the terminal prompt completion for `id`: the prompt is
+in the pending-prompt table awaiting its result, even if its response already finished
+the submission record. -/
+private def promptStillAwaitingResult (id : String) (state : SessionDriverState) : Bool :=
+  state.engine.pendingPrompts.any fun entry =>
+    entry.1 == id && entry.2 == PromptProgress.awaitingResult
+
+/-- Await the next queued event satisfying `predicate`, pumping incoming lines until one
+is observed.
+
+The wait inspects the state's queued events in emission order and returns the first
+matching event with the next state, removing only that event; every other queued event
+stays in its original order. When no queued event matches, one line is pumped through
+`Session.pump` (decoded, stepped, engine replies written immediately) and the wait
+repeats, so each matching observation is consumed exactly once. A torn-down state with no
+queued match raises `SessionError.awaitAfterTeardown` without reading a hook; end of
+stream raises `SessionError.awaitEndOfStream` rather than re-reading. -/
+async def awaitEvent (ops : HookInterface) (state : SessionDriverState)
+    (predicate : SessionEvent → Bool) :
+    SessionEvent × SessionDriverState raises SessionError := do
+  match takeFirstMatch predicate state.events with
+  | some (event, remaining) =>
+      return (event, { state with events := remaining })
+  | none =>
+      if state.tornDown then
+        throw (.awaitAfterTeardown)
+      else
+        let pumped : SessionPump × SessionDriverState :=
+          await (pump.run ops state)
+        match pumped.1 with
+        | .eof => throw (.awaitEndOfStream)
+        | .parseError _ =>
+            let state := pumped.2
+            recurse
+        | .line _ _ =>
+            let state := pumped.2
+            recurse
+
+/-- Await the terminal completion for correlation `id`, pumping incoming lines until it is
+observed.
+
+A matching event is the `completed`, `failed`, `completionRefused`, `promptCompleted`,
+or `promptNotAccepted` event carrying `id`; a `staleCompletion` for the id never
+satisfies the wait. It returns the first ID-matched completion or terminal outcome in
+the queue and does not promise that the prompt's stretch has settled. The queued events
+are checked first, so a completion already observed is returned once even when the
+submission registry already marks the id finished, and only that event is removed. An
+unknown id raises `SessionError.completionUnknown`, and an id whose terminal event is no
+longer queued after finishing raises `SessionError.completionAlreadyFinished` instead
+of waiting for a completion that cannot arrive; a prompt whose response finished the
+submission record but whose pending-prompt entry still awaits its result keeps waiting
+for its `.promptCompleted`. Teardown and end-of-stream refusals match
+`Session.awaitEvent`. -/
+async def awaitCompletion (ops : HookInterface) (state : SessionDriverState)
+    (id : String) : SessionEvent × SessionDriverState raises SessionError := do
+  match findSubmission id state.submissions with
+  | none => throw (.completionUnknown id)
+  | some record =>
+      if record.status == .finished
+          && !state.events.any (completionMatches id)
+          && !promptStillAwaitingResult id state then
+        throw (.completionAlreadyFinished id)
+      else
+        let awaited : SessionEvent × SessionDriverState :=
+          await (awaitEvent.run ops state (completionMatches id))
+        return awaited
+
+/-- Await settlement of the active prompt `id`, pumping incoming lines until a settlement
+closes its stretch.
+
+The prompt must be an active stretch opener when the wait begins (`stretchOpen` and `id`
+in `stretchOpeners`); otherwise the wait raises `SessionError.promptNotActive` without
+reading a hook. Events queued at invocation are held out of the wait and restored in
+place, so only a `.settled` emitted after the wait began can satisfy it: a buffered
+`.settled` from an earlier stretch stays queued and is never mistaken for this prompt's
+settlement. Among the later events the wait returns the first `.settled` and removes only
+that event, leaving every other queued event in its original order; the returned state's
+stretch bookkeeping reflects the closure of the stretch and its openers. A newly emitted
+`promptNotAccepted` carrying `id` is a terminal refusal, not settlement, and raises
+`SessionError.promptRejected` with the failure detail. A torn-down state with no new
+settlement raises `SessionError.awaitAfterTeardown` without a hook read, and end of
+stream raises `SessionError.awaitEndOfStream`. -/
+async def awaitPromptSettlement (ops : HookInterface) (state : SessionDriverState)
+    (id : String) : SessionEvent × SessionDriverState raises SessionError := do
+  if !(state.stretchOpen && state.stretchOpeners.contains id) then
+    throw (.promptNotActive id)
+  else
+    let waited : SessionEvent × SessionDriverState :=
+      await (awaitEvent.run ops { state with events := [] }
+        (promptSettlementMatches id))
+    match waited.1 with
+    | .promptNotAccepted _ error code =>
+        throw (.promptRejected id error code)
+    | event =>
+        return (event, { waited.2 with events := state.events ++ waited.2.events })
 
 /-- Drain the stream with each read armed with `budget`: EOF completes the drain,
 `timedOut` raises `SessionError.shutdownDeadlineExpired`, and lines are decoded,

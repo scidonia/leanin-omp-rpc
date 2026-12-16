@@ -908,6 +908,22 @@ private def teardownM (budget : Nat) (state : SessionDriverState) :
   runMachine (fun hooks completion =>
     Session.teardown.run hooks budget state completion)
 
+private def awaitCompletionM (id : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitCompletion.run hooks state id completion)
+
+private def awaitEventM (predicate : SessionEvent → Bool)
+    (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitEvent.run hooks state predicate completion)
+
+private def awaitPromptSettlementM (id : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitPromptSettlement.run hooks state id completion)
+
 private def machineSubstrateSmoke : IO Nat := do
   let ref ← IO.mkRef
     ({ pending :=
@@ -4560,6 +4576,500 @@ private def runSS48 : IO Nat := do
       let setupError := mergeSetupErrors [setupSt, attachSt]
       report "SS48" setupError (setupAssertions ++ assertions)
 
+private def runSS49 : IO Nat := do
+  let ack ← loadFrame "response_prompt_ack_1.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_completed_1.jsonl"
+  let requestedId : String := "1"
+  let promptP := messageParams "await-completion"
+  let script : List ScriptEntry :=
+    [ .read (.ok (.line promptResultBytes)) ]
+  let program : ScriptM (List Assertion) := do
+    match Session.submit SessionDriverState.new (.prompt promptP) with
+    | .error error =>
+        pure [checkBool "submit prompt succeeds" false (reprStr error)]
+    | .ok (submittedFrame, submitted) =>
+        match Session.step submitted ack with
+        | .error error =>
+            pure [checkBool "step prompt ack succeeds" false (reprStr error)]
+        | .ok acked =>
+            let submittedIdMatches :=
+              frameId? submittedFrame == some requestedId
+            withOk "consume the prompt ack"
+              (awaitCompletionM requestedId acked.state) fun (ackEvent, afterAck) => do
+              let afterFirst ← get
+              let firstAssertions : List Assertion :=
+                [ checkBool "submitted prompt carries the requested correlation id"
+                    submittedIdMatches (reprStr (frameId? submittedFrame)),
+                  checkEq "first awaitCompletion returns completed for requested id"
+                    ackEvent (.completed requestedId "prompt" ack)
+                    (fun event => eventsStr [event]),
+                  checkEq "first awaitCompletion reads no hook"
+                    afterFirst.log ([] : List ScriptAction) actionsStr ]
+              withOk "await the prompt completion after its ack was consumed"
+                (awaitCompletionM requestedId afterAck)
+                fun (completionEvent, afterResult) => do
+                let afterSecond ← get
+                let completionBindings : List Assertion :=
+                  match completionEvent with
+                  | .promptCompleted returnedId completion =>
+                      [ checkEq "second awaitCompletion binds returned prompt id to requested id"
+                          returnedId requestedId (fun s => reprStr s),
+                        checkEq "second awaitCompletion returns completed prompt result"
+                          completion (.result true .completed none)
+                          (fun c => completionStr c) ]
+                  | other =>
+                      [ checkBool "second awaitCompletion returns promptCompleted"
+                          false (eventsStr [other]) ]
+                let secondAssertions : List Assertion :=
+                  [ checkEq "second awaitCompletion returns promptCompleted for requested id"
+                      completionEvent
+                      (.promptCompleted requestedId (.result true .completed none))
+                      (fun event => eventsStr [event]),
+                    checkEq "second awaitCompletion reads exactly one scripted line"
+                      afterSecond.log
+                      ([.readLine none] : List ScriptAction) actionsStr ]
+                match ← awaitCompletionM requestedId afterResult with
+                | .ok (event, _) => do
+                    let afterThird ← get
+                    pure (firstAssertions ++ completionBindings ++ secondAssertions ++
+                      [ checkBool
+                          "third awaitCompletion after consumed promptCompleted refuses"
+                          false
+                          s!"returned ok({eventsStr [event]}) log={actionsStr afterThird.log}" ])
+                | .error error => do
+                    let afterThird ← get
+                    let thirdIdBound : Bool :=
+                      match error with
+                      | .completionAlreadyFinished returnedId =>
+                          returnedId == requestedId
+                      | _ => false
+                    pure (firstAssertions ++ completionBindings ++ secondAssertions ++
+                      [ checkBool
+                          "third awaitCompletion refuses completionAlreadyFinished for requested id"
+                          thirdIdBound (reprStr error),
+                        checkEq "third awaitCompletion raises completionAlreadyFinished for requested id"
+                          error (.completionAlreadyFinished requestedId)
+                          (fun err => reprStr err),
+                        checkEq "third awaitCompletion reads no additional hook"
+                          afterThird.log afterSecond.log actionsStr ])
+  let (assertions, st) ← runScript program script
+  report "SS49" st.setupError assertions
+
+private def runSS50 : IO Nat := do
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  let getState2 ← loadFrame "response_get_state_2.jsonl"
+  let steer3 ← loadFrame "response_steer_3.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let setup : Except String (Frame × Frame × Frame × SessionDriverState) := do
+    let (abortFrame, s1) ← submitOk SessionDriverState.new .abort
+    let stepped1 ← stepOk s1 abort1
+    let stepped2 ← stepOk stepped1.state abort1
+    let (getStateFrame, s3) ← submitOk stepped2.state .get_state
+    let stepped3 ← stepOk s3 getState2
+    let (steerFrame, s5) ← submitOk stepped3.state (.steer steerParams)
+    let stepped4 ← stepOk s5 steer3
+    pure (abortFrame, getStateFrame, steerFrame, stepped4.state)
+  let program : ScriptM (List Assertion) := do
+    match setup with
+    | .error message =>
+        pure [checkBool "scripted queue setup succeeds" false message]
+    | .ok (abortFrame, getStateFrame, steerFrame, queued) => do
+        let initialLog ← get
+        let initialAssertions : List Assertion :=
+          [ checkEq "submitted abort frame carries id 1"
+              abortFrame (.abort (some "1")) (fun f => encodeFrame f),
+            checkEq "submitted get_state frame carries id 2"
+              getStateFrame (.get_state (some "2")) (fun f => encodeFrame f),
+            checkEq "submitted steer frame carries id 3"
+              steerFrame (.steer (some "3") steerParams) (fun f => encodeFrame f),
+            checkEq "queue holds completed, stale, and later completions in order"
+              queued.events
+              [ .completed "1" "abort" abort1,
+                .staleCompletion "1" "abort" abort1,
+                .completed "2" "get_state" getState2,
+                .completed "3" "steer" steer3 ]
+              eventsStr,
+            checkEq "initial hook action log is empty"
+              initialLog.log ([] : List ScriptAction) actionsStr ]
+        match ← awaitCompletionM "1" queued with
+        | .error err =>
+            pure (initialAssertions ++
+              [ checkBool "first awaitCompletion returns queued id1 completion"
+                  false (reprStr err) ])
+        | .ok (firstEvent, afterFirst) => do
+            let afterFirstLog ← get
+            let firstAssertions : List Assertion :=
+              [ checkEq "first awaitCompletion returns queued id1 completion"
+                  firstEvent (.completed "1" "abort" abort1)
+                  (fun event => eventsStr [event]),
+                checkEq "first awaitCompletion removes only the id1 completion"
+                  afterFirst.events
+                  [ .staleCompletion "1" "abort" abort1,
+                    .completed "2" "get_state" getState2,
+                    .completed "3" "steer" steer3 ]
+                  eventsStr,
+                checkEq "first awaitCompletion calls no hook"
+                  afterFirstLog.log ([] : List ScriptAction) actionsStr ]
+            match ← awaitCompletionM "1" afterFirst with
+            | .ok (secondEvent, _) =>
+                pure (initialAssertions ++ firstAssertions ++
+                  [ checkBool "second awaitCompletion refuses stale-only id1"
+                      false s!"returned ok({eventsStr [secondEvent]})" ])
+            | .error secondErr => do
+                let afterSecondLog ← get
+                let secondAssertions : List Assertion :=
+                  [ checkEq "second awaitCompletion returns completionAlreadyFinished id1"
+                      secondErr (.completionAlreadyFinished "1")
+                      (fun err => reprStr err),
+                    checkEq "stale event never satisfies awaitCompletion"
+                      afterFirst.events
+                      [ .staleCompletion "1" "abort" abort1,
+                        .completed "2" "get_state" getState2,
+                        .completed "3" "steer" steer3 ]
+                      eventsStr,
+                    checkEq "second awaitCompletion calls no hook"
+                      afterSecondLog.log afterFirstLog.log actionsStr ]
+                let completedPredicate : SessionEvent → Bool := fun event =>
+                  match event with
+                  | .completed _ _ _ => true
+                  | _ => false
+                match ← awaitEventM completedPredicate afterFirst with
+                | .error err =>
+                    pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                      [ checkBool "first awaitEvent returns next completed event"
+                          false (reprStr err) ])
+                | .ok (event2, afterEvent2) => do
+                    let afterEvent2Log ← get
+                    let thirdAssertions : List Assertion :=
+                      [ checkEq "first awaitEvent returns id2 completion next"
+                          event2 (.completed "2" "get_state" getState2)
+                          (fun event => eventsStr [event]),
+                        checkEq "first awaitEvent removes only id2 completion"
+                          afterEvent2.events
+                          [ .staleCompletion "1" "abort" abort1,
+                            .completed "3" "steer" steer3 ]
+                          eventsStr,
+                        checkEq "first awaitEvent calls no hook"
+                          afterEvent2Log.log afterFirstLog.log actionsStr ]
+                    match ← awaitEventM completedPredicate afterEvent2 with
+                    | .error err =>
+                        pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                          thirdAssertions ++
+                          [ checkBool "second awaitEvent returns id3 completion"
+                              false (reprStr err) ])
+                    | .ok (event3, afterEvent3) => do
+                        let afterEvent3Log ← get
+                        let fourthAssertions : List Assertion :=
+                          [ checkEq "second awaitEvent returns id3 completion next"
+                              event3 (.completed "3" "steer" steer3)
+                              (fun event => eventsStr [event]),
+                            checkEq "second awaitEvent leaves exactly the stale id1 event"
+                              afterEvent3.events
+                              [.staleCompletion "1" "abort" abort1]
+                              eventsStr,
+                            checkEq "second awaitEvent calls no hook"
+                              afterEvent3Log.log afterFirstLog.log actionsStr ]
+                        pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                          thirdAssertions ++ fourthAssertions)
+  let (assertions, st) ← runScript program []
+  report "SS50" st.setupError assertions
+
+private def runSS51 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResult2 ← loadFrame "prompt_result_settled_2.jsonl"
+  let aapResp3 ← loadFrame "response_abort_and_prompt_3.jsonl"
+  let promptResult3Frame ← loadFrame "prompt_result_settled_3.jsonl"
+  let promptResult3Bytes ← readBytes "prompt_result_settled_3.jsonl"
+  let requestedId : String := "3"
+  let promptParams := messageParams "first"
+  let aapParams : AbortAndPromptParams := { message := "second", images := none }
+  let expectedHandshakeLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1")
+        { protocolVersion := 2 })),
+      .readLine none ]
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (.line promptResult3Bytes)) ]
+  let program : ScriptM (List Assertion) := do
+    withOk "handshake succeeds" (handshakeM) fun s0 => do
+      match Session.submit s0 (.prompt promptParams) with
+      | .error err =>
+          pure [checkBool "submit first prompt succeeds" false (reprStr err)]
+      | .ok (promptFrame, s1) =>
+          match Session.step s1 promptAck2 with
+          | .error err =>
+              pure [checkBool "step first prompt ack succeeds" false (reprStr err)]
+          | .ok ackStep =>
+              match Session.step ackStep.state promptResult2 with
+              | .error err =>
+                  pure [checkBool "step first settlement succeeds" false (reprStr err)]
+              | .ok settleStep =>
+                  match Session.submit settleStep.state (.abort_and_prompt aapParams) with
+                  | .error err =>
+                      pure [checkBool "submit abort_and_prompt succeeds" false (reprStr err)]
+                  | .ok (aapFrame, s3) =>
+                      match Session.step s3 aapResp3 with
+                      | .error err =>
+                          pure [checkBool "step abort_and_prompt response succeeds"
+                            false (reprStr err)]
+                      | .ok aapStep => do
+                          let beforeWait ← get
+                          let bufferedEvents : List SessionEvent :=
+                            [ .completed "1" "negotiate_protocol" negotiateResp,
+                              .completed "2" "prompt" promptAck2,
+                              .promptCompleted "2" (.result true .completed none),
+                              .settled,
+                              .completed requestedId "abort_and_prompt" aapResp3 ]
+                          let preAssertions : List Assertion :=
+                            [ checkEq "first prompt frame carries id 2"
+                                promptFrame (.prompt (some "2") promptParams)
+                                (fun f => encodeFrame f),
+                              checkEq "abort_and_prompt frame carries requested id 3"
+                                aapFrame (.abort_and_prompt (some requestedId) aapParams)
+                                (fun f => encodeFrame f),
+                              checkEq "fixture settlement frame carries requested id 3"
+                                (frameId? promptResult3Frame) (some requestedId)
+                                (fun o => reprStr o),
+                              checkEq "abort_and_prompt response completes id3"
+                                aapStep.events
+                                [.completed requestedId "abort_and_prompt" aapResp3]
+                                eventsStr,
+                              checkBool "requested id is active stretch opener before wait"
+                                (aapStep.state.stretchOpen
+                                  && aapStep.state.stretchOpeners == [requestedId]
+                                  && !aapStep.state.engine.settled)
+                                s!"stretchOpen={aapStep.state.stretchOpen} openers={reprStr aapStep.state.stretchOpeners} settled={aapStep.state.engine.settled}",
+                              checkEq "old settled event is buffered before invocation"
+                                aapStep.state.events bufferedEvents eventsStr,
+                              checkEq "one old settlement is buffered"
+                                (settledCount aapStep.state.events) 1 toString,
+                              checkEq "pre-wait hook log is the handshake only"
+                                beforeWait.log expectedHandshakeLog actionsStr ]
+                          match ← awaitPromptSettlementM requestedId aapStep.state with
+                          | .error err =>
+                              pure (preAssertions ++
+                                [ checkBool "awaitPromptSettlement returns new settlement"
+                                    false (sessionResultStr (.error err)) ])
+                          | .ok (settledEvent, afterWait) => do
+                              let afterWaitState ← get
+                              let expectedAfterEvents : List SessionEvent :=
+                                bufferedEvents ++
+                                  [.promptCompleted requestedId (.result true .completed none)]
+                              let postAssertions : List Assertion :=
+                                [ checkEq "wait returns the new settled event"
+                                    settledEvent .settled
+                                    (fun event => eventsStr [event]),
+                                  checkEq "old settlement and id3 prompt completion remain in order"
+                                    afterWait.events expectedAfterEvents eventsStr,
+                                  checkEq "old settled remains once and new settled is consumed"
+                                    (settledCount afterWait.events) 1 toString,
+                                  checkEq "id2 prompt completion remains counted once"
+                                    (promptCompletedCount "2" afterWait.events) 1 toString,
+                                  checkEq "id3 prompt completion is present and counted once"
+                                    (promptCompletedCount requestedId afterWait.events) 1
+                                    toString,
+                                  checkEq "returned id3 promptCompleted binds its payload"
+                                    (afterWait.events.filter fun event =>
+                                      match event with
+                                      | .promptCompleted eventId _ =>
+                                          eventId == requestedId
+                                      | _ => false)
+                                    [.promptCompleted requestedId (.result true .completed none)]
+                                    eventsStr,
+                                  checkBool "returned stretch and openers are closed"
+                                    (!afterWait.stretchOpen
+                                      && afterWait.stretchOpeners == [])
+                                    s!"stretchOpen={afterWait.stretchOpen} openers={reprStr afterWait.stretchOpeners}",
+                                  checkBool "returned engine settled flag reflects closure"
+                                    afterWait.engine.settled
+                                    s!"settled={afterWait.engine.settled}",
+                                  checkEq "wait performs exactly one scripted read"
+                                    afterWaitState.log
+                                    (expectedHandshakeLog ++ [.readLine none])
+                                    actionsStr ]
+                              pure (preAssertions ++ postAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS51" st.setupError assertions
+
+private def runSS52 : IO Nat := do
+  let failureBytes ← readBytes "response_prompt_failure_1.jsonl"
+  let failureFrame ← loadFrame "response_prompt_failure_1.jsonl"
+  let requestedId : String := "1"
+  let promptParams := messageParams "rejected"
+  let script : List ScriptEntry :=
+    [ .read (.ok (.line failureBytes)) ]
+  let program : ScriptM (List Assertion) := do
+    match Session.submit SessionDriverState.new (.prompt promptParams) with
+    | .error err =>
+        pure [checkBool "submit active prompt succeeds" false (reprStr err)]
+    | .ok (promptFrame, active) => do
+        let beforeWait ← get
+        let preAssertions : List Assertion :=
+          [ checkEq "submitted prompt frame carries requested id 1"
+              promptFrame (.prompt (some requestedId) promptParams)
+              (fun f => encodeFrame f),
+            checkBool "requested id is the active stretch opener before wait"
+              (active.stretchOpen && active.stretchOpeners == [requestedId])
+              s!"stretchOpen={active.stretchOpen} openers={reprStr active.stretchOpeners}",
+            checkEq "fixture rejection response id binds to requested id"
+              (frameId? failureFrame) (some requestedId) (fun o => reprStr o),
+            checkEq "no hook action before the wait"
+              beforeWait.log ([] : List ScriptAction) actionsStr ]
+        match ← awaitPromptSettlementM requestedId active with
+        | .ok (event, _) => do
+            let afterWait ← get
+            pure (preAssertions ++
+              [ checkBool "rejected active prompt must not return a settlement"
+                  false s!"returned ok({eventsStr [event]}) log={actionsStr afterWait.log}" ])
+        | .error err => do
+            let afterWait ← get
+            let expectedError : SessionError :=
+              .promptRejected requestedId (some "rejected") (some "context_full")
+            let postAssertions : List Assertion :=
+              [ checkEq "rejected active prompt raises typed promptRejected"
+                  err expectedError (fun e => reprStr e),
+                checkEq "rejected prompt wait reads exactly one scripted line"
+                  afterWait.log ([.readLine none] : List ScriptAction) actionsStr,
+                checkEq "rejected prompt wait performs exactly one read"
+                  afterWait.log.length 1 toString ]
+            pure (preAssertions ++ postAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS52" st.setupError assertions
+
+private def runSS53 : IO Nat := do
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  let requestedId : String := "1"
+  let budget := 5000
+  let predicate : SessionEvent → Bool := fun event =>
+    match event with
+    | .completed eventId _ _ => eventId == requestedId
+    | _ => false
+  let script : List ScriptEntry :=
+    [ .read (.ok .eof),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let program : ScriptM (List Assertion) := do
+    let eofAssertions ←
+      match ← awaitEventM predicate SessionDriverState.new with
+      | .ok (event, _) => do
+          let afterEof ← get
+          pure
+            [ checkBool "bounded EOF awaitEvent must refuse awaitEndOfStream"
+                false
+                s!"returned ok({eventsStr [event]}) log={actionsStr afterEof.log}" ]
+      | .error err => do
+          let afterEof ← get
+          pure
+            [ checkEq "bounded EOF awaitEvent raises awaitEndOfStream"
+                err (.awaitEndOfStream) (fun e => reprStr e),
+              checkEq "bounded EOF awaitEvent reads exactly one scripted line"
+                afterEof.log ([.readLine none] : List ScriptAction) actionsStr,
+              checkEq "bounded EOF awaitEvent performs exactly one read"
+                afterEof.log.length 1 toString ]
+    match Session.submit SessionDriverState.new .abort with
+    | .error err =>
+        pure (eofAssertions ++
+          [ checkBool "submit abort succeeds" false (reprStr err) ])
+    | .ok (abortFrame, s1) =>
+        match Session.step s1 abort1 with
+        | .error err =>
+            pure (eofAssertions ++
+              [ checkBool "step abort response succeeds" false (reprStr err) ])
+        | .ok firstStep => do
+            let beforeControl ← get
+            let frameAssertions : List Assertion :=
+              [ checkEq "submitted abort frame carries requested id 1"
+                  abortFrame (.abort (some requestedId))
+                  (fun f => encodeFrame f),
+                checkEq "hook action log before affirmative control is the bounded EOF read"
+                  beforeControl.log ([.readLine none] : List ScriptAction) actionsStr ]
+            match ← awaitEventM predicate firstStep.state with
+            | .error err =>
+                pure (eofAssertions ++ frameAssertions ++
+                  [ checkBool "affirmative control awaitEvent returns completed id1"
+                      false (reprStr err) ])
+            | .ok (controlEvent, afterControl) => do
+                let controlLog ← get
+                let controlAssertions : List Assertion :=
+                  [ checkEq "affirmative control returns completed id1"
+                      controlEvent (.completed requestedId "abort" abort1)
+                      (fun event => eventsStr [event]),
+                    checkEq "affirmative control consumes the completed event"
+                      afterControl.events ([] : List SessionEvent) eventsStr,
+                    checkEq "affirmative control calls no hook"
+                      controlLog.log beforeControl.log actionsStr ]
+                match Session.step afterControl abort1 with
+                | .error err =>
+                    pure (eofAssertions ++ frameAssertions ++ controlAssertions ++
+                      [ checkBool "duplicate abort response surfaces stale"
+                          false (reprStr err) ])
+                | .ok staleStep => do
+                    let staleAssertions : List Assertion :=
+                      [ checkEq "duplicate abort response leaves only stale id1"
+                          staleStep.state.events
+                          [.staleCompletion requestedId "abort" abort1]
+                          eventsStr ]
+                    match ← teardownM budget staleStep.state with
+                    | .error err =>
+                        pure (eofAssertions ++ frameAssertions ++ controlAssertions ++
+                          staleAssertions ++
+                          [ checkBool "teardown over scripted EOF succeeds"
+                              false (sessionResultStr (.error err)) ])
+                    | .ok torn => do
+                        let afterTeardown ← get
+                        let teardownAssertions : List Assertion :=
+                          [ checkBool "teardown returns a torn-down state"
+                              (torn.tornDown && !torn.stretchOpen)
+                              (stateBrief torn),
+                            checkEq "teardown action log closes stdin, reads EOF, terminates"
+                              afterTeardown.log
+                              ([ .readLine none,
+                                 .closeStdin,
+                                 .readLine (some budget),
+                                 .terminate ]
+                                : List ScriptAction)
+                              actionsStr,
+                            checkEq "closeStdin called once during teardown"
+                              (closeStdinCount afterTeardown.log) 1 toString,
+                            checkEq "terminate called once during teardown"
+                              (terminateCount afterTeardown.log) 1 toString,
+                            checkEq "stale event remains queued in torn-down state"
+                              torn.events
+                              [.staleCompletion requestedId "abort" abort1]
+                              eventsStr ]
+                        match ← awaitEventM predicate torn with
+                        | .ok (event, _) => do
+                            let afterWait ← get
+                            pure (eofAssertions ++ frameAssertions ++
+                              controlAssertions ++ staleAssertions ++ teardownAssertions ++
+                              [ checkBool "awaitEvent after teardown must refuse typed"
+                                  false
+                                  s!"returned ok({eventsStr [event]}) log={actionsStr afterWait.log}" ])
+                        | .error err => do
+                            let afterWait ← get
+                            let refusalAssertions : List Assertion :=
+                              [ checkEq "awaitEvent after teardown raises awaitAfterTeardown"
+                                  err (.awaitAfterTeardown) (fun e => reprStr e),
+                                checkEq "post-teardown await performs no hook action"
+                                  afterWait.log afterTeardown.log actionsStr,
+                                checkEq "stale event remains queued after refusal"
+                                  torn.events
+                                  [.staleCompletion requestedId "abort" abort1]
+                                  eventsStr ]
+                            pure (eofAssertions ++ frameAssertions ++
+                              controlAssertions ++ staleAssertions ++
+                              teardownAssertions ++ refusalAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS53" st.setupError assertions
 
 private def run : IO UInt32 := do
   let mut failures := 0
@@ -4613,6 +5123,11 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS47)
   failures := failures + (← runSS47b)
   failures := failures + (← runSS48)
+  failures := failures + (← runSS49)
+  failures := failures + (← runSS50)
+  failures := failures + (← runSS51)
+  failures := failures + (← runSS52)
+  failures := failures + (← runSS53)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
