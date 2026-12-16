@@ -6,26 +6,31 @@ The behavior checks under `tests/transport/` drive the public surface of
 child-environment assembly) — TX1–TX2 are pure assertions over inline Lean byte literals
 and TX4 reads the real parent environment; TX5–TX8 and TX10–TX13 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
-executable and its four hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
+executable and its four hand-written fixtures under `tests/transport/fixtures/`;
+TX14–TX15 drive `.custom` spawn plans through the scripted `fake_wrapper` fixture
+(which records the exact argv and environment it received and execs the fake child) via
+`runSession` and `makeHooks`, and TX16 drives a `.custom` missing-program spawn failure
+through `runSession`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
 with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
 (`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
 SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
 the stream hooks with the hand-written fixture transcripts (and an inline oversize
 transcript). TX3 is retired with the hand-rolled JSONL
-line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX13 ids
+line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX16 ids
 stable. `tests/transport/run.sh` builds the library, check
-executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
-setup failure; when `omp` is absent from `PATH` it prints
+executable, fake child, and fake wrapper, resolves `omp`, and exits nonzero on any
+mismatch or named setup failure; when `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
-mode — TX1–TX2, TX4–TX13, and SX1–SX4 run, TX9 not run (the skip is stated, never
+mode — TX1–TX2, TX4–TX16, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
 
 The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` callback record.
-`makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions) : IO HookInterface`
-schedules each hook's existing `EAsync IO.Error` action through the supplied executor inject and
-delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
+`makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) : IO HookInterface`
+resolves `.omp options` through `OmpRpc.Spawn.render`, passes `.custom argv env` verbatim,
+and schedules each hook's existing `EAsync IO.Error` action through the supplied executor
+inject and delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
 `withTimeout`, `BufReader` read path, and `ChildState` are unchanged. `pumpUntilSettled` and
 `driveSession` are compiled `async def ... raises SessionError` machines over that interface
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
@@ -657,6 +662,149 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `tests/transport/fixtures/fake_tail.jsonl`.
 - **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
+
+## Custom spawn-plan decision record (TX14–TX16)
+
+The TX14–TX16 scenarios cover `OmpRpcTransport.LeanIn.Child` over `.custom` spawn plans:
+TX14 drives `runSession` and TX15 drives the `makeHooks` hook record through the scripted
+`fake_wrapper` fixture (a stand-in launcher that records the argv and environment it
+received, then execs the fake child); TX16 drives a `.custom` missing-program spawn
+failure through `runSession`. Fields shared by TX14–TX16; each scenario's own section
+states its actor, boundary, given, when, and observable outcome.
+
+### Shared fields (TX14–TX16)
+
+- **Reachability: `new surface` for each of TX14–TX16.** Base observation at revision
+  `e7ccd6769a71641817892bd3785c44ddcde18a3b`: `SpawnPlan`, `.custom`, and `FakeWrapper`
+  are defined nowhere at base — the only `SpawnPlan` occurrences are ROADMAP.md's own
+  item text, `.custom` occurs only in the unrelated wire/message custom-message vocabulary
+  and ROADMAP.md, and `FakeWrapper`/`fake_wrapper` occur nowhere — and a check naming them
+  does not compile at base (`Unknown identifier 'SpawnPlan'`; absence, not a valid red).
+  Detector-validity controls on the same `Except SessionError` and lifecycle assertion
+  mechanisms at base: `runSession` over `SpawnOptions` with a nonexistent program returns
+  typed `.error (.spawnFailed detail)` carrying `child spawn failed` and the missing
+  program, and `runSession` over `SpawnOptions` with the fake child completes the
+  lifecycle and settles with the decoded negotiate frame. Equivalent-exposure check: no
+  spawn-plan vocabulary exists at base and every spawn entry point takes `SpawnOptions`
+  only; the typed spawn-failure family itself exists at base through the `.omp` route
+  (TX6's missing-binary assertion pins missing program → typed `spawnFailed`), so TX16's
+  new surface is the `.custom` route to that family, not the family itself. No cut is
+  constructed; each contract runs green on the final bytes.
+- **Mock/fake shape:** the scripted `fake_wrapper` fixture (`tests/transport/FakeWrapper.lean`,
+  `tests/transport/wrapper_exec.c`) standing in for a sandbox launcher: its first argument
+  is the fake child executable path and every remaining argument passes to the child
+  untouched; `OMP_RPC_TXCHECK_RECORD` names a path prefix under which the wrapper records
+  the verbatim `/proc/self/cmdline` as `<prefix>.argv` and the verbatim
+  `/proc/self/environ` as `<prefix>.env` before replacing itself with the child through the
+  exec shim, so the process identity the terminate/reap contract observes is unchanged.
+  No model, network, or live wrapper binary; TX14 and TX15 use a temporary directory for
+  the record and the existing hand-written fixtures (`fake_lifecycle.jsonl`,
+  `fake_drain.jsonl`); TX16 spawns no child.
+- **Relational assertions:** exact `BEq`/list equality for the wrapper's recorded argv
+  against the planned argv (program position included) and for the decoded session event
+  list against the fixture-derived expectation; environment entries compared as the exact
+  set of key/value pairs with one entry per key (`envSameEntries`, order-independent) plus
+  per-key last-wins lookups. Child-visible environment order is not asserted:
+  LeanIn's process env encoding reverses the entry array and dedups repeated keys keeping
+  the last value, which is not a POSIX-meaningful observable; the library's merge order
+  stays pinned at the pure and `childEnv` levels by TX1 and TX4. TX16 matches the typed
+  `.error (.spawnFailed detail)` constructor, a nonempty detail, and both the route marker
+  substring `child spawn failed` and the missing program string; an outer `IO` exception
+  is recorded as an assertion failure.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
+  `tests/transport/TransportCheck.lean` (TX14–TX16); scenario record
+  `tests/transport/transport-contract.md` (this section); fake wrapper
+  `tests/transport/FakeWrapper.lean`, `tests/transport/wrapper_exec.c`, package file
+  `tests/transport/lakefile.lean`; runner `tests/transport/run.sh`.
+- **Focused command (runs TX1–TX2 and TX4–TX16 plus SX1–SX4 in one suite):**
+  `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the worktree root; exits
+  nonzero on any mismatch or named setup failure.
+
+### TX14 — .custom plan lifecycle over the fake wrapper
+
+- **Actor:** a check caller invoking `runSession` from `transport_check` with a `.custom`
+  spawn plan.
+- **Boundary:** the public top-level runner with `config.spawn := .custom plannedArgv
+  delta`; the returned `Except SessionError SessionDriverState` and the wrapper's recorded
+  `/proc/self/cmdline` and `/proc/self/environ` are the observables.
+- **Given:** a temporary record prefix; planned argv `[<fake_wrapper>, <fake_child>,
+  "--mode", "rpc", <fixtures/fake_lifecycle.jsonl>, "@wrapped-token", "--goal",
+  "--resume"]`; delta `[("PATH", "/nonexistent/omp-rpc-tx14-path-first"),
+  ("OMP_RPC_TXCHECK_NEW", "first"), ("PATH", "/nonexistent/omp-rpc-tx14-path-final"),
+  ("OMP_RPC_TXCHECK_NEW", "second"), ("OMP_RPC_TXCHECK_RECORD", <prefix>)]`;
+  `SessionRunConfig` with prompt `"hello"` and `shutdownDeadlineMs := 10000`, built
+  through `sessionConfig 10000 (.custom plannedArgv delta)`.
+- **When:** `runSession` drives the lifecycle over the plan; the wrapper records its argv
+  and environment and execs the fake child, which serves `fake_lifecycle.jsonl` (ready,
+  negotiate response id `"1"`, settled prompt_result id `"2"`).
+- **Then:** `runSession` returns `.ok finalState` with `events` exactly
+  `[.completed "1" "negotiate_protocol" <decoded negotiate response>,
+  .promptCompleted "2" (.result true .completed none), .settled]`,
+  `parseErrors == []`, and `engine.settled == true`; the wrapper's recorded argv equals
+  `plannedArgv` exactly (program position included, verbatim); the observed parent
+  environment contains `PATH` (the in-place-replace precondition); the recorded
+  environment holds exactly the merged entries of `merge parentEntries delta` (same
+  key/value pairs, new keys appended, no duplicate keys), with `PATH` observed as
+  `/nonexistent/omp-rpc-tx14-path-final` and `OMP_RPC_TXCHECK_NEW` as `"second"` (last
+  wins). Child-visible environment order is not asserted (see shared fields).
+- **Why:** pins the `.custom` plan's verbatim argv pass-through with program position
+  included, the delta merge over the real parent environment with in-place replacement,
+  append-new, and last-wins semantics, and the full session lifecycle over a
+  wrapper-shaped argv through `runSession`.
+
+### TX15 — makeHooks .custom plan driven hook-by-hook
+
+- **Actor:** a check caller building the hook record with `makeHooks push plan` from
+  `transport_check` and driving the public `HookInterface` callbacks directly.
+- **Boundary:** the public `makeHooks` entry point over `.custom plannedArgv delta` and the
+  `HookInterface` callbacks it returns; the wrapper's recorded argv and environment and
+  each hook's `Except`/`SessionRead` result are the observables.
+- **Given:** a temporary record prefix; planned argv `[<fake_wrapper>, <fake_child>,
+  "--mode", "rpc", <fixtures/fake_drain.jsonl>, "--drain-eof"]`; delta
+  `[("OMP_RPC_TXCHECK_MARK", "first"), ("OMP_RPC_TXCHECK_MARK", "final"),
+  ("OMP_RPC_TXCHECK_RECORD", <prefix>)]`; fresh hooks built with
+  `runWithFreshHooks (.custom plannedArgv delta)` over the existing `hookSequence` (armed
+  budgets 5000).
+- **When / Then (in order):**
+  1. `hooks.spawn` → `.ok ()`;
+  2. `hooks.readLine none` → `.ok (.line <ready bytes>)`;
+  3. `hooks.write (utf8 "trigger\n")` → `.ok ()`;
+  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)`;
+  5. `hooks.closeStdin` → `()`, under `--drain-eof` the child emits the remaining frame
+     and exits;
+  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)`;
+  7. `hooks.readLine (some 5000)` → `.ok .eof`;
+  8. `hooks.write (utf8 "late\n")` → `.error detail` with nonempty `detail`;
+  9. `hooks.terminate` → `.ok ()`;
+  the wrapper's recorded argv equals `plannedArgv` exactly (program position included,
+  verbatim); `OMP_RPC_TXCHECK_MARK` is observed as `"final"` (last wins) and
+  `OMP_RPC_TXCHECK_RECORD` as the temporary record prefix. Frames are bound by decoding
+  the fixture lines.
+- **Why:** pins the `makeHooks` `.custom` route — verbatim wrapper argv, delta merge with
+  last-wins, and the direct-hook lifecycle including armed read, post-close drain,
+  late-write refusal, and terminate.
+
+### TX16 — .custom missing program surfaces typed spawnFailed
+
+- **Actor:** a check caller invoking `runSession` from `transport_check` with a `.custom`
+  plan whose program is missing.
+- **Boundary:** the public top-level runner over `config.spawn := .custom [missing,
+  "ignored-argument"] [("OMP_RPC_TXCHECK_NEW", "1")]` where `missing :=
+  "/nonexistent/omp-rpc-txcheck-wrapper"`; the returned `Except SessionError
+  SessionDriverState` is the observable.
+- **Given:** the `.custom` plan whose head token is the nonexistent program path, with a
+  second argument token and one delta pair; `SessionRunConfig` with prompt `"hello"` and
+  `shutdownDeadlineMs := 10000`, built through `sessionConfig 10000 plan`.
+- **When:** `runSession` is invoked; an outer `IO` exception is caught by the check and
+  recorded as a failing assertion rather than escaping.
+- **Then:** the result is a typed `.error (.spawnFailed detail)` returned as a value —
+  never an outer `IO` exception — with `detail` nonempty and containing both the subject
+  module's route marker `child spawn failed` and the missing program string
+  `/nonexistent/omp-rpc-txcheck-wrapper`.
+- **Why:** pins the `.custom` route to the typed `SessionError.spawnFailed` family,
+  carrying a diagnostic detail that binds the failure route and the missing program,
+  without an outer exception.
 
 ## Scripted stream decision record (SX1)
 
