@@ -5,12 +5,16 @@ protocol — the frame values, the wire codecs, and the session engine — and a
 implementation that spawns `omp` as a subprocess and carries the protocol over its stdio
 with [LeanIn](https://github.com/scidonia/leanin).
 
-The core package models the protocol as a pure state machine. It imports no runtime,
-invokes no `IO` action in its pure modules, and opens no process. Commands, responses and
-events reach it as JSON values and leave it as a typed refusal or a state transition.
-Correlation by `id`, protocol negotiation, oversized-frame reassembly, and the
-yield-versus-settled session lifecycle are decisions the model makes, not behaviors a
-caller assembles.
+The core package models the protocol as a pure state machine. Its protocol model
+(`OmpRpc.Value`, `OmpRpc.Message`, `OmpRpc.Wire`, `OmpRpc.Chunk`, `OmpRpc.Spawn`,
+`OmpRpc.Engine`) and `OmpRpc.Session`'s pure core are runtime-free: they invoke no `IO`
+action and open no process. The session driver layer of `OmpRpc.Session` compiles to
+LeanIn's compiled-machine form (`async def`/`raises`) over an injected hook interface, so
+the core depends on LeanIn's compiled-machine layer; the process, pipes, and clock stay
+under `packages/`. Commands, responses and events reach the model as JSON values and
+leave it as a typed refusal or a state transition. Correlation by `id`, protocol
+negotiation, oversized-frame reassembly, and the yield-versus-settled session lifecycle
+are decisions the model makes, not behaviors a caller assembles.
 
 The concrete implementation ships separately under `packages/`. It spawns `omp` with the
 flags and environment a session needs, and carries the engine's emitted actions over the

@@ -6,12 +6,27 @@ The behavior checks under `tests/transport/` drive the public surface of
 child-environment assembly) — TX1–TX2 are pure assertions over inline Lean byte literals
 and TX4 reads the real parent environment; TX5–TX8 and TX10–TX13 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
-executable and its four hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `SessionHooks` surface against the live `omp --mode rpc` binary
+executable and its four hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
 with no fixtures and no model call. TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX13 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
 setup failure.
+
+## Hooks-surface note
+
+The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` callback record.
+`makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (options : SpawnOptions) : IO HookInterface`
+schedules each hook's existing `EAsync IO.Error` action through the supplied executor inject and
+delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
+`withTimeout`, `BufReader` read path, and `ChildState` are unchanged. `pumpUntilSettled` and
+`driveSession` are compiled `async def ... raises SessionError` machines over that interface
+calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
+`Session.teardown.run`; `runSession` keeps its outer structure and typed result
+`Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
+the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The historical
+base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
+sections below.
 
 ## Decision record
 
@@ -171,8 +186,8 @@ scenario's own section states its actor, boundary, given, when, and observable o
   session-area check does, and takes the fake-child binary path as its first argument and
   the `omp` path as its second.
 - **Scope fences:** the exact armed-budget value is not externally observable through
-  the public surface (the driver's `Session.handshake`/`send`/`pump`/`teardown` over
-  `SessionHooks`, and `runSession`); the budget binding is pinned by SS19 at the driver
+  the public surface (the driver's `Session.handshake`/`send`/`pump`/`teardown`
+  machines over `HookInterface`, and `runSession`); the budget binding is pinned by SS19 at the driver
   level (the session area's teardown-drain scenario). The transport's budget-to-deadline
   mapping is pinned by TX7's timeout against a provably silent stream and TX8's armed
   success. Terminate-exactly-once and
@@ -252,7 +267,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the record is a public entry point, and driving hooks directly is
   the same boundary action the live-handshake check (TX9) uses.
-- **Boundary:** the public `SessionHooks` record over the fake child; each hook's
+- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_drain.jsonl` (ready, negotiate response id
   `"1"`, settled prompt result id `"2"`) and `extraArgs := [<fixture path>,
@@ -312,7 +327,7 @@ observed).
 ## Live-omp decision record (TX9)
 
 The TX9 scenarios cover the live `omp --mode rpc` handshake driven through the public
-`SessionHooks` surface of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
+`HookInterface` callbacks of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
 scenario's own section states its actor, boundary, given, when, and observable outcome.
 
 ### Shared fields (TX9)
@@ -366,7 +381,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Actor:** a check caller driving the `makeHooks` hook record directly against the
   real `omp --mode rpc` child (the same boundary action as TX8, now against the real
   binary).
-- **Boundary:** the public `SessionHooks` record over the real child; each hook's
+- **Boundary:** the public `HookInterface` callbacks over the real child; each hook's
   result and the recorded outgoing-write list are the observable.
 - **Given:** `SpawnOptions` with `program := <omp path resolved by run.sh>` and
   `session := .withoutSession` (rendered argv `[omp, --mode, rpc, --no-session]`, empty
@@ -406,7 +421,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the public `makeHooks` hook record from
   `transport_check` in a bounded stress loop.
-- **Boundary:** the public `SessionHooks` record over the fake child; per-hook
+- **Boundary:** the public `HookInterface` callbacks over the fake child; per-hook
   `Except`/`SessionRead` results, the captured `terminate` result, and the completion
   of each driven program are the observable.
 - **Given:** fixture `fake_drain.jsonl` and `extraArgs := [<fixture path>,
@@ -569,7 +584,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the same boundary action TX8/TX10 use.
-- **Boundary:** the public `SessionHooks` record over the fake child; each hook's
+- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_tail.jsonl` (byte-identical copy of
   `fake_drain.jsonl`: ready, negotiate response id `"1"`, settled prompt_result id `"2"`)

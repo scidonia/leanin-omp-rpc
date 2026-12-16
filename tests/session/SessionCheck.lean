@@ -748,84 +748,23 @@ private structure ScriptState where
   log : List ScriptAction := []
   setupError : Option String := none
 
-private abbrev ScriptM := StateM ScriptState
+private abbrev ScriptM := ReaderT (IO.Ref ScriptState) IO
 
-private def recordAction (action : ScriptAction) : ScriptM Unit := do
-  let st ← get
-  set { st with log := st.log ++ [action] }
-
-private def failSetup (message : String) : ScriptM Unit := do
-  let st ← get
-  match st.setupError with
-  | some _ => pure ()
-  | none => set { st with setupError := some message }
-
-private def takeEntry (label : String) : ScriptM (Option ScriptEntry) := do
-  let st ← get
-  match st.pending with
-  | [] =>
-      set { st with
-        setupError := some
-          s!"script exhausted: {label} hook was called with no scripted result" }
-      pure none
-  | entry :: rest =>
-      set { st with pending := rest }
-      pure (some entry)
-
-private def scriptSpawn : ScriptM (Except String Unit) := do
-  recordAction .spawn
-  match ← takeEntry "spawn" with
-  | some (.spawn result) => pure result
-  | some entry =>
-      failSetup s!"spawn hook expected a spawn script entry, got {scriptEntryName entry}"
-      pure (.error "script mismatch")
-  | none => pure (.error "script exhausted")
-
-private def scriptWrite (bytes : ByteArray) : ScriptM (Except String Unit) := do
-  recordAction (.write bytes)
-  match ← takeEntry "write" with
-  | some (.write result) => pure result
-  | some entry =>
-      failSetup s!"write hook expected a write script entry, got {scriptEntryName entry}"
-      pure (.error "script mismatch")
-  | none => pure (.error "script exhausted")
-
-private def scriptReadLine (budget : Option Nat) :
-    ScriptM (Except String SessionRead) := do
-  recordAction (.readLine budget)
-  match ← takeEntry "readLine" with
-  | some (.read result) => pure result
-  | some entry =>
-      failSetup s!"readLine hook expected a read script entry, got {scriptEntryName entry}"
-      pure (.ok .eof)
-  | none => pure (.ok .eof)
-
-private def scriptCloseStdin : ScriptM Unit := do
-  recordAction .closeStdin
-  match ← takeEntry "closeStdin" with
-  | some .closeStdin => pure ()
-  | some entry =>
-      failSetup s!"closeStdin hook expected a closeStdin script entry, got {scriptEntryName entry}"
-  | none => pure ()
-
-private def scriptTerminate : ScriptM Unit := do
-  recordAction .terminate
-  match ← takeEntry "terminate" with
-  | some .terminate => pure ()
-  | some entry =>
-      failSetup s!"terminate hook expected a terminate script entry, got {scriptEntryName entry}"
-  | none => pure ()
-
-private def scriptHooks : SessionHooks ScriptM :=
-  { spawn := scriptSpawn
-    write := scriptWrite
-    readLine := scriptReadLine
-    closeStdin := scriptCloseStdin
-    terminate := scriptTerminate }
+private instance : MonadState ScriptState ScriptM where
+  get := fun ref => ref.get
+  set := fun st ref => ref.set st
+  modifyGet := fun f ref => do
+    let st ← ref.get
+    let (result, next) := f st
+    ref.set next
+    pure result
 
 private def runScript {α : Type} (program : ScriptM α)
-    (script : List ScriptEntry) : α × ScriptState :=
-  program.run { pending := script }
+    (script : List ScriptEntry) : IO (α × ScriptState) := do
+  let ref ← IO.mkRef ({ pending := script } : ScriptState)
+  let result ← program ref
+  let st ← ref.get
+  pure (result, st)
 
 private def recordActionIO (ref : IO.Ref ScriptState) (action : ScriptAction) :
     IO Unit := do
@@ -915,6 +854,32 @@ private def machineRun {R : Type} (ref : IO.Ref ScriptState)
   | none =>
       throw (IO.userError
         "machine returned without invoking its completion synchronously")
+
+private def runMachine {R : Type}
+    (machine : HookInterface →
+      LeanIn.Async.CompletionOf SessionError R → IO Unit) :
+    ScriptM (Except SessionError R) := fun ref => do
+  let hooks := scriptInterface ref
+  let (result, _) ← machineRun ref hooks machine
+  pure result
+
+private def handshakeM :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion => Session.handshake.run hooks completion)
+
+private def sendM (state : SessionDriverState) (request : SessionRequest) :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion =>
+    Session.send.run hooks state request completion)
+
+private def pumpM (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionPump × SessionDriverState)) :=
+  runMachine (fun hooks completion => Session.pump.run hooks state completion)
+
+private def teardownM (budget : Nat) (state : SessionDriverState) :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion =>
+    Session.teardown.run hooks budget state completion)
 
 private def machineSubstrateSmoke : IO Nat := do
   let ref ← IO.mkRef
@@ -1030,7 +995,7 @@ private def runSS11 : IO Nat := do
       .read (.ok (.line readyBytes)),
       .write (.ok ()),
       .read (.ok (.line negotiateRespBytes)) ]
-  let (result, st) := runScript (Session.handshake scriptHooks) script
+  let (result, st) ← runScript (handshakeM) script
   let negotiateFrame : Frame :=
     Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
   let expectedLog : List ScriptAction :=
@@ -1085,17 +1050,17 @@ private def runSS12 : IO Nat := do
       .read (.ok (.line steerRespBytes)),
       .read (.ok (.line promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (out1, s2) =>
           withOk "send steer while prompt in flight succeeds"
-            (Session.send scriptHooks s2 (.steer steerP)) fun s3 =>
-            withOk "pump steer response succeeds" (Session.pump scriptHooks s3)
+            (sendM s2 (.steer steerP)) fun s3 =>
+            withOk "pump steer response succeeds" (pumpM s3)
               fun (out2, s4) =>
               withOk "pump prompt settlement succeeds"
-                (Session.pump scriptHooks s4) fun (out3, s5) => do
+                (pumpM s4) fun (out3, s5) => do
                 let current ← get
                 pure
                   [ checkBool "prompt submission opens the stretch"
@@ -1155,7 +1120,7 @@ private def runSS12 : IO Nat := do
                         .readLine none,
                         .readLine none ]
                       actionsStr ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS12" st.setupError assertions
 
 private def runSS13 : IO Nat := do
@@ -1182,17 +1147,17 @@ private def runSS13 : IO Nat := do
       .read (.ok (.line promptResultBytes)),
       .read (.ok (.line followRespBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (out1, s2) =>
           withOk "send follow-up before settle succeeds"
-            (Session.send scriptHooks s2 (.follow_up followP)) fun s3 =>
+            (sendM s2 (.follow_up followP)) fun s3 =>
             withOk "pump settled prompt result succeeds"
-              (Session.pump scriptHooks s3) fun (out4, s4) =>
+              (pumpM s3) fun (out4, s4) =>
               withOk "pump follow-up response succeeds"
-                (Session.pump scriptHooks s4) fun (out5, s5) => do
+                (pumpM s4) fun (out5, s5) => do
                 let current ← get
                 pure
                   [ checkEq "prompt ack completes the in-flight prompt"
@@ -1243,7 +1208,7 @@ private def runSS13 : IO Nat := do
                         .readLine none,
                         .readLine none ]
                       actionsStr ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS13" st.setupError assertions
 
 private def runSS14 : IO Nat := do
@@ -1270,19 +1235,19 @@ private def runSS14 : IO Nat := do
       .read (.ok (.line aapRespBytes)),
       .read (.ok (.line promptResult3Bytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send first prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump first prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump first prompt ack succeeds" (pumpM s1)
           fun (_, s2) =>
-          withOk "pump first settlement succeeds" (Session.pump scriptHooks s2)
+          withOk "pump first settlement succeeds" (pumpM s2)
             fun (out3, s3) =>
             withOk "send abort_and_prompt opens second stretch"
-              (Session.send scriptHooks s3 (.abort_and_prompt aapP)) fun s4 =>
+              (sendM s3 (.abort_and_prompt aapP)) fun s4 =>
               withOk "pump abort_and_prompt response succeeds"
-                (Session.pump scriptHooks s4) fun (out5, s5) =>
+                (pumpM s4) fun (out5, s5) =>
                 withOk "pump second settlement succeeds"
-                  (Session.pump scriptHooks s5) fun (out6, s6) => do
+                  (pumpM s5) fun (out6, s6) => do
                   let current ← get
                   pure
                     [ checkEq "first stretch settles once"
@@ -1338,7 +1303,7 @@ private def runSS14 : IO Nat := do
                           .readLine none,
                           .readLine none ]
                         actionsStr ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS14" st.setupError assertions
 
 private def runSS15 : IO Nat := do
@@ -1362,16 +1327,16 @@ private def runSS15 : IO Nat := do
       .read (.ok (.line promptAckBytes)),
       .read (.ok (.line promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake recovers from a parse error" (Session.handshake scriptHooks)
+    withOk "handshake recovers from a parse error" (handshakeM)
       fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump recovers from a parse error" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump recovers from a parse error" (pumpM s1)
           fun (out2, s2) =>
-          withOk "pump prompt ack after parse error" (Session.pump scriptHooks s2)
+          withOk "pump prompt ack after parse error" (pumpM s2)
             fun (out3, s3) =>
             withOk "pump prompt completion after parse error"
-              (Session.pump scriptHooks s3) fun (out4, s4) => do
+              (pumpM s3) fun (out4, s4) => do
               let current ← get
               let parseOutcomeOk :=
                 match out2 with
@@ -1422,7 +1387,7 @@ private def runSS15 : IO Nat := do
                       .readLine none,
                       .readLine none ]
                     actionsStr ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS15" st.setupError assertions
 
 private def runSS16 : IO Nat := do
@@ -1437,34 +1402,34 @@ private def runSS16 : IO Nat := do
     | .error _ => SessionDriverState.new
 
   let script1 : List ScriptEntry := [.spawn (.error "exec failed")]
-  let (r1, st1) := runScript (Session.handshake scriptHooks) script1
+  let (r1, st1) ← runScript (handshakeM) script1
 
   let script2 : List ScriptEntry :=
     [ .spawn (.ok ()),
       .read (.ok (.line readyBytes)),
       .write (.error "broken pipe") ]
-  let (r2, st2) := runScript (Session.handshake scriptHooks) script2
+  let (r2, st2) ← runScript (handshakeM) script2
 
   let script3 : List ScriptEntry := [.read (.error "read broke")]
-  let (r3, st3) := runScript (Session.pump scriptHooks SessionDriverState.new) script3
+  let (r3, st3) ← runScript (pumpM SessionDriverState.new) script3
 
   let script4 : List ScriptEntry := [.read (.ok .timedOut)]
-  let (r4, st4) := runScript (Session.pump scriptHooks SessionDriverState.new) script4
+  let (r4, st4) ← runScript (pumpM SessionDriverState.new) script4
 
   let script5 : List ScriptEntry := [.read (.ok .eof)]
-  let (r5, st5) := runScript (Session.pump scriptHooks SessionDriverState.new) script5
+  let (r5, st5) ← runScript (pumpM SessionDriverState.new) script5
 
   let script6 : List ScriptEntry := [.read (.ok (.line readyBytes))]
-  let (r6, st6) := runScript (Session.pump scriptHooks postReady) script6
+  let (r6, st6) ← runScript (pumpM postReady) script6
 
   let script7 : List ScriptEntry := [.write (.error "pipe closed")]
-  let (r7, st7) := runScript
-    (Session.send scriptHooks SessionDriverState.new .get_state) script7
+  let (r7, st7) ← runScript
+    (sendM SessionDriverState.new .get_state) script7
 
   let script8 : List ScriptEntry :=
     [ .read (.ok (.line readyBytes)),
       .write (.error "reply write failed") ]
-  let (r8, st8) := runScript (Session.pump scriptHooks SessionDriverState.new) script8
+  let (r8, st8) ← runScript (pumpM SessionDriverState.new) script8
 
   let spawnFailureOk :=
     match r1 with
@@ -1548,11 +1513,11 @@ private def runSS17 : IO Nat := do
       .readLine none,
       .write (writeBytes promptFrame) ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        (sendM s0 (.prompt promptP)) fun s1 => do
         let before ← get
-        match ← Session.teardown scriptHooks budget s1 with
+        match ← teardownM budget s1 with
         | .error err =>
             let after ← get
             let refusedTyped :=
@@ -1581,7 +1546,7 @@ private def runSS17 : IO Nat := do
         | .ok _ =>
             pure [checkBool "teardown with open stretch must refuse" false
               "got ok state"]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS17" st.setupError assertions
 
 private def runSS18 : IO Nat := do
@@ -1628,18 +1593,18 @@ private def runSS18 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (_, s2) =>
           withOk "send follow-up succeeds"
-            (Session.send scriptHooks s2 (.follow_up followP)) fun s3 =>
-            withOk "pump prompt settlement succeeds" (Session.pump scriptHooks s3)
+            (sendM s2 (.follow_up followP)) fun s3 =>
+            withOk "pump prompt settlement succeeds" (pumpM s3)
               fun (_, s4) =>
               withOk "teardown after settle succeeds"
-                (Session.teardown scriptHooks budget s4) fun torn => do
-                let secondResult ← Session.teardown scriptHooks budget torn
+                (teardownM budget s4) fun torn => do
+                let secondResult ← teardownM budget torn
                 let secondRefused :=
                   match secondResult with
                   | .error (.teardownAfterTeardown) => true
@@ -1648,7 +1613,7 @@ private def runSS18 : IO Nat := do
                   match Session.submit torn .get_state with
                   | .error (.submissionAfterTeardown) => true
                   | _ => false
-                let sendResult ← Session.send scriptHooks torn .get_state
+                let sendResult ← sendM torn .get_state
                 let sendRefused :=
                   match sendResult with
                   | .error (.submissionAfterTeardown) => true
@@ -1689,7 +1654,7 @@ private def runSS18 : IO Nat := do
                       (sessionResultStr sendResult),
                     checkEq "action log unchanged by refusals"
                       current.log expectedLog actionsStr ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS18" st.setupError assertions
 
 private def runSS19 : IO Nat := do
@@ -1723,14 +1688,14 @@ private def runSS19 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (_, s2) =>
-          withOk "pump prompt settlement succeeds" (Session.pump scriptHooks s2)
+          withOk "pump prompt settlement succeeds" (pumpM s2)
             fun (_, s3) => do
-            match ← Session.teardown scriptHooks budget s3 with
+            match ← teardownM budget s3 with
             | .error err =>
                 let current ← get
                 let timedOutTyped :=
@@ -1749,7 +1714,7 @@ private def runSS19 : IO Nat := do
                       s!"stretchOpen={s3.stretchOpen} settled={s3.engine.settled} tornDown={s3.tornDown}" ]
             | .ok _ =>
                 pure [checkBool "drain timeout must fail" false "got ok state"]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS19" st.setupError assertions
 
 private def runSS20 : IO Nat := do
@@ -1769,8 +1734,8 @@ private def runSS20 : IO Nat := do
       .read (.error "read broke"),
       .terminate ]
   let programA : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 => do
-      match ← Session.teardown scriptHooks budget s0 with
+    withOk "handshake succeeds" (handshakeM) fun s0 => do
+      match ← teardownM budget s0 with
       | .error err =>
           let readFailedOk :=
             match err with
@@ -1780,7 +1745,7 @@ private def runSS20 : IO Nat := do
             (sessionResultStr (.error err))]
       | .ok _ =>
           pure [checkBool "drain read failure must fail" false "got ok state"]
-  let (assertionsA, stA) := runScript programA scriptA
+  let (assertionsA, stA) ← runScript programA scriptA
 
   let scriptB : List ScriptEntry :=
     [ .closeStdin,
@@ -1788,7 +1753,7 @@ private def runSS20 : IO Nat := do
       .write (.error "reply write failed"),
       .terminate ]
   let programB : ScriptM (List Assertion) := do
-    match ← Session.teardown scriptHooks budget SessionDriverState.new with
+    match ← teardownM budget SessionDriverState.new with
     | .error err =>
         let writeFailedOk :=
           match err with
@@ -1798,7 +1763,7 @@ private def runSS20 : IO Nat := do
           (sessionResultStr (.error err))]
     | .ok _ =>
         pure [checkBool "drain reply write failure must fail" false "got ok state"]
-  let (assertionsB, stB) := runScript programB scriptB
+  let (assertionsB, stB) ← runScript programB scriptB
 
   let postReady : SessionDriverState :=
     match Session.step SessionDriverState.new readyFrame with
@@ -1809,7 +1774,7 @@ private def runSS20 : IO Nat := do
       .read (.ok (.line readyBytes)),
       .terminate ]
   let programC : ScriptM (List Assertion) := do
-    match ← Session.teardown scriptHooks budget postReady with
+    match ← teardownM budget postReady with
     | .error err =>
         let engineFailedOk :=
           match err with
@@ -1819,7 +1784,7 @@ private def runSS20 : IO Nat := do
           engineFailedOk (sessionResultStr (.error err))]
     | .ok _ =>
         pure [checkBool "drain engine refusal must fail" false "got ok state"]
-  let (assertionsC, stC) := runScript programC scriptC
+  let (assertionsC, stC) ← runScript programC scriptC
 
   let logA : List ScriptAction :=
     [ .spawn,
@@ -1878,20 +1843,20 @@ private def runSS21 : IO Nat := do
         .readLine (some budget),
         .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 => do
+        (sendM s0 (.prompt promptP)) fun s1 => do
         let before ← get
-        let midResult ← Session.teardown scriptHooks budget s1
+        let midResult ← teardownM budget s1
         let after ← get
         let midRefused :=
           match midResult with
           | .error (.teardownWithOpenStretch) => true
           | _ => false
-        withOk "pump prompt failure succeeds" (Session.pump scriptHooks s1)
+        withOk "pump prompt failure succeeds" (pumpM s1)
           fun (out, s2) =>
           withOk "teardown after rejected prompt succeeds"
-            (Session.teardown scriptHooks budget s2) fun torn => do
+            (teardownM budget s2) fun torn => do
             let current ← get
             let postSubmitRefused :=
               match Session.submit torn .get_state with
@@ -1931,7 +1896,7 @@ private def runSS21 : IO Nat := do
                   (terminateCount current.log) 1 toString,
                 checkBool "post-teardown submit refused typed" postSubmitRefused
                   "expected error(submissionAfterTeardown)" ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS21" st.setupError assertions
 
 private def runSS22 : IO Nat := do
@@ -1977,35 +1942,35 @@ private def runSS22 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt A succeeds"
-        (Session.send scriptHooks s0 (.prompt promptA)) fun s1 =>
+        (sendM s0 (.prompt promptA)) fun s1 =>
         withOk "send prompt B succeeds"
-          (Session.send scriptHooks s1 (.prompt promptB)) fun s2 =>
-          withOk "pump prompt B failure succeeds" (Session.pump scriptHooks s2)
+          (sendM s1 (.prompt promptB)) fun s2 =>
+          withOk "pump prompt B failure succeeds" (pumpM s2)
             fun (out3, s3) => do
             let beforeFirst ← get
-            let firstTeardown ← Session.teardown scriptHooks budget s3
+            let firstTeardown ← teardownM budget s3
             let afterFirst ← get
             let firstRefused :=
               match firstTeardown with
               | .error (.teardownWithOpenStretch) => true
               | _ => false
             withOk "send steer succeeds"
-              (Session.send scriptHooks s3 (.steer steerP)) fun s4 =>
-              withOk "pump steer failure succeeds" (Session.pump scriptHooks s4)
+              (sendM s3 (.steer steerP)) fun s4 =>
+              withOk "pump steer failure succeeds" (pumpM s4)
                 fun (out5, s5) => do
                 let beforeSecond ← get
-                let secondTeardown ← Session.teardown scriptHooks budget s5
+                let secondTeardown ← teardownM budget s5
                 let afterSecond ← get
                 let secondRefused :=
                   match secondTeardown with
                   | .error (.teardownWithOpenStretch) => true
                   | _ => false
                 withOk "pump prompt A failure succeeds"
-                  (Session.pump scriptHooks s5) fun (out6, s6) =>
+                  (pumpM s5) fun (out6, s6) =>
                   withOk "teardown after last opener failure succeeds"
-                    (Session.teardown scriptHooks budget s6) fun torn => do
+                    (teardownM budget s6) fun torn => do
                     let current ← get
                     pure
                       [ checkBool "two prompts under one stretch: open, unsettled, both openers"
@@ -2067,7 +2032,7 @@ private def runSS22 : IO Nat := do
                           (closeStdinCount current.log) 1 toString,
                         checkEq "terminate called once"
                           (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS22" st.setupError assertions
 
 private def runSS23 : IO Nat := do
@@ -2121,25 +2086,25 @@ private def runSS23 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (out2, s2) =>
           withOk "send abort mid-cycle succeeds"
-            (Session.send scriptHooks s2 .abort) fun s3 =>
-            withOk "pump abort response succeeds" (Session.pump scriptHooks s3)
+            (sendM s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (pumpM s3)
               fun (out4, s4) =>
               withOk "pump aborted settled result succeeds"
-                (Session.pump scriptHooks s4) fun (out5, s5) =>
+                (pumpM s4) fun (out5, s5) =>
                 withOk "send next prompt after abort succeeds"
-                  (Session.send scriptHooks s5 (.prompt promptP2)) fun s6 =>
+                  (sendM s5 (.prompt promptP2)) fun s6 =>
                   withOk "pump next prompt ack succeeds"
-                    (Session.pump scriptHooks s6) fun (out7, s7) =>
+                    (pumpM s6) fun (out7, s7) =>
                     withOk "pump next prompt settlement succeeds"
-                      (Session.pump scriptHooks s7) fun (out8, s8) =>
+                      (pumpM s7) fun (out8, s8) =>
                       withOk "teardown after final settle succeeds"
-                        (Session.teardown scriptHooks budget s8) fun torn => do
+                        (teardownM budget s8) fun torn => do
                         let current ← get
                         pure
                           [ checkBool "prompt submission opens the stretch"
@@ -2216,7 +2181,7 @@ private def runSS23 : IO Nat := do
                               (closeStdinCount current.log) 1 toString,
                             checkEq "terminate called once"
                               (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS23" st.setupError assertions
 
 private def runSS24 : IO Nat := do
@@ -2266,23 +2231,23 @@ private def runSS24 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send bash succeeds"
-        (Session.send scriptHooks s0 (.bash bashParams)) fun s1 =>
+        (sendM s0 (.bash bashParams)) fun s1 =>
         withOk "send abort_bash mid-flight succeeds"
-          (Session.send scriptHooks s1 .abort_bash) fun s2 =>
-          withOk "pump abort_bash response succeeds" (Session.pump scriptHooks s2)
+          (sendM s1 .abort_bash) fun s2 =>
+          withOk "pump abort_bash response succeeds" (pumpM s2)
             fun (out3, s3) =>
-            withOk "pump cancelled bash response succeeds" (Session.pump scriptHooks s3)
+            withOk "pump cancelled bash response succeeds" (pumpM s3)
               fun (out4, s4) =>
-              withOk "pump duplicate bash response succeeds" (Session.pump scriptHooks s4)
+              withOk "pump duplicate bash response succeeds" (pumpM s4)
                 fun (out5, s5) =>
                 withOk "send get_state after cancel succeeds"
-                  (Session.send scriptHooks s5 .get_state) fun s6 =>
-                  withOk "pump get_state response succeeds" (Session.pump scriptHooks s6)
+                  (sendM s5 .get_state) fun s6 =>
+                  withOk "pump get_state response succeeds" (pumpM s6)
                     fun (out7, s7) =>
                     withOk "teardown after bash cancel succeeds"
-                      (Session.teardown scriptHooks budget s7) fun torn => do
+                      (teardownM budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkBool "bash submission registers awaiting correlation without opening a stretch"
@@ -2339,7 +2304,7 @@ private def runSS24 : IO Nat := do
                             (closeStdinCount current.log) 1 toString,
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS24" st.setupError assertions
 
 private def runSS25 : IO Nat := do
@@ -2388,23 +2353,23 @@ private def runSS25 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send abort_and_restore_queue succeeds"
-        (Session.send scriptHooks s0 .abort_and_restore_queue) fun s1 =>
+        (sendM s0 .abort_and_restore_queue) fun s1 =>
         withOk "send abort_and_deliver_queue succeeds"
-          (Session.send scriptHooks s1 .abort_and_deliver_queue) fun s2 =>
+          (sendM s1 .abort_and_deliver_queue) fun s2 =>
           withOk "send cancel_subagent succeeds"
-            (Session.send scriptHooks s2 (.cancel_subagent cancelParams)) fun s3 =>
-            withOk "pump cancel_subagent response succeeds" (Session.pump scriptHooks s3)
+            (sendM s2 (.cancel_subagent cancelParams)) fun s3 =>
+            withOk "pump cancel_subagent response succeeds" (pumpM s3)
               fun (out4, s4) =>
-              withOk "pump restore queue response succeeds" (Session.pump scriptHooks s4)
+              withOk "pump restore queue response succeeds" (pumpM s4)
                 fun (out5, s5) =>
-                withOk "pump deliver queue response succeeds" (Session.pump scriptHooks s5)
+                withOk "pump deliver queue response succeeds" (pumpM s5)
                   fun (out6, s6) =>
-                  withOk "pump duplicate restore response succeeds" (Session.pump scriptHooks s6)
+                  withOk "pump duplicate restore response succeeds" (pumpM s6)
                     fun (out7, s7) =>
                     withOk "teardown after abort/cancel family succeeds"
-                      (Session.teardown scriptHooks budget s7) fun torn => do
+                      (teardownM budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkEq "abort family registers all three commands awaiting"
@@ -2461,7 +2426,7 @@ private def runSS25 : IO Nat := do
                             (closeStdinCount current.log) 1 toString,
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS25" st.setupError assertions
 
 private def runSS26 : IO Nat := do
@@ -2514,25 +2479,25 @@ private def runSS26 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (out2, s2) =>
           withOk "send abort mid-cycle succeeds"
-            (Session.send scriptHooks s2 .abort) fun s3 =>
-            withOk "pump abort response succeeds" (Session.pump scriptHooks s3)
+            (sendM s2 .abort) fun s3 =>
+            withOk "pump abort response succeeds" (pumpM s3)
               fun (out4, s4) =>
               withOk "pump unsettled aborted result succeeds"
-                (Session.pump scriptHooks s4) fun (out5, s5) =>
+                (pumpM s4) fun (out5, s5) =>
                 withOk "pump session_settled succeeds"
-                  (Session.pump scriptHooks s5) fun (out6, s6) =>
+                  (pumpM s5) fun (out6, s6) =>
                   withOk "send get_state after abort settle succeeds"
-                    (Session.send scriptHooks s6 .get_state) fun s7 =>
+                    (sendM s6 .get_state) fun s7 =>
                     withOk "pump get_state response succeeds"
-                      (Session.pump scriptHooks s7) fun (out8, s8) =>
+                      (pumpM s7) fun (out8, s8) =>
                       withOk "teardown after deferred abort settle succeeds"
-                        (Session.teardown scriptHooks budget s8) fun torn => do
+                        (teardownM budget s8) fun torn => do
                         let current ← get
                         pure
                           [ checkEq "prompt ack completes the prompt command"
@@ -2587,7 +2552,7 @@ private def runSS26 : IO Nat := do
                               (closeStdinCount current.log) 1 toString,
                             checkEq "terminate called once"
                               (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS26" st.setupError assertions
 
 private def runSS27 : IO Nat := do
@@ -2637,23 +2602,23 @@ private def runSS27 : IO Nat := do
       .readLine (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
-    withOk "handshake succeeds" (Session.handshake scriptHooks) fun s0 =>
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
-        (Session.send scriptHooks s0 (.prompt promptP1)) fun s1 =>
-        withOk "pump prompt ack succeeds" (Session.pump scriptHooks s1)
+        (sendM s0 (.prompt promptP1)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
           fun (out2, s2) =>
           withOk "pump first settlement succeeds"
-            (Session.pump scriptHooks s2) fun (out3, s3) =>
+            (pumpM s2) fun (out3, s3) =>
             withOk "send second prompt re-arms the stretch"
-              (Session.send scriptHooks s3 (.prompt promptP2)) fun s4 =>
+              (sendM s3 (.prompt promptP2)) fun s4 =>
               withOk "pump deferred twin succeeds"
-                (Session.pump scriptHooks s4) fun (out5, s5) =>
+                (pumpM s4) fun (out5, s5) =>
                 withOk "pump second prompt ack succeeds"
-                  (Session.pump scriptHooks s5) fun (out6, s6) =>
+                  (pumpM s5) fun (out6, s6) =>
                   withOk "pump second settlement succeeds"
-                    (Session.pump scriptHooks s6) fun (out7, s7) =>
+                    (pumpM s6) fun (out7, s7) =>
                     withOk "teardown after final settle succeeds"
-                      (Session.teardown scriptHooks budget s7) fun torn => do
+                      (teardownM budget s7) fun torn => do
                       let current ← get
                       pure
                         [ checkBool "prompt submission opens the stretch"
@@ -2734,7 +2699,7 @@ private def runSS27 : IO Nat := do
                             (closeStdinCount current.log) 1 toString,
                           checkEq "terminate called once"
                             (terminateCount current.log) 1 toString ]
-  let (assertions, st) := runScript program script
+  let (assertions, st) ← runScript program script
   report "SS27" st.setupError assertions
 
 private def run : IO UInt32 := do

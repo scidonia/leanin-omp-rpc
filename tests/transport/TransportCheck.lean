@@ -222,6 +222,14 @@ private def captureEAsyncError {α : Type} (a : LeanIn.Task.EAsync IO.Error α) 
     LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
+/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
+private def hookEAsync {α : Type}
+    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => register
+    (fun v => k (.ok v) ctx)
+    (fun e => k (.error e) ctx)⟩
+
 private def checkIoUnitOk (label : String) (actual : Except IO.Error Unit) : Assertion :=
   match actual with
   | .ok () => { label := label, ok := true, detail := "actual=ok(())" }
@@ -327,17 +335,17 @@ private structure HookRunResults where
   writeLate : Except String Unit
   terminate : Except IO.Error Unit
 
-private def hookSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+private def hookSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error HookRunResults := do
-  let spawn ← hooks.spawn
-  let readReady ← hooks.readLine none
-  let writeTrigger ← hooks.write (utf8 "trigger\n")
-  let readNegotiate ← hooks.readLine (some 5000)
-  let _ ← hooks.closeStdin
-  let readDrainResult ← hooks.readLine (some 5000)
-  let readDrainEof ← hooks.readLine (some 5000)
-  let writeLate ← hooks.write (utf8 "late\n")
-  let terminate ← captureEAsyncError hooks.terminate
+  let spawn ← hookEAsync hooks.spawnFn
+  let readReady ← hookEAsync (hooks.readLineFn none)
+  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
+  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
+  let _ ← hookEAsync hooks.closeStdinFn
+  let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
+  let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
+  let writeLate ← hookEAsync (hooks.writeFn (utf8 "late\n"))
+  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -352,18 +360,21 @@ private structure RefusalResults where
   writeBeforeSpawn : Except String Unit
   readBeforeSpawn : Except String SessionRead
 
-private def refusalSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+private def refusalSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error RefusalResults := do
-  let writeBeforeSpawn ← hooks.write (utf8 "trigger\n")
-  let readBeforeSpawn ← hooks.readLine none
+  let writeBeforeSpawn ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
+  let readBeforeSpawn ← hookEAsync (hooks.readLineFn none)
   pure
     { writeBeforeSpawn := writeBeforeSpawn
       readBeforeSpawn := readBeforeSpawn }
 
-private def runHooksAsync {α : Type} (prog : LeanIn.Task.EAsync IO.Error α) :
+private def runWithFreshHooks {α : Type} (options : SpawnOptions)
+    (program : HookInterface → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.run executor prog
+  let push := LeanIn.Runtime.sharedPush executor
+  let hooks ← makeHooks push options
+  LeanIn.Runtime.run executor (program hooks)
 
 private def runTX8 (fakeChild : String) : IO Nat := do
   let lines ← readFixtureLines "fake_drain.jsonl"
@@ -375,10 +386,9 @@ private def runTX8 (fakeChild : String) : IO Nat := do
       let options : SpawnOptions :=
         { program := fakeChild,
           extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
-      let hooks ← makeHooks options
       let sequence ←
         try
-          runHooksAsync (hookSequence hooks)
+          runWithFreshHooks options hookSequence
         catch e =>
           pure (.error e)
       let mainAssertions : List Assertion :=
@@ -404,8 +414,7 @@ private def runTX8 (fakeChild : String) : IO Nat := do
                     "write succeeded",
               checkIoUnitOk "terminate completes without error after child self-exit"
                 r.terminate ]
-      let freshHooks ← makeHooks options
-      let refusal ← runHooksAsync (refusalSequence freshHooks)
+      let refusal ← runWithFreshHooks options refusalSequence
       let refusalAssertions : List Assertion :=
         match refusal with
         | .error _ =>
@@ -434,16 +443,16 @@ private structure TeardownCycleResults where
   readDrainEof : Except String SessionRead
   terminate : Except IO.Error Unit
 
-private def teardownCycle (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+private def teardownCycle (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error TeardownCycleResults := do
-  let spawn ← hooks.spawn
-  let readReady ← hooks.readLine none
-  let writeTrigger ← hooks.write (utf8 "trigger\n")
-  let readNegotiate ← hooks.readLine (some 5000)
-  let _ ← hooks.closeStdin
-  let readDrainResult ← hooks.readLine (some 5000)
-  let readDrainEof ← hooks.readLine (some 5000)
-  let terminate ← captureEAsyncError hooks.terminate
+  let spawn ← hookEAsync hooks.spawnFn
+  let readReady ← hookEAsync (hooks.readLineFn none)
+  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
+  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
+  let _ ← hookEAsync hooks.closeStdinFn
+  let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
+  let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
+  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -467,8 +476,7 @@ private def runTX10 (fakeChild : String) : IO Nat := do
       for cycle in List.range 100 do
         let cycleResult ←
           try
-            let hooks ← makeHooks options
-            runHooksAsync (teardownCycle hooks)
+            runWithFreshHooks options teardownCycle
           catch e =>
             pure (.error e)
         let assertions : List Assertion :=
@@ -578,16 +586,16 @@ private structure TailSequenceResults where
   readEof : Except String SessionRead
   terminate : Except IO.Error Unit
 
-private def tailSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+private def tailSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error TailSequenceResults := do
-  let spawn ← hooks.spawn
-  let readReady ← hooks.readLine none
-  let writeTrigger ← hooks.write (utf8 "trigger\n")
-  let readNegotiate ← hooks.readLine (some 5000)
-  let _ ← hooks.closeStdin
-  let readTail ← hooks.readLine (some 5000)
-  let readEof ← hooks.readLine (some 5000)
-  let terminate ← captureEAsyncError hooks.terminate
+  let spawn ← hookEAsync hooks.spawnFn
+  let readReady ← hookEAsync (hooks.readLineFn none)
+  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
+  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
+  let _ ← hookEAsync hooks.closeStdinFn
+  let readTail ← hookEAsync (hooks.readLineFn (some 5000))
+  let readEof ← hookEAsync (hooks.readLineFn (some 5000))
+  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -610,8 +618,7 @@ private def runTX13 (fakeChild : String) : IO Nat := do
           extraArgs := [fixturePath "fake_tail.jsonl", "--tail-no-newline"] }
       let sequence ←
         try
-          let hooks ← makeHooks options
-          runHooksAsync (tailSequence hooks)
+          runWithFreshHooks options tailSequence
         catch e =>
           pure (.error e)
       let assertions : List Assertion :=
@@ -769,21 +776,21 @@ private def liveGarbageLine : String := "garbage-not-json"
 private def ioLift {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
-private def recordWrite (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+private def recordWrite (hooks : HookInterface)
     (writes : IO.Ref (List ByteArray)) (bytes : ByteArray) :
     LeanIn.Task.EAsync IO.Error (Except String Unit) := do
   let _ ← ioLift (writes.modify (fun existing => existing ++ [bytes]))
-  hooks.write bytes
+  hookEAsync (hooks.writeFn bytes)
 
 private partial def readLiveUntil
-    (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+    (hooks : HookInterface)
     (budget : Option Nat) (accept : Frame → Bool) :
     Nat → Nat → List String →
     LeanIn.Task.EAsync IO.Error (Except String (Frame × Nat × List String))
   | 0, skipped, _ =>
       pure (.error s!"no matching frame after {skipped} skipped line(s)")
   | fuel + 1, skipped, labels => do
-      match ← hooks.readLine budget with
+      match ← hookEAsync (hooks.readLineFn budget) with
       | .error detail => pure (.error s!"readLine failed: {detail}")
       | .ok .eof =>
           pure (.error s!"eof before matching frame after {skipped} skipped line(s)")
@@ -801,14 +808,14 @@ private partial def readLiveUntil
                   (labels ++ [frameKind frame])
 
 private partial def drainLiveToEof
-    (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
+    (hooks : HookInterface)
     (budget : Nat) :
     Nat → Nat → List String →
     LeanIn.Task.EAsync IO.Error (Except String (Nat × List String))
   | 0, skipped, _ =>
       pure (.error s!"drain did not reach eof after {skipped} line(s)")
   | fuel + 1, skipped, labels => do
-      match ← hooks.readLine (some budget) with
+      match ← hookEAsync (hooks.readLineFn (some budget)) with
       | .error detail =>
           pure (.error s!"drain readLine failed after {skipped} line(s): {detail}")
       | .ok .eof => pure (.ok (skipped, labels))
@@ -821,10 +828,10 @@ private partial def drainLiveToEof
           | .ok frame =>
               drainLiveToEof hooks budget fuel (skipped + 1) (labels ++ [frameKind frame])
 
-private def liveSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
+private def liveSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error LiveResults := do
   let writesRef ← ioLift (IO.mkRef ([] : List ByteArray))
-  let spawn ← hooks.spawn
+  let spawn ← hookEAsync hooks.spawnFn
   let ready ←
     match spawn with
     | .error detail => pure (.error s!"spawn failed: {detail}")
@@ -856,12 +863,12 @@ private def liveSequence (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
     match writeGarbage with
     | .error detail => pure (.error s!"write garbage line failed: {detail}")
     | .ok () => readLiveUntil hooks none isParseFailure 16 0 []
-  let _ ← hooks.closeStdin
+  let _ ← hookEAsync hooks.closeStdinFn
   let drain ←
     match parseFailure with
     | .error _ => pure (.error "drain not reached")
     | .ok _ => drainLiveToEof hooks 10000 16 0 []
-  hooks.terminate
+  let _ ← hookEAsync hooks.terminateFn
   let writes ← ioLift writesRef.get
   pure
     { spawn := spawn
@@ -886,8 +893,7 @@ private def runTX9 (ompPath : String) : IO Nat := do
         s!"TX9 transcript: rendered argv={reprStr rendered.argv} env={reprStr rendered.env} (env is a delta over inherited /proc/self/environ)"
   | .error err =>
       IO.println s!"TX9 transcript: render error={reprStr err}"
-  let hooks ← makeHooks options
-  let sequence ← runHooksAsync (liveSequence hooks)
+  let sequence ← runWithFreshHooks options liveSequence
   match sequence with
   | .error _ =>
       IO.println "TX9 transcript: outer IO error"

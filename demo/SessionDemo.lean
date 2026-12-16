@@ -29,11 +29,13 @@ private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
 
 /-- Print one line to stdout and flush it, so answers appear as they arrive rather than at
 exit. -/
+private def sayIO (line : String) : IO Unit := do
+  let stdout ← IO.getStdout
+  stdout.putStrLn line
+  stdout.flush
+
 private def say (line : String) : LeanIn.Task.EAsync IO.Error Unit :=
-  ioAct do
-    let stdout ← IO.getStdout
-    stdout.putStrLn line
-    stdout.flush
+  ioAct (sayIO line)
 
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
@@ -41,57 +43,51 @@ private def assistantText (message : AssistantMessage) : String :=
     | .text content => some content.text
     | _ => none)
 
-/-- Print each delivered assistant message's text immediately, and report whether the event
-list closed the settlement stretch. -/
-private partial def printDelivered (index : Nat) (events : List SessionEvent)
-    (settled : Bool) : LeanIn.Task.EAsync IO.Error Bool := do
-  match events with
-  | [] => pure settled
-  | event :: rest =>
-      match event with
-      | .settled => printDelivered index rest true
-      | .messageDelivered _ (.assistant message) =>
-          let text := assistantText message
-          if text.isEmpty then
-            printDelivered index rest settled
-          else do
-            say s!"A{index}: {text}"
-            printDelivered index rest settled
-      | _ => printDelivered index rest settled
+/-- Print each delivered assistant message's text immediately. -/
+private def reportDelivered (index : Nat) (events : List SessionEvent) : IO Unit := do
+  for event in events do
+    match event with
+    | .messageDelivered _ (.assistant message) =>
+        let text := assistantText message
+        if !text.isEmpty then
+          sayIO s!"A{index}: {text}"
+    | _ => pure ()
+
+private def settledIn (events : List SessionEvent) : Bool :=
+  events.any fun event =>
+    match event with
+    | .settled => true
+    | _ => false
 
 /-- Pump the session until the settlement event arrives, printing assistant answers as they
-are delivered. A decode failure is recoverable and intake continues; EOF before settlement
-is an outer `IO.Error` so the capture wrapper reaps the child. -/
-private partial def settleLoop (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
-    (index : Nat) (state : SessionDriverState) :
-    LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
-  match ← Session.pump hooks state with
-  | .error err => pure (.error err)
-  | .ok (.eof, _) =>
-      throw (IO.userError s!"end of stream before question {index} settled")
-  | .ok (.parseError _, state') => settleLoop hooks index state'
-  | .ok (.line events _, state') =>
-      if ← printDelivered index events false then
-        pure (.ok state')
+are delivered. A decode failure is recoverable and intake continues. -/
+async def settleLoop (ops : HookInterface) (index : Nat)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  let pumped : SessionPump × SessionDriverState :=
+    await (Session.pump.run ops state)
+  match pumped.1 with
+  | .eof =>
+      throw (.readFailed s!"end of stream before question {index} settled")
+  | .parseError _ =>
+      let state := pumped.2
+      recurse
+  | .line events _ =>
+      reportDelivered index events
+      if settledIn events then
+        return pumped.2
       else
-        settleLoop hooks index state'
+        let state := pumped.2
+        recurse
 
 /-- Print one question, submit it non-blockingly, and pump until it settles. -/
-private def ask (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) (index : Nat)
-    (question : String) (state : SessionDriverState) :
-    LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
-  say s!"Q{index}: {question}"
-  match ← Session.send hooks state
-      (.prompt { message := question, images := none, streamingBehavior := none }) with
-  | .error err => pure (.error err)
-  | .ok state' => settleLoop hooks index state'
-
-/-- Report a typed failure and reap the child before returning a nonzero exit code. -/
-private def typedFailure (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error))
-    (stage : String) (err : SessionError) : LeanIn.Task.EAsync IO.Error UInt32 := do
-  say s!"error: {stage}: {repr err}"
-  hooks.terminate
-  pure 1
+async def ask (ops : HookInterface) (index : Nat) (question : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  sayIO s!"Q{index}: {question}"
+  let next : SessionDriverState :=
+    await (Session.send.run ops state
+      (.prompt { message := question, images := none, streamingBehavior := none }))
+  let settled : SessionDriverState := await (settleLoop.run ops index next)
+  return settled
 
 private def questionOne : String :=
   "What is the capital of France? Answer in one short sentence."
@@ -102,38 +98,40 @@ private def questionTwo : String :=
 private def questionThree : String :=
   "What do the previous two questions have in common? Answer in one short sentence."
 
+/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
+private def hookEAsync {α : Type}
+    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => register
+    (fun v => k (.ok v) ctx)
+    (fun e => k (.error e) ctx)⟩
+
 /-- One child, one session: handshake, three prompts in sequence (the third only answerable
 because the session carried the first two), clean drain and teardown. -/
-private def drive (hooks : SessionHooks (LeanIn.Task.EAsync IO.Error)) :
-    LeanIn.Task.EAsync IO.Error UInt32 := do
-  match ← Session.handshake hooks with
-  | .error err => typedFailure hooks "handshake" err
-  | .ok state0 =>
-      match ← ask hooks 1 questionOne state0 with
-      | .error err => typedFailure hooks "question 1" err
-      | .ok state1 =>
-          match ← ask hooks 2 questionTwo state1 with
-          | .error err => typedFailure hooks "question 2" err
-          | .ok state2 =>
-              match ← ask hooks 3 questionThree state2 with
-              | .error err => typedFailure hooks "question 3" err
-              | .ok state3 =>
-                  match ← Session.teardown hooks 10000 state3 with
-                  | .error err => typedFailure hooks "teardown" err
-                  | .ok _ => pure 0
+async def drive (ops : HookInterface) : UInt32 raises SessionError := do
+  let state0 : SessionDriverState := await (Session.handshake.run ops)
+  let state1 : SessionDriverState := await (ask.run ops 1 questionOne state0)
+  let state2 : SessionDriverState := await (ask.run ops 2 questionTwo state1)
+  let state3 : SessionDriverState := await (ask.run ops 3 questionThree state2)
+  let _torn : SessionDriverState :=
+    await (Session.teardown.run ops 10000 state3)
+  return 0
 
 /-- Build the hooks over default spawn options (program `omp`, new session, default model),
-run the drive program on a single-worker executor, and exit 0 on success or nonzero with a
+run the drive machine on a single-worker executor, and exit 0 on success or nonzero with a
 diagnostic on any typed failure or outer `IO.Error`. -/
 def main (args : List String) : IO UInt32 := do
-  let hooks ← makeHooks ({ model := args.head? } : SpawnOptions)
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let hooks ← makeHooks push ({ model := args.head? } : SpawnOptions)
   let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
-    match ← captureError (drive hooks) with
+    let result ← captureError (drive hooks)
+    match result with
     | .ok code => pure code
-    | .error ioErr =>
-        match ← captureError hooks.terminate with
-        | .ok () => throw ioErr
+    | .error err =>
+        let _ ← say s!"error: {repr err}"
+        match ← captureError (hookEAsync hooks.terminateFn) with
+        | .ok () => pure 1
         | .error reapErr => throw reapErr
   match ← LeanIn.Runtime.run executor prog with
   | .ok code => pure code

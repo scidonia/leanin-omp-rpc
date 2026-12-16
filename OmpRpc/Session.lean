@@ -55,13 +55,14 @@ opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 exactly-once correlation, and a cancelled `bash` submission completes once without
 disturbing the session.
 
-Over injected `SessionHooks` the monadic driver spawns the child and walks the
-ready/negotiate handshake once (`Session.handshake`), submits caller commands
+Over the injected `HookInterface` callbacks the machine driver spawns the child and
+walks the ready/negotiate handshake once (`Session.handshake`), submits caller commands
 non-blockingly (`Session.send`), and admits one incoming line per caller-driven
 `Session.pump` call. Every incoming line is decoded under the state's advertised frame
 limit and stepped through `Session.step`; engine replies are written immediately as one
 encoded JSONL line including its trailing newline, recoverable decode failures
-accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed.
+accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
+raised `SessionError`.
 
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
@@ -118,20 +119,6 @@ private instance : LeanIn.Async.Machine.Awaitable HookInterface (HookOp α) α w
     | ops, .readLine budget, resume, fail => ops.readLineFn budget resume fail
     | ops, .closeStdin, resume, fail => ops.closeStdinFn resume fail
     | ops, .terminate, resume, fail => ops.terminateFn resume fail
-
-/-- The injected hooks through which the driver performs every process effect. -/
-structure SessionHooks (m : Type → Type) [Monad m] where
-  /-- Start the child; a failure stops the lifecycle before any other hook runs. -/
-  spawn : m (Except String Unit)
-  /-- Write one encoded frame's bytes including its trailing newline, verbatim. -/
-  write : ByteArray → m (Except String Unit)
-  /-- Read one JSONL line's bytes with its newline excluded. `none` is an unarmed intake
-  read; `some budget` is a drain read armed with that many milliseconds. -/
-  readLine : Option Nat → m (Except String SessionRead)
-  /-- Close the child's standard input. -/
-  closeStdin : m Unit
-  /-- Best-effort reap of the child. -/
-  terminate : m Unit
 
 /-- Lifecycle of one submission in the driver-side completion registry. -/
 inductive SubmissionState where
@@ -654,139 +641,166 @@ private def unarmedTimeoutDetail : String :=
   "read hook returned timedOut for an unarmed read"
 
 /-- Write encoded frames one at a time, one complete JSONL line including its trailing
-newline per hook write, stopping at the first failure. -/
-private def writeFrames [Monad m] (hooks : SessionHooks m) :
-    List Frame → m (Except SessionError Unit)
-  | [] => pure (.ok ())
-  | frame :: rest => do
-      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
-      | .error detail => pure (.error (.writeFailed detail))
-      | .ok () => writeFrames hooks rest
+newline per hook write, stopping at the first failure by raising
+`SessionError.writeFailed`. -/
+async def writeFrames (ops : HookInterface) (frames : List Frame) :
+    Unit raises SessionError := do
+  match frames with
+  | [] => return ()
+  | frame :: rest =>
+      let result : Except String Unit :=
+        await (LeanIn.Async.Machine.awaitOp ops
+          (HookOp.write (String.toUTF8 (encodeFrame frame ++ "\n"))))
+      match result with
+      | .error detail => throw (.writeFailed detail)
+      | .ok () =>
+          let frames := rest
+          recurse
 
 /-- Walk the ready/negotiate handshake one unarmed read at a time until the engine has
 negotiated and the negotiate reply is correlated (no pending command left); each engine
 reply is written immediately. -/
-private partial def handshakeLoop [Monad m] (hooks : SessionHooks m)
-    (state : SessionDriverState) : m (Except SessionError SessionDriverState) := do
+async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
+    SessionDriverState raises SessionError := do
   if state.engine.negotiated && state.engine.pendingCommands.isEmpty then
-    pure (.ok state)
+    return state
   else
-    match ← hooks.readLine none with
-    | .error detail => pure (.error (.readFailed detail))
-    | .ok .eof => pure (.error (.readFailed "end of stream before handshake completed"))
-    | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before handshake completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
     | .ok (.line bytes) =>
         match decodeFrame state.engine.maxFrameBytes bytes with
         | .error error =>
-            handshakeLoop hooks
-              { state with parseErrors := state.parseErrors ++ [error] }
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
         | .ok frame =>
-            match step state frame with
-            | .error error => pure (.error error)
+            match Session.step state frame with
+            | .error error => throw error
             | .ok stepped =>
-                match ← writeFrames hooks stepped.replies with
-                | .error error => pure (.error error)
-                | .ok () => handshakeLoop hooks stepped.state
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
 
 /-- Start the child and walk the ready/negotiate handshake once over the injected
-hooks. A spawn failure surfaces as `SessionError.spawnFailed` without running any other
-hook; hook failures surface as `writeFailed`/`readFailed`; engine refusals surface as
+hooks. A spawn failure raises `SessionError.spawnFailed` without running any other
+hook; hook failures raise `writeFailed`/`readFailed`; engine refusals raise
 `engineFailed`. Recoverable decode failures accumulate in `parseErrors` while the
 handshake continues. -/
-partial def handshake [Monad m] (hooks : SessionHooks m) :
-    m (Except SessionError SessionDriverState) := do
-  match ← hooks.spawn with
-  | .error detail => pure (.error (.spawnFailed detail))
-  | .ok () => handshakeLoop hooks SessionDriverState.new
+async def handshake (ops : HookInterface) : SessionDriverState raises SessionError := do
+  let spawned : Except String Unit :=
+    await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
+  match spawned with
+  | .error detail => throw (.spawnFailed detail)
+  | .ok () =>
+      let state : SessionDriverState :=
+        await (handshakeLoop.run ops SessionDriverState.new)
+      return state
 
 /-- Submit one caller command non-blockingly over the hooks: render and register it
 through `Session.submit`, write its encoded JSONL line including the trailing newline,
 and return immediately without reading a response. -/
-def send [Monad m] (hooks : SessionHooks m) (state : SessionDriverState)
-    (request : SessionRequest) : m (Except SessionError SessionDriverState) := do
+async def send (ops : HookInterface) (state : SessionDriverState)
+    (request : SessionRequest) : SessionDriverState raises SessionError := do
   match submit state request with
-  | .error error => pure (.error error)
+  | .error error => throw error
   | .ok (frame, next) =>
-      match ← hooks.write (String.toUTF8 (encodeFrame frame ++ "\n")) with
-      | .error detail => pure (.error (.writeFailed detail))
-      | .ok () => pure (.ok next)
+      let result : Except String Unit :=
+        await (LeanIn.Async.Machine.awaitOp ops
+          (HookOp.write (String.toUTF8 (encodeFrame frame ++ "\n"))))
+      match result with
+      | .error detail => throw (.writeFailed detail)
+      | .ok () => return next
 
 /-- Admit one incoming line over the hooks: an unarmed read, decoded under the state's
 advertised frame limit and stepped through `Session.step`, with every engine reply
 written immediately. A single-line decode failure is recoverable and accumulates in
-`parseErrors`; an engine refusal surfaces typed as `SessionError.engineFailed`; EOF
-returns `.eof` so the caller decides whether the loop ends. -/
-def pump [Monad m] (hooks : SessionHooks m) (state : SessionDriverState) :
-    m (Except SessionError (SessionPump × SessionDriverState)) := do
-  match ← hooks.readLine none with
-  | .error detail => pure (.error (.readFailed detail))
-  | .ok .eof => pure (.ok (.eof, state))
-  | .ok .timedOut => pure (.error (.readFailed unarmedTimeoutDetail))
+`parseErrors`; an engine refusal raises `SessionError.engineFailed`; EOF returns `.eof`
+so the caller decides whether the loop ends. -/
+async def pump (ops : HookInterface) (state : SessionDriverState) :
+    (SessionPump × SessionDriverState) raises SessionError := do
+  let r : Except String SessionRead :=
+    await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+  match r with
+  | .error detail => throw (.readFailed detail)
+  | .ok .eof => return (.eof, state)
+  | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
   | .ok (.line bytes) =>
       match decodeFrame state.engine.maxFrameBytes bytes with
       | .error error =>
-          pure (.ok (.parseError error,
-            { state with parseErrors := state.parseErrors ++ [error] }))
+          return (.parseError error,
+            { state with parseErrors := state.parseErrors ++ [error] })
       | .ok frame =>
-          match step state frame with
-          | .error error => pure (.error error)
+          match Session.step state frame with
+          | .error error => throw error
           | .ok stepped =>
-              match ← writeFrames hooks stepped.replies with
-              | .error error => pure (.error error)
-              | .ok () =>
-                  pure (.ok (.line stepped.events stepped.replies, stepped.state))
+              let _written : Unit :=
+                await (writeFrames.run ops stepped.replies)
+              return (.line stepped.events stepped.replies, stepped.state)
 
 /-- Drain the stream with each read armed with `budget`: EOF completes the drain,
-`timedOut` fails with the shutdown deadline error, and lines are decoded, stepped, and
-answered like intake (recoverable decode failures accumulate; engine questions surface
-typed). -/
-private partial def drainToEof [Monad m] (hooks : SessionHooks m) (budget : Nat)
-    (state : SessionDriverState) : m (Except SessionError SessionDriverState) := do
-  match ← hooks.readLine (some budget) with
-  | .error detail => pure (.error (.readFailed detail))
-  | .ok .eof => pure (.ok state)
-  | .ok .timedOut => pure (.error .shutdownDeadlineExpired)
+`timedOut` raises `SessionError.shutdownDeadlineExpired`, and lines are decoded,
+stepped, and answered like intake (recoverable decode failures accumulate; engine
+questions raise typed). -/
+async def drainToEof (ops : HookInterface) (budget : Nat)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  let r : Except String SessionRead :=
+    await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine (some budget)))
+  match r with
+  | .error detail => throw (.readFailed detail)
+  | .ok .eof => return state
+  | .ok .timedOut => throw (.shutdownDeadlineExpired)
   | .ok (.line bytes) =>
       match decodeFrame state.engine.maxFrameBytes bytes with
       | .error error =>
-          drainToEof hooks budget
-            { state with parseErrors := state.parseErrors ++ [error] }
+          let state := { state with parseErrors := state.parseErrors ++ [error] }
+          recurse
       | .ok frame =>
-          match step state frame with
-          | .error error => pure (.error error)
+          match Session.step state frame with
+          | .error error => throw error
           | .ok stepped =>
-              match ← writeFrames hooks stepped.replies with
-              | .error error => pure (.error error)
-              | .ok () => drainToEof hooks budget stepped.state
+              let _written : Unit :=
+                await (writeFrames.run ops stepped.replies)
+              let state := stepped.state
+              recurse
 
 /-- Tear down the child once the final settlement stretch has closed.
 
-Precondition-guarded: a state already torn down refuses with
+Precondition-guarded: a state already torn down raises
 `SessionError.teardownAfterTeardown`, and a state with an open settlement stretch
-refuses with `SessionError.teardownWithOpenStretch`; both refusals run no hook and
-return no next state, leaving the caller's state unchanged.
+raises `SessionError.teardownWithOpenStretch`; both refusals run no hook and return no
+next state, leaving the caller's state unchanged.
 
 On the normal path, close stdin, drain the remaining lines to EOF with each read armed
 with `budget` (decoded under the advertised frame limit, stepped through
 `Session.step`, engine replies written immediately, recoverable decode failures
 accumulated, in-flight submissions completed as their lines arrive), then terminate the
 child exactly once and mark the returned state torn down so further submission is
-refused typed. A fatal drain outcome surfaces typed and still terminates the child
+refused typed. A fatal drain outcome raises typed and still terminates the child
 exactly once; `tornDown` is set only on the success path. -/
-partial def teardown [Monad m] (hooks : SessionHooks m) (budget : Nat)
-    (state : SessionDriverState) : m (Except SessionError SessionDriverState) := do
+async def teardown (ops : HookInterface) (budget : Nat)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
   if state.tornDown then
-    pure (.error .teardownAfterTeardown)
-  else if state.stretchOpen then
-    pure (.error .teardownWithOpenStretch)
+    throw (.teardownAfterTeardown)
   else
-    hooks.closeStdin
-    match ← drainToEof hooks budget state with
-    | .error error =>
-        hooks.terminate
-        pure (.error error)
-    | .ok drained =>
-        hooks.terminate
-        pure (.ok { drained with tornDown := true })
+    if state.stretchOpen then
+      throw (.teardownWithOpenStretch)
+    else
+      let _closed : Unit :=
+        await (LeanIn.Async.Machine.awaitOp ops (HookOp.closeStdin))
+      try
+        let drained : SessionDriverState :=
+          await (drainToEof.run ops budget state)
+        let _terminated : Unit :=
+          await (LeanIn.Async.Machine.awaitOp ops (HookOp.terminate))
+        return { drained with tornDown := true }
+      catch caught =>
+        let _reaped : Unit :=
+          await (LeanIn.Async.Machine.awaitOp ops (HookOp.terminate))
+        throw caught
 
 end Session

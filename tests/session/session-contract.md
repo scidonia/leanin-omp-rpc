@@ -1,9 +1,10 @@
 # Session behavior checks
 
 The behavior checks under `tests/session/` drive the public entry points of
-`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the hook-driven
-`Session.handshake`, `Session.send`, and `Session.pump` driver, and the
-precondition-guarded `Session.teardown` — over deterministic scripted frames and
+`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the machine-form
+`Session.handshake`, `Session.send`, and `Session.pump` drivers over the injected
+`HookInterface`, and the precondition-guarded `Session.teardown` machine — over
+deterministic scripted frames and
 hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
 process; the hook callbacks of the machine-form mock are served synchronously in-process
 by the scripted substrate — observations are the typed event lists and recorded
@@ -11,10 +12,10 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries five record sections — the pure submission/correlation core (SS1–SS10), the
+carries six record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
-abort and cancellation semantics (SS23–SS26), and cross-submit settlement (SS27). The
-scenarios SS1–SS27 and fixtures
+abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), and the
+machine-form driver boundary (SS11–SS27). The scenarios SS1–SS27 and fixtures
 below are the pinned contract surface; the observed red and green results against each
 base are run records, not recorded here.
 
@@ -99,17 +100,15 @@ base are run records, not recorded here.
   and `Converse.step` at that revision (the pure-core surface as it stood). No cut is
   constructed: the
   contract runs green against the current tree bytes.
-- **Mock shape (extends the pure-core mock):** the CPS entries run over the scripted
-  pure monad (`ScriptM`) over a queue of scripted hook results and a recorded action
-  log; an exhausted script is a loud setup failure. The machine-form entries' mock is
-  the same `ScriptEntry` script served from an `IO.Ref ScriptState` through
-  `HookInterface` callbacks (scripted results, the same `ScriptAction` log, and
-  setup-error capture), driven synchronously by `machineRun`: the generated machine's
-  `run hooks args (completion : LeanIn.Async.CompletionOf SessionError R)` delivers its
+- **Mock shape (extends the pure-core mock):** the `ScriptEntry` script is served from an
+  `IO.Ref ScriptState` through `HookInterface` callbacks (scripted results, the recorded
+  `ScriptAction` log, and setup-error capture); an exhausted script is a loud setup
+  failure. Each machine entry runs synchronously through the generated
+  `run ops args (completion : LeanIn.Async.CompletionOf SessionError R)`, delivering its
   result or typed raise into `IO.Ref` cells with no executor, and the final state is
-  read back from the `IO.Ref`. Both substrates record spawn, every write with its exact
-  bytes, and every read with its armed budget (always `none` in SS11–SS16); closeStdin
-  and terminate are scripted and recorded once the teardown scenarios landed. No real
+  read back from the `IO.Ref`. The mock records spawn, every write with its exact bytes,
+  and every read with its armed budget (always `none` in SS11–SS16); closeStdin and
+  terminate are scripted and recorded once the teardown scenarios landed. No real
   child, network, model, or clock; the hook callbacks are served synchronously by the
   scripted mock.
 - **Relational assertions (extends the pure-core forms):** the action log asserts exact
@@ -202,9 +201,8 @@ base are run records, not recorded here.
   scripted and recorded actions; the harness counts them (`closeStdinCount`,
   `terminateCount`) so exactly-once terminate and zero-hook refusals assert by count
   beside the exact action log. Drain reads record their armed budget (`some budget`).
-  The IO-Ref-backed `HookInterface` substrate records the same scripted actions
-  and results as the `ScriptM` substrate for the machine-form entries. No real child,
-  network, model, or clock.
+  The IO-Ref-backed `HookInterface` substrate records the scripted actions and results
+  for the machine-form entries. No real child, network, model, or clock.
 - **Relational assertions (extends the driver forms):** refusal scenarios assert the exact
   typed constructor, an action log identical to the pre-call log (zero hooks), and
   unchanged caller state across every bookkeeping field (`stretchOpen`, `tornDown`,
@@ -277,10 +275,9 @@ base are run records, not recorded here.
   failing is what the cut reaching the pinned behavior looks like. The contaminating
   outcomes the condition rejects are changes to scenarios that do not drive the cut
   behavior. The green side runs on the current tree.
-- **Mock shape:** unchanged from the teardown record — `ScriptM` for the CPS entries
-  and the IO-Ref-backed scripted `HookInterface` substrate for the machine-form
-  entries, recorded actions including closeStdin and terminate, counted predicates
-  beside exact logs.
+- **Mock shape:** unchanged from the teardown record — the IO-Ref-backed scripted
+  `HookInterface` substrate, recorded actions including closeStdin and terminate,
+  counted predicates beside exact logs.
 - **Relational assertions:** as the prior records — exact event lists binding
   correlation id, command name, and full frame; counted exactly-once predicates; exact
   action logs binding write bytes and armed budgets to their positions; stretch
@@ -325,11 +322,10 @@ base are run records, not recorded here.
   directory outside the repository>`; the scenario's assertions are base-compatible and
   run verbatim there. Deterministic: pure entry points over scripted frames, no clock
   or thread.
-- **Mock shape:** unchanged from the teardown and abort records — `ScriptM` for the CPS
-  entries and the IO-Ref-backed scripted `HookInterface` substrate with the
-  synchronous machine runner for the machine-form entries; scripted hook results and a
-  recorded action log; closeStdin and terminate scripted and counted; exhausted script
-  is a loud setup failure. No real child, network, model, or clock.
+- **Mock shape:** unchanged from the teardown and abort records — the IO-Ref-backed
+  scripted `HookInterface` substrate with the synchronous machine runner; scripted hook
+  results and a recorded action log; closeStdin and terminate scripted and counted;
+  exhausted script is a loud setup failure. No real child, network, model, or clock.
 - **Relational assertions:** as the prior records — exact event lists binding
   correlation id, command name, and full frame; the twin stage asserts the exact empty
   event list beside `stretchOpen`, `stretchOpeners`, `engine.settled`,
@@ -344,6 +340,40 @@ base are run records, not recorded here.
   lists; one fixture added (39 total).
 - **Focused command (runs SS1–SS27 in one suite):** `nix develop "path:$PWD" -c
   bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+## Decision record — machine-form driver boundary (shared by SS11–SS27)
+
+- **Ruling:** the hook-driven driver entries are compiled `async def` machines over the
+  public `HookInterface` callback record with raise type `SessionError`; the CPS hook
+  record is deleted and the transport builds and drives the `HookInterface` route. A raw
+  `IO.Error` entering the raise channel maps once through `IntoRaise` to
+  `SessionError.hookFailed`; the eight existing typed refusal constructors are unchanged.
+- **Reachability: `new surface`.** Base observation at revision
+  `3044acb1d559704f2e0ee4a98bb243bb992c47d9`: the machine-form boundary is absent under
+  any name — a detector scanning the base tree finds no `async def`, no
+  `Machine.awaitOp`, and no `Task.EAsync` in `OmpRpc/Session.lean`. Affirmative control
+  for the same detector: it finds the CPS hook record, `Session.handshake`,
+  `Session.send`, `Session.pump`, and `Session.teardown` (the CPS boundary the contracts
+  already pin). The scenario contracts are unchanged and accepted by their pinned green
+  replay on the final bytes; no cut is constructed.
+- **Mock-shape revision:** scripts, logs, assertions, and scenario ids are unchanged;
+  the harness serves the same `ScriptEntry` scripts from an `IO.Ref ScriptState` through
+  `HookInterface` callbacks and drives the generated `run` synchronously with a
+  `CompletionOf SessionError` completion into cells (no executor). Exhausted script
+  remains a loud setup failure.
+- **`hookFailed` fence:** `SessionError.hookFailed` is unpinned — the scripted hooks
+  never invoke the outer failure continuation, so no scenario observes it; it exists for
+  `IntoRaise` totality and honest labelling of raw machine-level hook failures.
+- **Awaiting-gate (ADOPTED-KEEP):** the awaiting-gate is kept; `race2` is not adopted for
+  settlement. Rationale: the gate adds zero match sites and its contract surface is
+  exactly SS27, while an adopted `race2` would need exactly-once loser-settlement
+  machinery for a losing read that is not genuinely disposable — the armed drain reads
+  own the stream during teardown and a loser could consume a real frame. `race2` remains
+  available only for a future terminal-stop arm with a genuinely disposable losing read;
+  no such arm exists in this driver's surface.
+- **Inherited reds remain the evidence:** SS21/SS22 at `fe4f949`, SS23–SS26 staged cuts
+  at `9377e38`, and SS27 at `5a3e1975dae0…` are carried unchanged; this conversion adds
+  no new red-producing behavior change and manufactures no cut.
 
 ## Fixtures (exact bytes)
 
@@ -598,13 +628,13 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 ### SS11 — Handshake walks once over the hooks
 
 - **Actor:** a session caller driving `Session.handshake` from `session_check` over
-  the scripted `SessionHooks` monad.
+  the scripted `HookInterface` callbacks driven through the machine runner.
 - **Boundary:** `Session.handshake` on the public driver surface; the recorded
   hook-action log and the returned state are the external boundary the scenario
   observes.
 - **Given:** script: spawn ok; read none → `ready_v2_capability`; write ok; read none →
   `response_negotiate_protocol_1`.
-- **When:** `Session.handshake scriptHooks`.
+- **When:** `Session.handshake` over the scripted hooks.
 - **Then:** `.ok state` where `engine.negotiated` is true, `pendingCommands` is empty
   (the negotiate reply correlated and was consumed), `nextId == 2` (the first caller id
   is minted after the handshake), `submissions` is empty, `stretchOpen` is false,
@@ -722,13 +752,13 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 ### SS17 — Teardown with an open stretch refuses typed and changes nothing
 
 - **Actor:** a session caller driving `Session.teardown` from `session_check` over
-  the scripted `SessionHooks` monad.
+  the scripted `HookInterface` callbacks driven through the machine runner.
 - **Boundary:** `Session.teardown` on the public driver surface; the typed refusal,
   the recorded hook-action log, and the caller-held state are the external boundary the
   scenario observes.
 - **Given:** after the handshake, a `.prompt` (id 2) sent while its stretch is open
   (`stretchOpen` true, `settled` false); no further scripted hook results exist.
-- **When:** `Session.teardown scriptHooks 5000 <state>`.
+- **When:** `Session.teardown 5000 <state>` over the scripted hooks.
 - **Then:** the result is exactly `.error .teardownWithOpenStretch`; the action log is
   byte-identical to the pre-call log — zero closeStdin and zero terminate calls (the
   count controls); the caller-held state is unchanged in every bookkeeping field:
@@ -745,7 +775,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   (the stretch closes — the settle that is final per the ruling above); then teardown
   with budget 5000 over a drain script: read `response_follow_up_3`, read `malformed`,
   read EOF.
-- **When:** `Session.teardown scriptHooks 5000 <settled state>`, then the
+- **When:** `Session.teardown 5000 <settled state>` over the scripted hooks, then the
   post-teardown refusals.
 - **Then:** the stretch is closed before the call; teardown returns `.ok` with
   `tornDown` true and `stretchOpen` false; the drain processed the queued follow-up's
@@ -765,7 +795,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Actor / boundary:** as SS17, over the settled path with a draining drain.
 - **Given:** after the handshake, prompt ack, and settlement (stretch closed), teardown
   with budget 5000 over a drain script whose first armed read returns `timedOut`.
-- **When:** `Session.teardown scriptHooks 5000 <settled state>`.
+- **When:** `Session.teardown 5000 <settled state>` over the scripted hooks.
 - **Then:** the result is exactly `.error .shutdownDeadlineExpired`; the action log is
   exactly: (handshake and caller writes) closeStdin; readLine (some 5000); terminate —
   `terminateCount == 1` and no read after the timed-out one; the caller-held state is
@@ -781,7 +811,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 - **Given:** three teardowns from a closed-stretch state: drain read error "read broke";
   drain line whose engine reply write fails ("reply write failed"); drain line that is a
   duplicate `ready` frame from a post-ready state (engine refusal).
-- **When:** each `Session.teardown scriptHooks 5000 <state>`.
+- **When:** each `Session.teardown 5000 <state>` over the scripted hooks.
 - **Then:** the read failure is exactly `.error (.readFailed "read broke")`; the reply
   write failure is exactly `.error (.writeFailed "reply write failed")`; the engine
   refusal is exactly `.error (.engineFailed .duplicateReady)`; each action log ends

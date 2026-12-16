@@ -1,5 +1,5 @@
 {
-  description = "sc-omp-rpc-lean — a runtime-free model of the omp session RPC protocol for Lean 4";
+  description = "sc-omp-rpc-lean — a model of the omp session RPC protocol for Lean 4";
 
   inputs = {
     # nixpkgs tracks `nixos-unstable`; no revision is written here. flake.lock records the
