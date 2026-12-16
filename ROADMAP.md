@@ -37,14 +37,18 @@ stay open across steering activity, teardown waits for the final settle, per-com
 failures leave the session reusable, and abort/cancel semantics hold.
 
 **The library stops at the substrate.** It ships no connector, no workflow, and no driving
-policy: no HTTP or NATS server, no "when to prompt" logic, no reconnect/resume. Another
-project depends on this library, wires its own transport, and builds the driving logic that
+policy: no HTTP or NATS server, no "when to prompt" logic, no automatic reconnect scheduling.
+Another project depends on this library, wires its own transport, and builds the driving logic that
 makes sense for it — including the long-running-server scenarios (an HTTP or NATS server
 maintaining an omp session for agent work, instructed over its connector) that motivated the
-direction. The engine already carries the correlation and settlement substrate; the 0.1.0
-driver is deliberately one-prompt-per-child. Deferred to later 0.2.0 work, in this or a
-successor roadmap: streaming outcome delivery to a consumer, and reconnect/resume semantics
-for a server that outlives a child process.
+direction. The engine already carries the correlation and settlement substrate; the 0.2.0
+driver is the long-lived session (`OmpRpc.Session`, P11/P15) rather than the retired
+one-prompt-per-child lifecycle. P22 ships the caller-driven primitive a reconnecting
+application builds on: `Session.attach` binds a rehydrated driver state to a fresh child,
+and `Session.snapshot`/`restore` round-trip that state; the reconnect *policy* (when to
+reattach, retries, session migration) stays out of scope. Deferred to later work, in this
+or a successor roadmap: automatic reconnect policy for a server that outlives a child
+process, and streaming outcome delivery beyond the 0.2.0 delta surfacing (P20).
 
 The demo item P12 rides the same roadmap: after the driver lands, a small program asks the
 two canonical questions on one child and prints the answers — the library's MVP proof. Its
@@ -110,8 +114,8 @@ frame retained. A success response whose decoded data does not bind to its decla
 payload family surfaces as a typed `completionRefused` event naming the command and the
 refusal detail. Wave two is P22 and P23 together (disjoint after P21's typed response
 vocabulary exists: attach/resume touches the driver state lifecycle, the envelope
-observer touches the uncorrelated-frame path), with P24's wait combinators riding P22's
-pump work — the predicate-await shape falls out of the same surface.
+observer touches the uncorrelated-frame path), with P24's wait combinators riding the
+driver surface P22 extends — the predicate-await shape falls out of the same surface.
 
 P25 is the shim-enabling wave, and it is mostly a *contract*, not code: the driver
 already runs over the injected `HookInterface` (spawn/write/readLine/closeStdin/
@@ -926,7 +930,7 @@ no further than the values it builds arguments from.
     {
       "id": "P24",
       "title": "Driver wait combinators",
-      "outcome": "The driver offers predicate-await combinators over the event queue — await the next event matching a predicate, await a specific correlation id's completion, await a prompt's settlement — each with the existing exactly-once and stale-completion semantics, non-blocking submission unchanged. The combinators ride the pump surface P22 reworks; a scenario proves an awaiting caller observes exactly the events the queue carried, in order, with no duplication.",
+      "outcome": "The driver offers predicate-await combinators over the event queue — await the next event matching a predicate, await a specific correlation id's completion, await a prompt's settlement — each with the existing exactly-once and stale-completion semantics, non-blocking submission unchanged. The combinators ride the driver surface P22 extends; a scenario proves an awaiting caller observes exactly the events the queue carried, in order, with no duplication.",
       "dependsOn": [
         "P22"
       ],
