@@ -365,6 +365,32 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "P22 rehydration evidence needs public snapshot/rebuild accessors over the private accumulator; conductor granted two additive public defs, privacy kept - declaring the path mid-flight",
+      "changes": [
+        {
+          "item": "P22",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Session.lean",
+            "OmpRpc/Engine.lean",
+            "tests/session",
+            "tests/engine"
+          ],
+          "to": [
+            "OmpRpc/Session.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Message.lean",
+            "tests/session",
+            "tests/engine"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -815,8 +841,13 @@ no further than the values it builds arguments from.
       "id": "P21",
       "title": "Typed completion accessors over command responses",
       "outcome": "Every non-prompt command's completion surfaces as a typed value instead of a raw frame: `SessionEvent.completed` gains typed accessors binding each tier-1 command's response frame to its existing payload type (get_state to `SessionState`, get_subagents to its payload, follow_up/steer/bash/abort acks to their typed shapes), with the raw frame retained alongside for forward compatibility; unparseable responses surface as a typed failure naming the command and the parse refusal. The mapping is pinned per command by fake-child scenarios; a response frame that does not decode is a red at the item's base.",
-      "dependsOn": ["P20"],
-      "ownedPaths": ["OmpRpc/Session.lean", "tests/session"],
+      "dependsOn": [
+        "P20"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "tests/session"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p21-completions",
@@ -831,9 +862,17 @@ no further than the values it builds arguments from.
       "id": "P22",
       "title": "Session attach and resume",
       "outcome": "The library offers attach-to-existing-session: a driver entry point that takes an omp session id and a rehydrated driver state (pending commands, settlement stretches, message assemblies serializable from the shipped state types), binds it to a freshly spawned child bound to that session id, and resumes event flow without re-submitting in-flight work. Teardown-after-attach obeys the same final-settle guard as a fresh session. The attach path is pinned against a fake child serving a mid-flight transcript; a resume onto a child that has never seen the session id is a typed failure.",
-      "dependsOn": ["P21"],
+      "dependsOn": [
+        "P21"
+      ],
       "consumes": [],
-      "ownedPaths": ["OmpRpc/Session.lean", "OmpRpc/Engine.lean", "tests/session", "tests/engine"],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Message.lean",
+        "tests/session",
+        "tests/engine"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p22-attach",
@@ -849,8 +888,15 @@ no further than the values it builds arguments from.
       "id": "P23",
       "title": "Typed envelope observer for tier-3 events",
       "outcome": "Frames outside the two typed tiers — the vocabulary observed in live captures: model_changed, thinking_level_changed, retry_fallback_applied/succeeded, auto_retry_start/end, extension_ui_request — surface through a typed envelope constructor naming the event kind with its raw JSON payload, so an application can react to them by pattern match without parsing raw JSON; genuinely unknown kinds keep the existing envelope. The observer is additive: no existing event changes, all tier-1/2 decoding unchanged.",
-      "dependsOn": ["P21"],
-      "ownedPaths": ["OmpRpc/Engine.lean", "OmpRpc/Session.lean", "tests/engine", "tests/session"],
+      "dependsOn": [
+        "P21"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Session.lean",
+        "tests/engine",
+        "tests/session"
+      ],
       "overlap": "advisory",
       "overlapNote": "both P22 and P23 extend Engine/Session inductives; the conductor merges concurrent edits at acceptance and re-gates",
       "profile": "Standard",
@@ -867,8 +913,13 @@ no further than the values it builds arguments from.
       "id": "P24",
       "title": "Driver wait combinators",
       "outcome": "The driver offers predicate-await combinators over the event queue — await the next event matching a predicate, await a specific correlation id's completion, await a prompt's settlement — each with the existing exactly-once and stale-completion semantics, non-blocking submission unchanged. The combinators ride the pump surface P22 reworks; a scenario proves an awaiting caller observes exactly the events the queue carried, in order, with no duplication.",
-      "dependsOn": ["P22"],
-      "ownedPaths": ["OmpRpc/Session.lean", "tests/session"],
+      "dependsOn": [
+        "P22"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "tests/session"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/p24-waits",
@@ -882,8 +933,15 @@ no further than the values it builds arguments from.
       "id": "P25",
       "title": "Transport shim contract (bidirectional stream)",
       "outcome": "The session driver's transport abstraction is the library's own documented contract: the HookInterface operations (spawn a frame source, write bytes, read a capped line, close the write side, tear down) are stated transport-neutrally in the driver's public documentation with the readLine cap/EOF semantics any implementation must satisfy, the child-spawn vocabulary in driver docs is rewritten to transport-neutral wording, and a second HookInterface implementation over a scripted bidirectional stream (no child process) runs the existing fake-child scenarios green through the same gate. A concrete NATS (or other) shim remains application-side: this item proves the abstraction by example, not by shipping a broker client.",
-      "dependsOn": ["P24"],
-      "ownedPaths": ["OmpRpc/Session.lean", "packages/transport-leanin", "tests/session", "tests/transport"],
+      "dependsOn": [
+        "P24"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "packages/transport-leanin",
+        "tests/session",
+        "tests/transport"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p25-shim",
