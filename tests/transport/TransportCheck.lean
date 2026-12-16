@@ -14,7 +14,8 @@ without a prompt frame (with `--skip-live` as the second argument the check runs
 TX1–TX2 and TX4–TX13 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
 line), and TX4 reads `/proc/self/environ`. SX1 drives the public scripted stream hooks
 `makeStreamHooks` directly over the fixture line bytes and inline transcripts (no child,
-no clock, no network, no model). -/
+no clock, no network, no model), and SX2–SX4 drive the session machines over those hooks
+with fixture transcripts and an inline oversize line. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -1219,6 +1220,166 @@ private def runSX1 : IO Nat := do
         [ checkBool "both fixtures have three frame lines" false
             s!"drain={drainLines.length} tail={tailLines.length}" ]
 
+/-- Run one compiled session machine with synchronous delivery, capturing both the typed
+`SessionError` channel and any outer `IO.Error` as values. -/
+private def runMachineIO {R : Type}
+    (machine : LeanIn.Async.CompletionOf SessionError R → IO Unit) :
+    IO (Except IO.Error (Except SessionError R)) := do
+  try
+    let outcome ← IO.mkRef (none : Option (Except SessionError R))
+    machine
+      { done := fun value => outcome.set (some (.ok value))
+        fail := fun error => outcome.set (some (.error error)) }
+    match ← outcome.get with
+    | some result => pure (.ok result)
+    | none =>
+        pure (.error
+          (IO.userError "session machine returned without resolving its completion"))
+  catch e =>
+    pure (.error e)
+
+/-- Drive the session lifecycle machine over a hook record with synchronous delivery. -/
+private def runStreamSession (hooks : HookInterface) (config : SessionRunConfig) :
+    IO (Except IO.Error (Except SessionError SessionDriverState)) :=
+  runMachineIO (fun completion => driveSession.run hooks config completion)
+
+private def runSX2 : IO Nat := do
+  let lines ← readFixtureLines "fake_lifecycle.jsonl"
+  match lines with
+  | _ :: negotiateLine :: _ :: [] =>
+      let negotiateFrame ←
+        decodeFixtureFrame "fake_lifecycle negotiate response" negotiateLine
+      let transcript := utf8 (String.intercalate "\n" lines ++ "\n")
+      let stream ← makeStreamHooks transcript
+      let outcome ← runStreamSession stream.hooks (sessionConfig 10000)
+      let expected : List SessionEvent :=
+        [ .completed "1" "negotiate_protocol" negotiateFrame,
+          .promptCompleted "2" (.result true .completed none),
+          .settled ]
+      let assertions : List Assertion :=
+        match outcome with
+        | .error err =>
+            [ checkBool "driveSession returned ok finalState" false
+                s!"outer IO error: {err}" ]
+        | .ok result =>
+            match result with
+            | .error err =>
+                [ checkBool "driveSession returned ok finalState" false
+                    s!"got error({reprStr err})" ]
+            | .ok finalState =>
+                [ checkEq "events bind decoded negotiate response and completion"
+                    finalState.events expected eventsStr,
+                  checkEq "parseErrors empty" finalState.parseErrors
+                    ([] : List WireError) (fun errs => reprStr errs),
+                  checkBool "engine settled" finalState.engine.settled
+                    s!"settled={finalState.engine.settled}" ]
+      report "SX2" assertions
+  | _ =>
+      report "SX2"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def runSX3 : IO Nat := do
+  let lines ← readFixtureLines "fake_lifecycle.jsonl"
+  match lines with
+  | _ :: _ :: _ :: [] =>
+      let negotiateWrite :=
+        utf8 (encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 }) ++
+          "\n")
+      let transcript := utf8 (String.intercalate "\n" lines ++ "\n")
+      let stream ← makeStreamHooks transcript
+      let handshakeOutcome ←
+        runMachineIO (fun completion => Session.handshake.run stream.hooks completion)
+      match handshakeOutcome with
+      | .error err =>
+          report "SX3"
+            [ checkBool "handshake returns ok state" false
+                s!"outer IO error: {err}" ]
+      | .ok (.error err) =>
+          report "SX3"
+            [ checkBool "handshake returns ok state" false
+                s!"got error({reprStr err})" ]
+      | .ok (.ok handshakeState) =>
+          let closeResult ← invokeHook stream.hooks.closeStdinFn
+          let stateAfterClose ← stream.state.get
+          let sendOutcome ← runMachineIO (fun completion =>
+            Session.send.run stream.hooks handshakeState
+              (.prompt (promptParams "hello")) completion)
+          let stateAfterSend ← stream.state.get
+          let assertions : List Assertion :=
+            [ checkIoUnitOk "explicit closeStdinFn closes the write side" closeResult,
+              checkEq
+                "writeLog holds exactly the handshake negotiate write before the prompt"
+                stateAfterClose.writeLog [negotiateWrite] byteListStr,
+              match sendOutcome with
+              | .error err =>
+                  checkBool "send returns typed writeFailed with nonempty detail" false
+                    s!"outer IO error: {err}"
+              | .ok (.error (.writeFailed detail)) =>
+                  checkBool "send returns typed writeFailed with nonempty detail"
+                    (detail != "") s!"detail={reprStr detail}"
+              | .ok other =>
+                  checkBool "send returns typed writeFailed with nonempty detail" false
+                    s!"got {resultStr other}",
+              checkEq "no prompt write was accepted after close"
+                stateAfterSend.writeLog [negotiateWrite] byteListStr,
+              checkEq "stream lifecycle records spawn then closeStdin"
+                stateAfterSend.events [StreamEvent.spawn, StreamEvent.closeStdin]
+                streamEventsStr,
+              checkBool "stream write side is closed and source remains spawned"
+                (stateAfterSend.closed && stateAfterSend.spawned)
+                s!"closed={stateAfterSend.closed} spawned={stateAfterSend.spawned}" ]
+          report "SX3" assertions
+  | _ =>
+      report "SX3"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def runSX4 : IO Nat := do
+  let oversizeTranscript : ByteArray :=
+    ByteArray.mk (Array.replicate 2097152 (97 : UInt8))
+  let capPrecondition : Assertion :=
+    checkBool
+      "cap precondition: transcript exceeds defaultMaxFrameBytes with no newline"
+      (defaultMaxFrameBytes < oversizeTranscript.size &&
+        oversizeTranscript.size == 2097152)
+      s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes={oversizeTranscript.size}"
+  let stream ← makeStreamHooks oversizeTranscript
+  let outcome ← runStreamSession stream.hooks (sessionConfig 10000)
+  let streamState ← stream.state.get
+  let assertions : List Assertion :=
+    match outcome with
+    | .error err =>
+        [ capPrecondition,
+          checkBool "driveSession returns typed readFailed with cap marker" false
+            s!"outer IO error: {err}",
+          checkBool "result is not shutdownDeadlineExpired" false
+            s!"outer IO error: {err}" ]
+    | .ok result =>
+        [ capPrecondition,
+          match result with
+          | .error (.readFailed detail) =>
+              let marker := "exceeded the read cap"
+              let markerOk :=
+                match detail.splitOn marker with
+                | _ :: remainder :: _ => remainder != ""
+                | _ => false
+              checkBool "driveSession returns typed readFailed with cap marker" markerOk
+                s!"detail={reprStr detail}"
+          | other =>
+              checkBool "driveSession returns typed readFailed with cap marker" false
+                s!"got {resultStr other}",
+          checkBool "result is not shutdownDeadlineExpired"
+            (match result with
+             | .error .shutdownDeadlineExpired => false
+             | _ => true)
+            s!"got {resultStr result}",
+          checkBool "cap refusal leaves transcript suffix unconsumed"
+            (!streamState.eofReached &&
+              streamState.pending.size == oversizeTranscript.size)
+            s!"eofReached={streamState.eofReached} pendingSize={streamState.pending.size} expectedSize={oversizeTranscript.size}" ]
+  report "SX4" assertions
+
 private def run (fakeChild : Option String) (ompPath : Option String)
     (skipLive : Bool := false) : IO UInt32 := do
   match fakeChild, ompPath, skipLive with
@@ -1242,6 +1403,9 @@ private def run (fakeChild : Option String) (ompPath : Option String)
       failures := failures + (← runTX12 fakeChild)
       failures := failures + (← runTX13 fakeChild)
       failures := failures + (← runSX1)
+      failures := failures + (← runSX2)
+      failures := failures + (← runSX3)
+      failures := failures + (← runSX4)
       if !skipLive then
         match ompPath with
         | some path => failures := failures + (← runTX9 path)
