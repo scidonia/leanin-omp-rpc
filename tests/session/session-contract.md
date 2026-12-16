@@ -1,18 +1,19 @@
 # Session behavior checks
 
 The behavior checks under `tests/session/` drive the public entry points of
-`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the machine-form
-`Session.handshake`, `Session.send`, and `Session.pump` drivers over the injected
+`OmpRpc.Session` — the pure `Session.submit`/`Session.step` core and
+`Session.snapshot`/`Session.restore` pair, the machine-form `Session.handshake`,
+`Session.send`, `Session.pump`, and `Session.attach` drivers over the injected
 `HookInterface`, and the precondition-guarded `Session.teardown` machine — over
-deterministic scripted frames and
-hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
-process; the hook callbacks of the machine-form mock are served synchronously in-process
+deterministic scripted frames and hand-written sanitized JSONL fixtures. They call no
+network, model, clock, or real child process; the hook callbacks of the machine-form
+mock are served synchronously in-process
 by the scripted substrate — observations are the typed event lists and recorded
 hook-action logs the entry points return. `tests/session/run.sh` builds the library and
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries fifteen record sections — the pure submission/correlation core (SS1–SS10), the
+carries sixteen record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
 machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
@@ -55,7 +56,7 @@ base are run records, not recorded here.
   near-miss (same id, wrong command; same command, wrong id) fails.
 - **Repository paths:** subject `OmpRpc/Session.lean` and the one `OmpRpc.lean` facade
   line; check source `tests/session/SessionCheck.lean`; scenario record
-  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (39
+  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (47
   hand-written sanitized JSONL files); runner `tests/session/run.sh`; package files
   `tests/session/lakefile.lean`, `tests/session/lean-toolchain`,
   `tests/session/lake-manifest.json`.
@@ -75,7 +76,8 @@ base are run records, not recorded here.
   full-tier-1 command mandate.
 - **Scope fences (updated as the record grew):** every `SessionError` constructor is now
   pinned — hook failures and EOF by SS16, engine refusals by SS10/SS16/SS20, the
-  teardown refusals and the drain deadline by SS17–SS20. The follow-up settlement fence
+  teardown refusals and the drain deadline by SS17–SS20, the attach refusal by SS37, and
+  the attach precondition by SS40. The follow-up settlement fence
   from the driver record is resolved by the observed ruling in the teardown record
   below: the first settle is
   the final settle, and SS18 pins the drain delivering the queued follow-up's response.
@@ -1721,8 +1723,9 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   restored state and the refusal message are the external boundary the scenario observes.
 - **Given:** a mid-flight state built by real machines over an inline `ready` frame advertising
   `maxFrameBytes := 2097152` (asserted onto the built state), then a prompt submission and inline
-  streaming frames advancing an in-flight assembly whose text is `String.replicate`-constructed
-  to 1100376 bytes (asserted `> defaultMaxFrameBytes`), so the assembly exceeds the default limit
+  streaming frames advancing an in-flight assembly whose text is 1100000 bytes of `'a'` characters
+  (built with `String.ofList (List.replicate 1100000 'a')`, asserted `> defaultMaxFrameBytes`) and
+  whose encoded `message_end` frame is 1100376 bytes, so the assembly exceeds the default limit
   while sitting under the advertised one; the queued event list is non-empty.
 - **When:** `Session.snapshot` of the state, then `Session.restore` of the JSON object.
 - **Then:** `.ok restored` where the restored accumulator's public snapshot equals the original's
@@ -1735,11 +1738,11 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 
 ## Decision record — attach precondition discipline (SS40)
 
-- **Reachability: `red`.** Nominated pre-fix revision: the item head before the guard lands (the
-  lead names the exact commit at commissioning; at decision time `2dea8d2`). The boundary —
-  `Session.attach` over the public surface — exists at that revision, but the precondition guard
-  does not exist under any name: attach runs real hooks (spawn; readLine none for the ready
-  frame; write of the negotiate reply) and only then fails typed mid-machine with
+- **Reachability: `red`.** The pre-fix revision is
+  `2dea8d24f4a10a8bece6c562432681bf77b8689b`, the commit immediately before the guard landed.
+  The boundary — `Session.attach` over the public surface — exists at that revision, but the
+  precondition guard does not exist under any name: attach runs real hooks (spawn; readLine none
+  for the ready frame; write of the negotiate reply) and only then fails typed mid-machine with
   `submissionAfterTeardown`, leaking the spawned child. Expected failure: the scenario's exact
   action-log assertion (`current.log == []`) fails at the pre-fix revision because hooks ran —
   that failing observation is the red; the typed-constructor assertion alone passes pre-fix (the
