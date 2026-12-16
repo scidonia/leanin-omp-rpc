@@ -1384,3 +1384,214 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** The no-data ack accessor binds set membership and the declared `.noData`
   payload family while rejecting typed-command completions and refused or failed
   observations.
+
+## Decision record — tier-3 envelope pass-through (SS36–SS43)
+
+Fields shared by scenarios SS36–SS43; each scenario's own section states its given,
+when, then, and why.
+
+- **Reachability: `new surface` for SS36–SS43.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c`, extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary
+  directory outside the repository>`: at the base, a frame whose `type` member names a
+  tier-3 event decodes through `OmpRpc/Wire.lean`'s fall-through to
+  `Frame.unknown_frame`, produces no engine outcome (`OmpRpc/Engine.lean`'s
+  `handleFrame` catch-all), and therefore produces no `SessionEvent` — the session
+  layer carries no tier-3 event under any name. A detector scanning the extracted
+  base's `OmpRpc/` for the seven tier-3 wire names and for `tier3Event` finds no
+  match; the affirmative control for the same detector finds the existing
+  pass-through arms and the `SessionEvent` inductive, proving the detector works.
+  Compile-safe base probe: stepping a `Frame.unknown_frame` object whose `type`
+  member is `"model_changed"` through the base `Session.step` on
+  `SessionDriverState.new` observes `events == []`, while the pinned SS1–SS10
+  scenarios demonstrate the same step path observes events when the engine produces
+  an outcome. No cut is constructed: the contract runs green against the final bytes.
+- **Mock shape:** none. Every scenario drives the pure public `Session.step` over
+  frames decoded from hand-written sanitized JSONL fixtures through the public
+  `decodeFrame` on `SessionDriverState.new`. No hook, child, clock, network, or model
+  is involved; the only filesystem input is the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Session.lean` (`SessionEvent.tier3Event` and
+  the `foldOutcome` pass-through arm); check source `tests/session/SessionCheck.lean`;
+  fixtures `tests/session/fixtures/event_<wire_name>.jsonl` (seven) and
+  `tests/session/fixtures/event_unknown_kind.jsonl`; runner `tests/session/run.sh`;
+  scenario sections `### SS36`–`### SS43` in this file.
+- **Focused command (runs SS1–SS43 in one suite):** `nix develop "path:$PWD" -c
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** the pass-through is the only new session surface — the driver adds
+  no state change, no stretch interaction, no completion bookkeeping for tier-3
+  events; `SessionEvent.tier3Event` is the only new event constructor, appended after
+  the existing ones. Tier-1 and tier-2 decoding and every existing event's shape are
+  unchanged. No existing scenario's expectation changes; the only
+  `SessionCheck.lean` change is the compile-only `eventStr` arm. Scenario ids are
+  `SS`-prefixed.
+
+### SS36 — A `model_changed` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_model_changed.jsonl`,
+  `{"type":"model_changed","model":"demo-model"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly `[.tier3Event .modelChanged raw]` by full
+  operand equality — the kind operand is the literal `.modelChanged` constructor, the
+  frame's `type` member equals `some (.str "model_changed")`, and the payload operand
+  equals the decoded frame's own `raw` (the whole frame object including its `type`
+  member, compared against the decoded value, never a retyped fixture copy); the next
+  state's event queue equals the same single event; `replies == []`; no completion,
+  stale, or uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS37 — A `thinking_level_changed` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_thinking_level_changed.jsonl`,
+  `{"type":"thinking_level_changed","thinkingLevel":"high"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly
+  `[.tier3Event .thinkingLevelChanged raw]` by full operand equality — the kind
+  operand is the literal `.thinkingLevelChanged` constructor, the frame's `type`
+  member equals `some (.str "thinking_level_changed")`, and the payload operand equals
+  the decoded frame's own `raw` (the whole frame object including its `type` member,
+  compared against the decoded value, never a retyped fixture copy); the next state's
+  event queue equals the same single event; `replies == []`; no completion, stale, or
+  uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS38 — A `retry_fallback_applied` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_retry_fallback_applied.jsonl`,
+  `{"type":"retry_fallback_applied","attempt":1}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly
+  `[.tier3Event .retryFallbackApplied raw]` by full operand equality — the kind
+  operand is the literal `.retryFallbackApplied` constructor, the frame's `type`
+  member equals `some (.str "retry_fallback_applied")`, and the payload operand equals
+  the decoded frame's own `raw` (the whole frame object including its `type` member,
+  compared against the decoded value, never a retyped fixture copy); the next state's
+  event queue equals the same single event; `replies == []`; no completion, stale, or
+  uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS39 — A `retry_fallback_succeeded` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_retry_fallback_succeeded.jsonl`,
+  `{"type":"retry_fallback_succeeded","attempt":2}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly
+  `[.tier3Event .retryFallbackSucceeded raw]` by full operand equality — the kind
+  operand is the literal `.retryFallbackSucceeded` constructor, the frame's `type`
+  member equals `some (.str "retry_fallback_succeeded")`, and the payload operand
+  equals the decoded frame's own `raw` (the whole frame object including its `type`
+  member, compared against the decoded value, never a retyped fixture copy); the next
+  state's event queue equals the same single event; `replies == []`; no completion,
+  stale, or uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS40 — An `auto_retry_start` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_auto_retry_start.jsonl`,
+  `{"type":"auto_retry_start","attempt":1,"delayMs":500}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly `[.tier3Event .autoRetryStart raw]` by
+  full operand equality — the kind operand is the literal `.autoRetryStart`
+  constructor, the frame's `type` member equals `some (.str "auto_retry_start")`, and
+  the payload operand equals the decoded frame's own `raw` (the whole frame object
+  including its `type` member, compared against the decoded value, never a retyped
+  fixture copy); the next state's event queue equals the same single event;
+  `replies == []`; no completion, stale, or uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS41 — An `auto_retry_end` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_auto_retry_end.jsonl`,
+  `{"type":"auto_retry_end","attempt":1}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly `[.tier3Event .autoRetryEnd raw]` by full
+  operand equality — the kind operand is the literal `.autoRetryEnd` constructor, the
+  frame's `type` member equals `some (.str "auto_retry_end")`, and the payload operand
+  equals the decoded frame's own `raw` (the whole frame object including its `type`
+  member, compared against the decoded value, never a retyped fixture copy); the next
+  state's event queue equals the same single event; `replies == []`; no completion,
+  stale, or uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS42 — An `extension_ui_request` frame passes through as one typed event
+
+- **Actor:** A session caller stepping a decoded frame through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence/ordering assertions.
+- **Given:** One-line fixture `event_extension_ui_request.jsonl`,
+  `{"type":"extension_ui_request","requestId":"req-1","title":"Choose a provider"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Session.step` on `SessionDriverState.new`.
+- **Then:** The step's events equal exactly `[.tier3Event .extensionUiRequest raw]`
+  by full operand equality — the kind operand is the literal `.extensionUiRequest`
+  constructor, the frame's `type` member equals `some (.str "extension_ui_request")`,
+  and the payload operand equals the decoded frame's own `raw` (the whole frame object
+  including its `type` member, compared against the decoded value, never a retyped
+  fixture copy); the next state's event queue equals the same single event;
+  `replies == []`; no completion, stale, or uncorrelated event is fabricated.
+- **Why:** A tier-3 event reaches the caller as one typed event carrying the engine's
+  envelope unchanged — pattern match without parsing raw JSON.
+
+### SS43 — Unknown kinds append no event
+
+- **Actor:** A session caller stepping decoded frames through the public
+  `Session.step` on `SessionDriverState.new`.
+- **Boundary:** The returned `SessionStep.events`, with `SessionStep.replies` and the
+  next state's event queue as absence assertions.
+- **Given:** One-line fixture `event_unknown_kind.jsonl` (`type` `quantum_sync`), and,
+  additionally, a non-object unknown frame constructed in Lean,
+  `Frame.unknown_frame (.str "hello")`.
+- **When:** Each is stepped through `Session.step` on `SessionDriverState.new`.
+- **Then:** Each step yields `events == []`, `replies == []`, and a next state whose
+  event queue stays empty — a genuinely unknown kind appends no event; the existing
+  envelope (no engine outcome, hence no session event) catches what the observer does
+  not name.
+- **Why:** The pass-through lifts only the seven named kinds; genuinely unknown kinds
+  keep the existing envelope.
+
+Affirmative control in the same run: SS36's named-kind fixture produces exactly one
+`.tier3Event` event through the same step path and the same assertion helper, so the
+absence asserted here is a detected absence, not a detector that matches nothing.

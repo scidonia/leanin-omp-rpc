@@ -128,6 +128,7 @@ private def eventStr : SessionEvent → String
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
   | .messageDelta messageId event =>
       s!"messageDelta({reprStr messageId},{assistantEventStr event})"
+  | .tier3Event _ _ => "tier3Event"
 
 private def eventsStr (events : List SessionEvent) : String :=
   events.foldl (fun acc event => acc ++ eventStr event ++ "; ") "(empty)"
@@ -3729,6 +3730,96 @@ private def runSS35 : IO Nat := do
   | .ok assertions => report "SS35" none assertions
   | .error message => report "SS35" (some message) []
 
+private def rawTypeMember? (raw : Lean.Json) : Option Lean.Json :=
+  match raw with
+  | .obj o => o.get? "type"
+  | _ => none
+
+private def renderJsonOpt : Option Lean.Json → String
+  | some j => Lean.Json.compress j
+  | none => "none"
+
+private def runTier3Kind (id fixture wireName : String) (kind : Tier3EventKind) :
+    IO Nat := do
+  let frame ← loadFrame fixture
+  let result : Except String (List Assertion) := do
+    let raw ←
+      match frame with
+      | .unknown_frame raw => pure raw
+      | other =>
+          throw s!"fixture {fixture} decoded to {encodeFrame other}, not unknown_frame"
+    let step ← stepOk SessionDriverState.new frame
+    let expected : List SessionEvent := [.tier3Event kind raw]
+    pure
+      [ checkEq s!"{id} fixture unknown_frame type member equals {wireName}"
+          (rawTypeMember? raw) (some (.str wireName)) renderJsonOpt,
+        checkEq s!"{id} step emits exactly one tier3Event with the decoded raw payload"
+          step.events expected eventsStr,
+        checkEq s!"{id} next state event queue equals the same single event"
+          step.state.events expected eventsStr,
+        checkEq s!"{id} step emits no replies"
+          step.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)) ]
+  match result with
+  | .ok assertions => report id none assertions
+  | .error message => report id (some message) []
+
+private def runSS43 : IO Nat := do
+  let fixtureFrame ← loadFrame "event_unknown_kind.jsonl"
+  let nonObject : Frame := Frame.unknown_frame (.str "hello")
+  let result : Except String (List Assertion) := do
+    let raw ←
+      match fixtureFrame with
+      | .unknown_frame raw => pure raw
+      | other =>
+          throw s!"fixture event_unknown_kind.jsonl decoded to {encodeFrame other}, not unknown_frame"
+    let step ← stepOk SessionDriverState.new fixtureFrame
+    let nonObjectStep ← stepOk SessionDriverState.new nonObject
+    pure
+      [ checkEq "SS43 fixture unknown_frame type member equals quantum_sync"
+          (rawTypeMember? raw) (some (.str "quantum_sync")) renderJsonOpt,
+        checkEq "SS43 unknown kind emits no event"
+          step.events ([] : List SessionEvent) eventsStr,
+        checkEq "SS43 unknown kind emits no replies"
+          step.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)),
+        checkBool "SS43 unknown kind leaves the state event queue empty"
+          step.state.events.isEmpty s!"events={eventsStr step.state.events}",
+        checkEq "SS43 non-object unknown frame emits no event"
+          nonObjectStep.events ([] : List SessionEvent) eventsStr,
+        checkEq "SS43 non-object unknown frame emits no replies"
+          nonObjectStep.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)),
+        checkBool "SS43 non-object unknown frame leaves the state event queue empty"
+          nonObjectStep.state.events.isEmpty
+          s!"events={eventsStr nonObjectStep.state.events}" ]
+  match result with
+  | .ok assertions => report "SS43" none assertions
+  | .error message => report "SS43" (some message) []
+
+private def runSS36 : IO Nat :=
+  runTier3Kind "SS36" "event_model_changed.jsonl" "model_changed" .modelChanged
+
+private def runSS37 : IO Nat :=
+  runTier3Kind "SS37" "event_thinking_level_changed.jsonl" "thinking_level_changed"
+    .thinkingLevelChanged
+
+private def runSS38 : IO Nat :=
+  runTier3Kind "SS38" "event_retry_fallback_applied.jsonl" "retry_fallback_applied"
+    .retryFallbackApplied
+
+private def runSS39 : IO Nat :=
+  runTier3Kind "SS39" "event_retry_fallback_succeeded.jsonl" "retry_fallback_succeeded"
+    .retryFallbackSucceeded
+
+private def runSS40 : IO Nat :=
+  runTier3Kind "SS40" "event_auto_retry_start.jsonl" "auto_retry_start"
+    .autoRetryStart
+
+private def runSS41 : IO Nat :=
+  runTier3Kind "SS41" "event_auto_retry_end.jsonl" "auto_retry_end" .autoRetryEnd
+
+private def runSS42 : IO Nat :=
+  runTier3Kind "SS42" "event_extension_ui_request.jsonl" "extension_ui_request"
+    .extensionUiRequest
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3767,6 +3858,14 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS33)
   failures := failures + (← runSS34)
   failures := failures + (← runSS35)
+  failures := failures + (← runSS36)
+  failures := failures + (← runSS37)
+  failures := failures + (← runSS38)
+  failures := failures + (← runSS39)
+  failures := failures + (← runSS40)
+  failures := failures + (← runSS41)
+  failures := failures + (← runSS42)
+  failures := failures + (← runSS43)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
