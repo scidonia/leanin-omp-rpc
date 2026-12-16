@@ -676,3 +676,213 @@ states its actor, boundary, given, when, and observable outcome.
   for `none`.
 - **Why:** Orphan deltas without a prior `message_start` still surface their exact typed
   event with `messageId := none` while applying to the accumulator exactly as before.
+
+## E6 decision record — tier-3 envelope observer
+
+Fields shared by scenarios EN21–EN28; each scenario's own section states its actor,
+boundary, given, when, and observable outcome.
+
+- **Reachability: `new surface` for EN21–EN28.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c`, extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary
+  directory outside the repository>`: `OmpRpc/Wire.lean`'s decode dispatch falls
+  through to `unknown_frame` carrying the whole frame object, and `OmpRpc/Engine.lean`'s
+  `handleFrame` maps every unrecognized frame — `unknown_frame` included — to no
+  outcome via its catch-all arm, so a tier-3 frame produces no engine outcome and no
+  session event, and the typed envelope does not exist under any name. A detector
+  scanning the extracted base's `OmpRpc/` for the seven tier-3 wire names
+  (`model_changed`, `thinking_level_changed`, `retry_fallback_applied`,
+  `retry_fallback_succeeded`, `auto_retry_start`, `auto_retry_end`,
+  `extension_ui_request`) finds no match; the affirmative control for the same detector
+  finds the `set_auto_retry` command name, proving the detector works. Compile-safe
+  base probe: stepping a `Frame.unknown_frame` object whose `type` member is
+  `"model_changed"` through the base `Engine.step` on `EngineState.new` observes
+  `outcomes == []`, while the pinned EN8/EN9 settlement scenarios demonstrate the same
+  step path observes outcomes when one exists. No cut is constructed: the contract runs
+  green against the final bytes.
+- **Mock shape:** none. Every scenario drives pure library functions (`EngineState.new`,
+  `Engine.step`) over frames decoded from hand-written sanitized JSONL fixtures through
+  the public `decodeFrame`. No scenario reaches a network, model, clock, or other
+  external system; the only filesystem input is the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Engine.lean` (the tier-3 observer:
+  `Tier3EventKind`, `Tier3EventKind.ofWireName?`, `EngineOutcome.tier3Event`, and the
+  `handleFrame` arm for `.unknown_frame`); check source `tests/engine/EngineCheck.lean`;
+  fixtures `tests/engine/fixtures/event_<wire_name>.jsonl` (seven) and
+  `tests/engine/fixtures/event_unknown_kind.jsonl`; runner `tests/engine/run.sh`;
+  scenario sections `### EN21`–`### EN28` in this file.
+- **Focused command (runs EN1–EN28 in one suite):** `nix develop "path:$PWD" -c
+  tests/engine/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** the seven named kinds are the only frames the observer lifts;
+  every other `unknown_frame` — unmapped `type`, missing or non-string `type`,
+  non-object frame — keeps the pre-existing behavior (no outcome, state unchanged).
+  Frame-level decoding (`OmpRpc/Wire.lean`) is untouched; tier-1 and tier-2 decoding
+  unchanged. No existing scenario's expectation changes; the only `EngineCheck.lean`
+  change is the compile-only `outcomeStr` arm. Scenario ids are `EN`-prefixed.
+
+### EN21 — A `model_changed` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_model_changed.jsonl`,
+  `{"type":"model_changed","model":"demo-model"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .modelChanged raw]` by full operand
+  equality: the kind operand is the literal `.modelChanged` constructor, the frame's
+  `type` member equals `some (.str "model_changed")`, and the payload operand equals
+  the decoded frame's own `raw` — the whole frame object including its `type` member,
+  compared against the decoded value rather than a retyped fixture copy. The step
+  emits no replies and leaves the state equal to `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN22 — A `thinking_level_changed` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_thinking_level_changed.jsonl`,
+  `{"type":"thinking_level_changed","thinkingLevel":"high"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .thinkingLevelChanged raw]` by full
+  operand equality: the kind operand is the literal `.thinkingLevelChanged`
+  constructor, the frame's `type` member equals `some (.str "thinking_level_changed")`,
+  and the payload operand equals the decoded frame's own `raw` — the whole frame
+  object including its `type` member, compared against the decoded value rather than a
+  retyped fixture copy. The step emits no replies and leaves the state equal to
+  `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN23 — A `retry_fallback_applied` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_retry_fallback_applied.jsonl`,
+  `{"type":"retry_fallback_applied","attempt":1}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .retryFallbackApplied raw]` by full
+  operand equality: the kind operand is the literal `.retryFallbackApplied` constructor,
+  the frame's `type` member equals `some (.str "retry_fallback_applied")`, and the
+  payload operand equals the decoded frame's own `raw` — the whole frame object
+  including its `type` member, compared against the decoded value rather than a
+  retyped fixture copy. The step emits no replies and leaves the state equal to
+  `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN24 — A `retry_fallback_succeeded` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_retry_fallback_succeeded.jsonl`,
+  `{"type":"retry_fallback_succeeded","attempt":2}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .retryFallbackSucceeded raw]` by full
+  operand equality: the kind operand is the literal `.retryFallbackSucceeded`
+  constructor, the frame's `type` member equals
+  `some (.str "retry_fallback_succeeded")`, and the payload operand equals the decoded
+  frame's own `raw` — the whole frame object including its `type` member, compared
+  against the decoded value rather than a retyped fixture copy. The step emits no
+  replies and leaves the state equal to `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN25 — An `auto_retry_start` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_auto_retry_start.jsonl`,
+  `{"type":"auto_retry_start","attempt":1,"delayMs":500}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .autoRetryStart raw]` by full operand
+  equality: the kind operand is the literal `.autoRetryStart` constructor, the frame's
+  `type` member equals `some (.str "auto_retry_start")`, and the payload operand equals
+  the decoded frame's own `raw` — the whole frame object including its `type` member,
+  compared against the decoded value rather than a retyped fixture copy. The step
+  emits no replies and leaves the state equal to `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN26 — An `auto_retry_end` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_auto_retry_end.jsonl`,
+  `{"type":"auto_retry_end","attempt":1}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .autoRetryEnd raw]` by full operand
+  equality: the kind operand is the literal `.autoRetryEnd` constructor, the frame's
+  `type` member equals `some (.str "auto_retry_end")`, and the payload operand equals
+  the decoded frame's own `raw` — the whole frame object including its `type` member,
+  compared against the decoded value rather than a retyped fixture copy. The step
+  emits no replies and leaves the state equal to `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN27 — An `extension_ui_request` frame surfaces through the tier-3 envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_extension_ui_request.jsonl`,
+  `{"type":"extension_ui_request","requestId":"req-1","title":"Choose a provider"}`.
+- **When:** The line's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and the decoded frame is stepped through
+  `Engine.step` on `EngineState.new`.
+- **Then:** The step yields exactly `[.tier3Event .extensionUiRequest raw]` by full
+  operand equality: the kind operand is the literal `.extensionUiRequest` constructor,
+  the frame's `type` member equals `some (.str "extension_ui_request")`, and the
+  payload operand equals the decoded frame's own `raw` — the whole frame object
+  including its `type` member, compared against the decoded value rather than a
+  retyped fixture copy. The step emits no replies and leaves the state equal to
+  `EngineState.new`.
+- **Why:** A named tier-3 event is observed by pattern match on the typed constructor,
+  never by re-parsing the raw JSON in the payload.
+
+### EN28 — Unknown kinds keep the no-outcome envelope
+
+- **Actor:** A protocol client stepping a decoded frame through the public
+  `Engine.step`.
+- **Boundary:** The returned `EngineStep.outcomes`, with `EngineStep.replies` and the
+  next state as absence assertions.
+- **Given:** One-line fixture `event_unknown_kind.jsonl`,
+  `{"type":"quantum_sync","detail":"not-a-tier-3-event"}`, and, additionally, a
+  non-object unknown frame constructed in Lean,
+  `Frame.unknown_frame (.str "hello")`.
+- **When:** The fixture's bytes are decoded with `decodeFrame defaultMaxFrameBytes`,
+  yielding `.unknown_frame raw`, and both frames are stepped through `Engine.step` on
+  `EngineState.new`.
+- **Then:** The fixture step yields `outcomes == []`, `replies == []`, and a state
+  equal to `EngineState.new`; the non-object unknown frame yields no outcome as well,
+  with no replies and the state unchanged.
+- **Why:** The observer lifts only the seven named kinds; genuinely unknown kinds keep
+  the existing envelope (no outcome), so an application's fallback pattern-match still
+  catches what the observer does not name.
+
+Affirmative control in the same run: EN21's named-kind fixture produces exactly one
+`.tier3Event` outcome through the same step path and the same assertion helper, so the
+absence asserted here is a detected absence, not a detector that matches nothing.
