@@ -104,16 +104,16 @@ run_and_check() {
 
 # RA: two questions ended by an empty line; no model argument (negative control).
 printf 'What is 2+2?\nWhat is 3+3?\n\n' > "$tmp/RA.in"
-printf 'A1: hello world\nA2: hello again\n' > "$tmp/RA.expected"
+printf '> A1: hello world\n> A2: hello again\n> ' > "$tmp/RA.expected"
 run_and_check RA "$tmp/RA.in" "$tmp/RA.expected" "--mode rpc" 1
 
 # REOF: two questions ended by end of input; no trailing empty line.
 printf 'What is 2+2?\nWhat is 3+3?\n' > "$tmp/REOF.in"
-printf 'A1: hello world\nA2: hello again\n' > "$tmp/REOF.expected"
+printf '> A1: hello world\n> A2: hello again\n> ' > "$tmp/REOF.expected"
 run_and_check REOF "$tmp/REOF.in" "$tmp/REOF.expected" "--mode rpc" 2
 
 # RM: one question ended by an empty line; the model argument is plumbed to the child.
 printf 'What is 2+2?\n\n' > "$tmp/RM.in"
-printf 'A1: hello world\n' > "$tmp/RM.expected"
+printf '> A1: hello world\n> ' > "$tmp/RM.expected"
 run_and_check RM "$tmp/RM.in" "$tmp/RM.expected" \
   "--mode rpc --model demo-model" 3 demo-model

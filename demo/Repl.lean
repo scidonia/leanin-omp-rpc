@@ -15,17 +15,19 @@ import LeanIn.Async
 One executable that reads questions from its own standard input and answers each through one
 live `omp` session over the `OmpRpc` library and the LeanIn child transport: one child, one
 long-lived session, one `A<n>: <answer>` line printed as each answer arrives, and a clean
-settle-guarded teardown on an empty line or end of input.
+settle-guarded teardown on an empty line or end of input. A `> ` prompt precedes each
+read of stdin.
 
 The optional first argument is the model pattern passed as `SpawnOptions.model`. A line that
 exceeds the read cap or is not valid UTF-8 is a typed read failure with a diagnostic on
 stderr and exit 1. An empty line ends the question loop; a whitespace-only line is a
 question. On end of input a nonempty remainder is asked as the final question before the
 loop ends. Answers go out through the adopted self-stdio stdout connection, one flushed
-whole-send per line; stdout carries only the answer transcript.
+whole-send per line; stdout carries the answer transcript and the `> ` prompts.
 
 The demo is not a gate member because running it drives a live model. Its build is checked
-as a default target of the demo package; its execution is not.
+as a default target of the demo package; its execution is not. Its prompt-and-transcript
+stdout contract over a fake child is pinned by `repl_check/run.sh`.
 -/
 
 /-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. Own mirror of the
@@ -39,17 +41,22 @@ private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
-/-- Write one line as a flushed whole-send to the adopted stdout connection. -/
-private def sayOn (conn : LeanIn.Runtime.Conn) (line : String) :
+/-- Write text as a flushed whole-send to the adopted stdout connection. -/
+private def writeOn (conn : LeanIn.Runtime.Conn) (text : String) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn :=
     LeanIn.Net.Pipe.connectedStream
-  let bytes : ByteArray := (line ++ "\n").toUTF8
+  let bytes : ByteArray := text.toUTF8
   let accepted ← stream.write conn bytes
   if accepted != bytes.size then
     throw (IO.userError s!"stdout write accepted {accepted} of {bytes.size} bytes")
   let _ ← stream.flush conn
   pure ()
+
+/-- Write one line as a flushed whole-send to the adopted stdout connection. -/
+private def sayOn (conn : LeanIn.Runtime.Conn) (line : String) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  writeOn conn (line ++ "\n")
 
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
@@ -120,45 +127,52 @@ async def ask (ops : HookInterface)
   return settled
 
 /-- Read question lines from stdin until an empty line or end of input, asking each in
-order and incrementing the answer index. A nonempty end-of-input remainder is the final
-question. Returns the resulting state and the next answer index. -/
+order and incrementing the answer index. A `> ` prompt precedes each read. A nonempty
+end-of-input remainder is the final question. Returns the resulting state and the next
+answer index. -/
 async def questionLoop (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn)
     (outConn : LeanIn.Runtime.Conn)
     (state : SessionDriverState) (index : Nat) :
     (SessionDriverState × Nat) raises SessionError := do
-  let readResult : Except IO.Error LeanIn.Net.RecvUntilResult :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Net.BufReader.readLine reader defaultMaxFrameBytes))
-  match readResult with
-  | .error ioErr => throw (.readFailed s!"stdin read failed: {ioErr}")
-  | .ok .capped => throw (.readFailed "stdin line exceeded the read cap")
-  | .ok (.found bytes) =>
-      match String.fromUTF8? bytes with
-      | none => throw (.readFailed "stdin line is not valid UTF-8")
-      | some question =>
-          if question.isEmpty then
+  let prompted : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (writeOn outConn "> "))
+  match prompted with
+  | .error ioErr =>
+      throw (.hookFailed s!"stdout prompt write failed: {ioErr}")
+  | .ok () =>
+      let readResult : Except IO.Error LeanIn.Net.RecvUntilResult :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Net.BufReader.readLine reader defaultMaxFrameBytes))
+      match readResult with
+      | .error ioErr => throw (.readFailed s!"stdin read failed: {ioErr}")
+      | .ok .capped => throw (.readFailed "stdin line exceeded the read cap")
+      | .ok (.found bytes) =>
+          match String.fromUTF8? bytes with
+          | none => throw (.readFailed "stdin line is not valid UTF-8")
+          | some question =>
+              if question.isEmpty then
+                return (state, index)
+              else
+                let next : SessionDriverState :=
+                  await (ask.run ops push outConn index question state)
+                let state : SessionDriverState := next
+                let index : Nat := index + 1
+                recurse
+      | .ok (.eof bytes) =>
+          if bytes.isEmpty then
             return (state, index)
           else
-            let next : SessionDriverState :=
-              await (ask.run ops push outConn index question state)
-            let state : SessionDriverState := next
-            let index : Nat := index + 1
-            recurse
-  | .ok (.eof bytes) =>
-      if bytes.isEmpty then
-        return (state, index)
-      else
-        match String.fromUTF8? bytes with
-        | none => throw (.readFailed "stdin remainder is not valid UTF-8")
-        | some question =>
-            if question.isEmpty then
-              return (state, index)
-            else
-              let next : SessionDriverState :=
-                await (ask.run ops push outConn index question state)
-              return (next, index + 1)
+            match String.fromUTF8? bytes with
+            | none => throw (.readFailed "stdin remainder is not valid UTF-8")
+            | some question =>
+                if question.isEmpty then
+                  return (state, index)
+                else
+                  let next : SessionDriverState :=
+                    await (ask.run ops push outConn index question state)
+                  return (next, index + 1)
 
 /-- Safety net after the question loop: if a settlement stretch is still open, pump until
 it closes before teardown. -/
@@ -174,8 +188,8 @@ async def settleGuard (ops : HookInterface)
     return state
 
 /-- Adopt this process's own stdin and stdout under the carrier loop, handshake one live
-session, answer each question from stdin in order, guard any open stretch, and tear the
-child down. -/
+session, answer each question from stdin in order behind a `> ` prompt, guard any open
+stretch, and tear the child down. -/
 async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
     UInt32 raises SessionError := do
   let connResult : Except IO.Error LeanIn.Runtime.Conn :=
@@ -185,25 +199,25 @@ async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) 
       throw (.readFailed s!"stdin adoption failed: {ioErr}")
   | .ok conn =>
       let stdinConn : LeanIn.Runtime.Conn := conn
-      let outResult : Except IO.Error LeanIn.Runtime.Conn :=
-        await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)
-      match outResult with
+      let readerAct : LeanIn.Task.EAsync IO.Error
+          (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
+        ioAct ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
+          stdinConn).toIO)
+      let readerResult : Except IO.Error
+          (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
+        await (LeanIn.Async.awaitOp push readerAct)
+      match readerResult with
       | .error ioErr =>
-          throw (.readFailed s!"stdout adoption failed: {ioErr}")
-      | .ok outConn =>
-          let outTyped : LeanIn.Runtime.Conn := outConn
-          let readerAct : LeanIn.Task.EAsync IO.Error
-              (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
-            ioAct ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
-              stdinConn).toIO)
-          let readerResult : Except IO.Error
-              (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
-            await (LeanIn.Async.awaitOp push readerAct)
-          match readerResult with
+          throw (.readFailed s!"stdin reader creation failed: {ioErr}")
+      | .ok reader =>
+          let readerTyped : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn := reader
+          let outResult : Except IO.Error LeanIn.Runtime.Conn :=
+            await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)
+          match outResult with
           | .error ioErr =>
-              throw (.readFailed s!"stdin reader creation failed: {ioErr}")
-          | .ok reader =>
-              let readerTyped : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn := reader
+              throw (.readFailed s!"stdout adoption failed: {ioErr}")
+          | .ok outConn =>
+              let outTyped : LeanIn.Runtime.Conn := outConn
               let state0 : SessionDriverState := await (Session.handshake.run ops)
               let outcome : SessionDriverState × Nat :=
                 await (questionLoop.run ops push readerTyped outTyped state0 1)
