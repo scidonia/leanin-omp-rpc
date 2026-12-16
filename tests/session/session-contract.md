@@ -1643,7 +1643,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   `messageId` `"msg-1"`, so the queued event list is non-empty. No real child, network, model, or
   clock; no `ScriptM` substrate.
 - **Relational assertions (extends the pure-core forms):** the round-trip binds both directions
-  through public values — the conductor's prescribed per-entry form (the restored accumulator's
+  through public values — the per-entry form (the restored accumulator's
   public snapshot equals the original entry list `[(messageId, assembled)]` with
   `assemble?`-equal messages, messageId and assembled message each bound) AND the full-state BEq
   round-trip (`restore (snapshot st) == .ok { st with events := [], parseErrors := [] }`, every
