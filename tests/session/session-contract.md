@@ -1190,7 +1190,8 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Reachability: `new surface` at base revision
   `32092faa98f69177ca9eb5a851984bf60bd036fd`.** Base observation: the base tree was
   extracted outside the repository with
-  `git archive 32092faa98f69177ca9eb5a851984bf60bd036fd | tar -x -C /tmp/p21-c1-base-CV7w4N`.
+  `git archive 32092faa98f69177ca9eb5a851984bf60bd036fd | tar -x -C <fresh temporary
+  directory outside the repository>`.
   The detector scan in that copy,
   `grep -rn "completedData?\|completedPayloadFor?\|selectCompleted\|completedSessionState?\|completedBashResult?\|completedSubagents?" --include="*.lean" .`,
   found no matches (exit 1): the accessor boundary is absent under any name at the base.
