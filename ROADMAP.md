@@ -301,6 +301,37 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "P20's new SessionEvent/EngineOutcome constructor breaks the exhaustive eventStr renderer in TransportCheck and three outcome expectations in MessageCheck; same P6-revision-4 shape, expectations stay binding on both operands",
+      "changes": [
+        {
+          "item": "P20",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "tests/engine",
+            "tests/session",
+            "demo/Repl.lean",
+            "demo/repl_check"
+          ],
+          "to": [
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "tests/engine",
+            "tests/session",
+            "demo/Repl.lean",
+            "demo/repl_check",
+            "tests/transport/TransportCheck.lean",
+            "tests/message/MessageCheck.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -730,10 +761,12 @@ no further than the values it builds arguments from.
       "ownedPaths": [
         "OmpRpc/Engine.lean",
         "OmpRpc/Session.lean",
-        "tests/engine/",
-        "tests/session/",
+        "tests/engine",
+        "tests/session",
         "demo/Repl.lean",
-        "demo/repl_check/"
+        "demo/repl_check",
+        "tests/transport/TransportCheck.lean",
+        "tests/message/MessageCheck.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
