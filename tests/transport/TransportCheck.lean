@@ -10,7 +10,9 @@ mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn onl
 armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teardown cycle
 100 times against the same fixture and fake child, TX11 drives a deterministic mid-session
 write failure through `runSession` with the fake child's `--close-stdin` flag, TX9 spawns the real `omp` binary on PATH
-without a prompt frame, and TX4 reads `/proc/self/environ`. -/
+without a prompt frame (with `--skip-live` as the second argument the check runs
+TX1–TX2 and TX4–TX13 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
+line), and TX4 reads `/proc/self/environ`. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -992,15 +994,16 @@ private def runTX9 (ompPath : String) : IO Nat := do
           drainAssertion,
           writesAssertion ]
 
-private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt32 := do
-  match fakeChild, ompPath with
-  | none, _ =>
+private def run (fakeChild : Option String) (ompPath : Option String)
+    (skipLive : Bool := false) : IO UInt32 := do
+  match fakeChild, ompPath, skipLive with
+  | none, _, _ =>
       IO.println "FAIL setup: transport_check requires the fake_child binary path as its first argument"
       pure 2
-  | some _, none =>
+  | some _, none, false =>
       IO.println "FAIL setup: transport_check requires the omp binary path as its second argument"
       pure 2
-  | some fakeChild, some ompPath =>
+  | some fakeChild, ompPath, skipLive =>
       let mut failures := 0
       failures := failures + (← runTX1)
       failures := failures + (← runTX2)
@@ -1013,7 +1016,10 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
       failures := failures + (← runTX11 fakeChild)
       failures := failures + (← runTX12 fakeChild)
       failures := failures + (← runTX13 fakeChild)
-      failures := failures + (← runTX9 ompPath)
+      if !skipLive then
+        match ompPath with
+        | some path => failures := failures + (← runTX9 path)
+        | none => pure ()
       if failures == 0 then
         IO.println "transport checks: all passed"
         pure 0
@@ -1023,6 +1029,7 @@ private def run (fakeChild : Option String) (ompPath : Option String) : IO UInt3
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | fakeChild :: "--skip-live" :: _ => run (some fakeChild) none true
   | fakeChild :: ompPath :: _ => run (some fakeChild) (some ompPath)
   | fakeChild :: [] => run (some fakeChild) none
   | [] => run none none
