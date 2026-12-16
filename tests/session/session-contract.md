@@ -1355,7 +1355,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   `OmpRpc/Session.lean:546:private def responseEvents (id command : String) (response : Frame) :`,
   and `OmpRpc/Value.lean:828:inductive ResponseData where`.
   No cut is constructed; the contract is pinned green on the final bytes.
-- **No-record fallback event command (approved P2):** In `foldOutcome`'s no-record
+- **No-record fallback event command:** In `foldOutcome`'s no-record
   fallback the event command now prefers the response frame's command over the engine's
   registered command (`OmpRpc/Session.lean:970` in the correction tree; at base the
   fallback passed the engine's command to `responseEvents`). The path stays explicitly
