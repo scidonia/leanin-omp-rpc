@@ -23,9 +23,32 @@ the same way a `prompt`'s does). The engine's `correlatedResponse` outcome stays
 response path; the driver maps each response onto its submission record in the
 driver-side registry and emits exactly one completion or typed failure event per id.
 A duplicate terminator for an id already finished surfaces as a stale-completion event,
-never a second completion. Uncorrelated frames pass through as an observation. Engine
-yield, settled, and message-streaming outcomes — including each raw `messageDelta`
-event — pass through as typed queued events.
+never a second completion. Success responses are classified against a driver-side bind
+table mirroring the wire decoder's per-command response-data mapping: a success response
+whose decoded data does not bind to the submitted command's declared payload family
+emits a typed `completionRefused` event naming the command and the refusal detail
+instead of `completed`, while responses for commands outside the table pass through and
+`failure` responses keep their `failed` event. Uncorrelated frames pass through as an
+observation. Engine yield, settled, and message-streaming outcomes — including each raw
+`messageDelta` event — pass through as typed queued events.
+
+The decoded payload of a `completed` event is also available as a typed value.
+`Session.completedData?` returns the decoded `ResponseData`, and one
+`Session.completed<Family>?` accessor covers each distinct response-data payload family
+reachable from non-prompt tier-1 commands. Each accessor binds three things: the
+event's submitted command name, the response frame's own command name (which must match
+it), and the response payload constructor. For example, `Session.completedSessionState?`
+yields the `SessionState` of a `get_state` completion and `none` for any other command
+or payload family. Families shared by several commands (`completedEnabled?` for
+`set_slow_mode` and `set_ask_dialog`, `completedCancellation?` for `new_session`,
+`switch_session`, and `cancel_subagent`) bind the declared command set. No-data ack
+commands expose their typed shape through `Session.completedAck?`, which yields
+`some ()` only for a success completion from `steer`, `follow_up`, `abort`, `resume`,
+`abort_bash`, `set_steering_mode`, `set_follow_up_mode`, `set_interrupt_mode`,
+`set_auto_compaction`, `set_auto_retry`, `abort_retry`, `set_thinking_level`,
+`set_session_name`, `steer_subagent`, or `set_label` whose response carries the
+`noData` payload family, and `none` otherwise; `abort_and_prompt` stays outside that
+set under the prompt fence. The raw response frame remains on `SessionEvent.completed`.
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
@@ -147,6 +170,10 @@ inductive SessionEvent where
   /-- One command failed: the correlation id, the command name it was submitted under,
   and the failure detail carried by the response. -/
   | failed (command : String) (id : String) (error : Option String) (code : Option String)
+  /-- A success response whose decoded data does not bind to the submitted command's
+  declared payload family: the correlation id, the submitted command name, and the parse
+  refusal detail. -/
+  | completionRefused (id : String) (command : String) (detail : String)
   /-- A duplicate or late terminator for an id already finished; no second completion is
   emitted. -/
   | staleCompletion (id : String) (command : String) (frame : Frame)
@@ -375,6 +402,266 @@ inductive SessionPump where
 
 namespace Session
 
+/-- The decoded payload of a `SessionEvent.completed` observation, when the event is a
+success response carrying its decoded data. -/
+def completedData? : SessionEvent → Option ResponseData
+  | .completed _ _ (.response _ _ true data _ _) => some data
+  | _ => none
+
+/-- The decoded payload of a completed event whose submitted command name is one of
+`commands` and whose success response frame names the same command. -/
+private def completedPayloadFor? (commands : List String) (event : SessionEvent) :
+    Option ResponseData :=
+  match event with
+  | .completed _ eventCommand (.response _ frameCommand true data _ _) =>
+      if commands.contains eventCommand && frameCommand == eventCommand then
+        some data
+      else
+        none
+  | _ => none
+
+/-- Extract one payload constructor family from a completed event whose command name is
+in `commands`. -/
+private def selectCompleted (commands : List String)
+    (select : ResponseData → Option α) (event : SessionEvent) : Option α :=
+  match completedPayloadFor? commands event with
+  | some data => select data
+  | none => none
+
+/-- The `SessionState` of a `get_state` completion, binding the command name and the
+`sessionState` payload family. -/
+def completedSessionState? (event : SessionEvent) : Option SessionState :=
+  selectCompleted ["get_state"] (fun
+    | .sessionState state => some state
+    | _ => none) event
+
+/-- The `BashResult` of a `bash` completion, binding the command name and the
+`bashResult` payload family. -/
+def completedBashResult? (event : SessionEvent) : Option BashResult :=
+  selectCompleted ["bash"] (fun
+    | .bashResult result => some result
+    | _ => none) event
+
+/-- The `SubagentSnapshot` list of a `get_subagents` completion, binding the command
+name and the `subagents` payload family. -/
+def completedSubagents? (event : SessionEvent) : Option (List SubagentSnapshot) :=
+  selectCompleted ["get_subagents"] (fun
+    | .subagents subagents => some subagents
+    | _ => none) event
+
+/-- The `CancellationResult` of a `new_session`, `switch_session`, or
+`cancel_subagent` completion, binding the command set and the `cancellation` payload
+family. -/
+def completedCancellation? (event : SessionEvent) : Option CancellationResult :=
+  selectCompleted ["new_session", "switch_session", "cancel_subagent"] (fun
+    | .cancellation result => some result
+    | _ => none) event
+
+/-- The `enabled` flag of a `set_slow_mode` or `set_ask_dialog` completion, binding the
+command set and the `enabled` payload family. -/
+def completedEnabled? (event : SessionEvent) : Option Bool :=
+  selectCompleted ["set_slow_mode", "set_ask_dialog"] (fun
+    | .enabled enabled => some enabled
+    | _ => none) event
+
+/-- The `RemoveQueuedMessageResult` of a `remove_queued_message` completion, binding the
+command name and the `removeQueuedMessage` payload family. -/
+def completedRemoveQueuedMessage? (event : SessionEvent) :
+    Option RemoveQueuedMessageResult :=
+  selectCompleted ["remove_queued_message"] (fun
+    | .removeQueuedMessage result => some result
+    | _ => none) event
+
+/-- The `PromoteQueuedMessageResult` of a `promote_queued_message` completion, binding
+the command name and the `promoteQueuedMessage` payload family. -/
+def completedPromoteQueuedMessage? (event : SessionEvent) :
+    Option PromoteQueuedMessageResult :=
+  selectCompleted ["promote_queued_message"] (fun
+    | .promoteQueuedMessage result => some result
+    | _ => none) event
+
+/-- The `AbortAndRestoreQueueResult` of an `abort_and_restore_queue` completion, binding
+the command name and the `abortAndRestoreQueue` payload family. -/
+def completedAbortAndRestoreQueue? (event : SessionEvent) :
+    Option AbortAndRestoreQueueResult :=
+  selectCompleted ["abort_and_restore_queue"] (fun
+    | .abortAndRestoreQueue result => some result
+    | _ => none) event
+
+/-- The aborted flag of an `abort_and_deliver_queue` completion, binding the command
+name and the `abortAndDeliverQueue` payload family. -/
+def completedAbortAndDeliverQueue? (event : SessionEvent) : Option Bool :=
+  selectCompleted ["abort_and_deliver_queue"] (fun
+    | .abortAndDeliverQueue aborted => some aborted
+    | _ => none) event
+
+/-- The dropped count of a `clear_context` completion, binding the command name and the
+`clearContext` payload family. -/
+def completedClearContext? (event : SessionEvent) : Option Float :=
+  selectCompleted ["clear_context"] (fun
+    | .clearContext droppedCount => some droppedCount
+    | _ => none) event
+
+/-- The `OpenSessionResult` of an `open_session` completion, binding the command name
+and the `openSession` payload family. -/
+def completedOpenSession? (event : SessionEvent) : Option OpenSessionResult :=
+  selectCompleted ["open_session"] (fun
+    | .openSession result => some result
+    | _ => none) event
+
+/-- The `FastModeResult` of a `set_fast_mode` completion, binding the command name and
+the `fastMode` payload family. -/
+def completedFastMode? (event : SessionEvent) : Option FastModeResult :=
+  selectCompleted ["set_fast_mode"] (fun
+    | .fastMode result => some result
+    | _ => none) event
+
+/-- The optional `ThinkingLevelCycleResult` of a `cycle_thinking_level` completion,
+binding the command name and the `thinkingLevelCycle` payload family. -/
+def completedThinkingLevelCycle? (event : SessionEvent) :
+    Option (Option ThinkingLevelCycleResult) :=
+  selectCompleted ["cycle_thinking_level"] (fun
+    | .thinkingLevelCycle result => some result
+    | _ => none) event
+
+/-- The available thinking levels of a `get_available_thinking_levels` completion,
+binding the command name and the `availableThinkingLevels` payload family. -/
+def completedAvailableThinkingLevels? (event : SessionEvent) :
+    Option (List ThinkingLevel) :=
+  selectCompleted ["get_available_thinking_levels"] (fun
+    | .availableThinkingLevels levels => some levels
+    | _ => none) event
+
+/-- The `CacheWarmingMode` of a `set_cache_warming` completion, binding the command
+name and the `cacheWarmingMode` payload family. -/
+def completedCacheWarmingMode? (event : SessionEvent) : Option CacheWarmingMode :=
+  selectCompleted ["set_cache_warming"] (fun
+    | .cacheWarmingMode mode => some mode
+    | _ => none) event
+
+/-- The held and unknown lease ids of a `get_session_lease` completion, binding the
+command name and the `sessionLease` payload family. -/
+def completedSessionLease? (event : SessionEvent) :
+    Option (List String × List String) :=
+  selectCompleted ["get_session_lease"] (fun
+    | .sessionLease held unknown => some (held, unknown)
+    | _ => none) event
+
+/-- The `GoalResult` of a `goal` completion, binding the command name and the `goal`
+payload family. -/
+def completedGoal? (event : SessionEvent) : Option GoalResult :=
+  selectCompleted ["goal"] (fun
+    | .goal result => some result
+    | _ => none) event
+
+/-- The todo phases of a `set_todos` completion, binding the command name and the `todos`
+payload family. -/
+def completedTodos? (event : SessionEvent) : Option (List TodoPhase) :=
+  selectCompleted ["set_todos"] (fun
+    | .todos phases => some phases
+    | _ => none) event
+
+/-- The event filter and message-update filter of a `set_event_filter` completion,
+binding the command name and the `eventFilter` payload family. -/
+def completedEventFilter? (event : SessionEvent) :
+    Option (Option (List String) × Option MessageUpdates) :=
+  selectCompleted ["set_event_filter"] (fun
+    | .eventFilter events messageUpdates => some (events, messageUpdates)
+    | _ => none) event
+
+/-- The hosted tool names of a `set_host_tools` completion, binding the command name and
+the `hostTools` payload family. -/
+def completedHostTools? (event : SessionEvent) : Option (List String) :=
+  selectCompleted ["set_host_tools"] (fun
+    | .hostTools toolNames => some toolNames
+    | _ => none) event
+
+/-- The hosted URI schemes of a `set_host_uri_schemes` completion, binding the command
+name and the `uriSchemes` payload family. -/
+def completedUriSchemes? (event : SessionEvent) : Option (List String) :=
+  selectCompleted ["set_host_uri_schemes"] (fun
+    | .uriSchemes schemes => some schemes
+    | _ => none) event
+
+/-- The subscription level of a `set_subagent_subscription` completion, binding the
+command name and the `subagentSubscription` payload family. -/
+def completedSubagentSubscription? (event : SessionEvent) :
+    Option SubagentSubscriptionLevel :=
+  selectCompleted ["set_subagent_subscription"] (fun
+    | .subagentSubscription level => some level
+    | _ => none) event
+
+/-- The selected `ModelInfo` of a `set_model` completion, binding the command name and
+the `model` payload family. -/
+def completedModel? (event : SessionEvent) : Option ModelInfo :=
+  selectCompleted ["set_model"] (fun
+    | .model result => some result
+    | _ => none) event
+
+/-- The optional `ModelCycleResult` of a `cycle_model` completion, binding the command
+name and the `modelCycle` payload family. -/
+def completedModelCycle? (event : SessionEvent) :
+    Option (Option ModelCycleResult) :=
+  selectCompleted ["cycle_model"] (fun
+    | .modelCycle result => some result
+    | _ => none) event
+
+/-- The available models of a `get_available_models` completion, binding the command name
+and the `models` payload family. -/
+def completedModels? (event : SessionEvent) : Option (List ModelInfo) :=
+  selectCompleted ["get_available_models"] (fun
+    | .models models => some models
+    | _ => none) event
+
+/-- The `ModelPickerResult` of a `get_model_picker` completion, binding the command name
+and the `modelPicker` payload family. -/
+def completedModelPicker? (event : SessionEvent) : Option ModelPickerResult :=
+  selectCompleted ["get_model_picker"] (fun
+    | .modelPicker result => some result
+    | _ => none) event
+
+/-- The available slash commands of a `get_available_commands` completion, binding the
+command name and the `slashCommands` payload family. -/
+def completedSlashCommands? (event : SessionEvent) :
+    Option (List AvailableSlashCommand) :=
+  selectCompleted ["get_available_commands"] (fun
+    | .slashCommands commands => some commands
+    | _ => none) event
+
+/-- The `SessionStats` of a `get_session_stats` completion, binding the command name and
+the `sessionStats` payload family. -/
+def completedSessionStats? (event : SessionEvent) : Option SessionStats :=
+  selectCompleted ["get_session_stats"] (fun
+    | .sessionStats stats => some stats
+    | _ => none) event
+
+/-- The messages of a `get_messages` completion, binding the command name and the
+`getMessages` payload family. -/
+def completedMessages? (event : SessionEvent) : Option (List AgentMessage) :=
+  selectCompleted ["get_messages"] (fun
+    | .getMessages messages => some messages
+    | _ => none) event
+
+/-- The `MessagesPage` of a `get_messages_page` completion, binding the command name and
+the `messagesPage` payload family. -/
+def completedMessagesPage? (event : SessionEvent) : Option MessagesPage :=
+  selectCompleted ["get_messages_page"] (fun
+    | .messagesPage page => some page
+    | _ => none) event
+
+/-- The data-less ack of a no-data command completion, binding the event's command name
+to the ack command set, the response frame's command name to it, and the payload family
+to `noData`. `abort_and_prompt` stays outside the set under the prompt fence. -/
+def completedAck? (event : SessionEvent) : Option Unit :=
+  selectCompleted
+    ["steer", "follow_up", "abort", "resume", "abort_bash", "set_steering_mode",
+     "set_follow_up_mode", "set_interrupt_mode", "set_auto_compaction",
+     "set_auto_retry", "abort_retry", "set_thinking_level", "set_session_name",
+     "steer_subagent", "set_label"]
+    (fun
+      | .noData => some ()
+      | _ => none) event
+
 /-- Render one caller-facing request to its command name and public frame under `id`. -/
 private def renderCommand (id : String) : SessionRequest → String × Frame
   | .prompt params => ("prompt", .prompt (some id) params)
@@ -536,17 +823,119 @@ private def markFinished (id : String) (entries : List (String × SubmissionReco
   entries.map fun entry =>
     if entry.1 == id then (entry.1, { entry.2 with status := .finished }) else entry
 
+/-- The command name carried by a response frame, when the frame is a response. -/
+private def responseFrameCommand? : Frame → Option String
+  | .response _ command _ _ _ _ => some command
+  | _ => none
+
 /-- The correlation id carried by a correlated terminator frame, when present. -/
 private def terminatorId? : Frame → Option String
   | .response (some id) _ _ _ _ _ => some id
   | .prompt_result (some id) _ _ _ _ => some id
   | _ => none
 
+/-- Constructor identity of a decoded response-data payload, used to bind a success
+response's data to the family its submitted command declares. -/
+private def responseDataFamily : ResponseData → String
+  | .noData => "noData"
+  | .raw _ => "raw"
+  | .negotiateProtocol _ => "negotiateProtocol"
+  | .promptAck _ => "promptAck"
+  | .removeQueuedMessage _ => "removeQueuedMessage"
+  | .promoteQueuedMessage _ => "promoteQueuedMessage"
+  | .abortAndDeliverQueue _ => "abortAndDeliverQueue"
+  | .abortAndRestoreQueue _ => "abortAndRestoreQueue"
+  | .cancellation _ => "cancellation"
+  | .clearContext _ => "clearContext"
+  | .openSession _ => "openSession"
+  | .sessionState _ => "sessionState"
+  | .fastMode _ => "fastMode"
+  | .enabled _ => "enabled"
+  | .thinkingLevelCycle _ => "thinkingLevelCycle"
+  | .availableThinkingLevels _ => "availableThinkingLevels"
+  | .cacheWarmingMode _ => "cacheWarmingMode"
+  | .sessionLease _ _ => "sessionLease"
+  | .goal _ => "goal"
+  | .todos _ => "todos"
+  | .eventFilter _ _ => "eventFilter"
+  | .hostTools _ => "hostTools"
+  | .uriSchemes _ => "uriSchemes"
+  | .subagentSubscription _ => "subagentSubscription"
+  | .model _ => "model"
+  | .modelCycle _ => "modelCycle"
+  | .models _ => "models"
+  | .modelPicker _ => "modelPicker"
+  | .slashCommands _ => "slashCommands"
+  | .sessionStats _ => "sessionStats"
+  | .bashResult _ => "bashResult"
+  | .subagents _ => "subagents"
+  | .getMessages _ => "getMessages"
+  | .messagesPage _ => "messagesPage"
+
+/-- Declared response-data constructor family for a submitted command name, mirroring
+`decodeResponseData` in `OmpRpc.Wire`. `none` marks commands outside the bind table and
+the prompt command family, whose response handling is unchanged. -/
+private def declaredResponseDataFamily? : String → Option String
+  | "negotiate_protocol" => some "negotiateProtocol"
+  | "remove_queued_message" => some "removeQueuedMessage"
+  | "promote_queued_message" => some "promoteQueuedMessage"
+  | "abort_and_restore_queue" => some "abortAndRestoreQueue"
+  | "abort_and_deliver_queue" => some "abortAndDeliverQueue"
+  | "bash" => some "bashResult"
+  | "get_state" => some "sessionState"
+  | "set_fast_mode" => some "fastMode"
+  | "set_slow_mode" => some "enabled"
+  | "set_cache_warming" => some "cacheWarmingMode"
+  | "cycle_thinking_level" => some "thinkingLevelCycle"
+  | "get_available_thinking_levels" => some "availableThinkingLevels"
+  | "set_ask_dialog" => some "enabled"
+  | "new_session" | "switch_session" | "cancel_subagent" => some "cancellation"
+  | "open_session" => some "openSession"
+  | "clear_context" => some "clearContext"
+  | "get_session_lease" => some "sessionLease"
+  | "get_subagents" => some "subagents"
+  | "goal" => some "goal"
+  | "set_todos" => some "todos"
+  | "set_event_filter" => some "eventFilter"
+  | "set_host_tools" => some "hostTools"
+  | "set_host_uri_schemes" => some "uriSchemes"
+  | "set_subagent_subscription" => some "subagentSubscription"
+  | "set_model" => some "model"
+  | "cycle_model" => some "modelCycle"
+  | "get_available_models" => some "models"
+  | "get_model_picker" => some "modelPicker"
+  | "get_available_commands" => some "slashCommands"
+  | "get_session_stats" => some "sessionStats"
+  | "get_messages" => some "getMessages"
+  | "get_messages_page" => some "messagesPage"
+  -- No-data commands (`steer`, `follow_up`, `abort`, `resume`, `abort_bash`, the
+  -- `set_*` ack family, and the other commands whose success response declares no
+  -- `data` member), prompt commands, and commands outside the table declare no payload
+  -- to bind; their success responses keep their existing completion passthrough.
+  | _ => none
+
+/-- Check that a success response's decoded data binds to the family declared by the
+submitted command name. Commands outside the table accept any decoded data. -/
+private def bindResponseData (command : String) (data : ResponseData) :
+    Except String Unit :=
+  match declaredResponseDataFamily? command with
+  | none => .ok ()
+  | some expected =>
+      let actual := responseDataFamily data
+      if actual == expected then
+        .ok ()
+      else
+        .error s!"response data for command '{command}' does not bind to its declared \
+          payload family: expected {expected}, got {actual}"
+
 /-- Completion or typed-failure event(s) for a response frame under its command name. -/
 private def responseEvents (id command : String) (response : Frame) :
     List SessionEvent :=
   match response with
-  | .response _ _ true _ _ _ => [.completed id command response]
+  | .response _ _ true data _ _ =>
+      match bindResponseData command data with
+      | .ok () => [.completed id command response]
+      | .error detail => [.completionRefused id command detail]
   | .response _ _ false _ error code => [.failed command id error code]
   | _ => [.completed id command response]
 
@@ -578,6 +967,7 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
           | .finished =>
               (state, [.staleCompletion id record.command response])
       | none =>
+          let command := (responseFrameCommand? response).getD command
           (state, responseEvents id command response)
   | .promptCompleted id completion =>
       (state, [.promptCompleted id completion])
