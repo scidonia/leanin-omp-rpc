@@ -97,13 +97,19 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P23 | Typed envelope observer for tier-3 events | P21 |
 | P24 | Driver wait combinators | P22 |
 
-The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer is the
-highest-value gap — every non-prompt command's response currently arrives as a raw
-`Frame` inside `SessionEvent.completed`, and the application's first ten lines are manual
-frame parsing against it. Wave two is P22 and P23 together (disjoint after P21's typed
-response vocabulary exists: attach/resume touches the driver state lifecycle, the
-envelope observer touches the uncorrelated-frame path), with P24's wait combinators
-riding P22's pump work — the predicate-await shape falls out of the same surface.
+The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer was the
+highest-value gap — every non-prompt command's response arrived as a raw `Frame` inside
+`SessionEvent.completed`, with the application's first ten lines parsing it by hand. P21
+gives every non-prompt tier-1 command's completion typed accessors over that event:
+`completedData?` returns the decoded `ResponseData`, each per-family accessor binds the
+submitted command name, the response frame's own command name, and the declared payload
+family, and `completedAck?` covers the no-data acknowledgement commands, with the raw
+frame retained. A success response whose decoded data does not bind to its declared
+payload family surfaces as a typed `completionRefused` event naming the command and the
+refusal detail. Wave two is P22 and P23 together (disjoint after P21's typed response
+vocabulary exists: attach/resume touches the driver state lifecycle, the envelope
+observer touches the uncorrelated-frame path), with P24's wait combinators riding P22's
+pump work — the predicate-await shape falls out of the same surface.
 
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
