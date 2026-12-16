@@ -90,6 +90,7 @@ private def outcomeStr : EngineOutcome → String
       s!"messageMismatch({reprStr messageId},{encodeFrame (.message_end (.assistant assembled) messageId)})"
   | .messageDelta messageId event =>
       s!"messageDelta({reprStr messageId},{assistantEventStr event})"
+  | .tier3Event _ _ => "tier3Event"
 
 private def outcomesStr (outcomes : List EngineOutcome) : String :=
   outcomes.foldl (fun acc o => acc ++ outcomeStr o ++ "; ") ""
@@ -481,6 +482,87 @@ private def runE4 : IO Nat := do
       expectedToolAcc.assemble? none != none)
     s!"assembly={assembledStr (toolStep.state.messageAssembly.assemble? none)}"
   pure failures
+
+private def rawTypeMember? (raw : Lean.Json) : Option Lean.Json :=
+  match raw with
+  | .obj o => o.get? "type"
+  | _ => none
+
+private def checkTier3Kind (failures : Nat) (label fixture wireName : String)
+    (kind : Tier3EventKind) : IO Nat := do
+  let frame ← loadFrame fixture
+  match frame with
+  | .unknown_frame raw =>
+      let failures ← check failures
+        s!"{label} fixture decodes to unknown_frame with type member {wireName}"
+        (rawTypeMember? raw == some (.str wireName))
+        s!"raw={Lean.Json.compress raw}"
+      let r ← stepOkOr failures s!"{label} step ok" EngineState.new frame
+      let failures := r.1
+      let step := r.2
+      let failures ← expectOutcomes failures
+        s!"{label} emits exactly one tier3Event naming {wireName} with the decoded raw payload"
+        step [.tier3Event kind raw]
+      check failures
+        s!"{label} emits no replies and leaves the state unchanged"
+        (step.replies == [] && step.state == EngineState.new)
+        s!"replies={reprStr (step.replies.map encodeFrame)} state={stateStrE3 step.state}"
+  | other =>
+      check failures s!"{label} fixture decodes to unknown_frame" false
+        s!"decoded={encodeFrame other}"
+
+private def checkUnknownKindFixture (failures : Nat) : IO Nat := do
+  let unknownFrame ← loadFrame "event_unknown_kind.jsonl"
+  match unknownFrame with
+  | .unknown_frame raw =>
+      let failures ← check failures
+        "EN28 unknown-kind fixture decodes to unknown_frame with type quantum_sync"
+        (rawTypeMember? raw == some (.str "quantum_sync"))
+        s!"raw={Lean.Json.compress raw}"
+      let r ← stepOkOr failures "EN28 unknown-kind step ok" EngineState.new unknownFrame
+      let failures := r.1
+      let step := r.2
+      let failures ← expectOutcomes failures
+        "EN28 unknown kind emits no outcome" step []
+      check failures
+        "EN28 unknown kind emits no replies and leaves the state unchanged"
+        (step.replies == [] && step.state == EngineState.new)
+        s!"replies={reprStr (step.replies.map encodeFrame)} state={stateStrE3 step.state}"
+  | other =>
+      check failures "EN28 unknown-kind fixture decodes to unknown_frame" false
+        s!"decoded={encodeFrame other}"
+
+private def checkUnknownNonObject (failures : Nat) : IO Nat := do
+  let nonObject := Frame.unknown_frame (.str "hello")
+  let r ← stepOkOr failures "EN28 non-object unknown frame step ok" EngineState.new nonObject
+  let failures := r.1
+  let step := r.2
+  let failures ← expectOutcomes failures
+    "EN28 non-object unknown frame emits no outcome" step []
+  check failures
+    "EN28 non-object unknown frame emits no replies and leaves the state unchanged"
+    (step.replies == [] && step.state == EngineState.new)
+    s!"replies={reprStr (step.replies.map encodeFrame)} state={stateStrE3 step.state}"
+
+private def runE6 : IO Nat := do
+  -- EN21-EN27: each named tier-3 kind surfaces through the typed envelope.
+  let f1 ← checkTier3Kind 0 "EN21" "event_model_changed.jsonl"
+    "model_changed" .modelChanged
+  let f2 ← checkTier3Kind f1 "EN22" "event_thinking_level_changed.jsonl"
+    "thinking_level_changed" .thinkingLevelChanged
+  let f3 ← checkTier3Kind f2 "EN23" "event_retry_fallback_applied.jsonl"
+    "retry_fallback_applied" .retryFallbackApplied
+  let f4 ← checkTier3Kind f3 "EN24" "event_retry_fallback_succeeded.jsonl"
+    "retry_fallback_succeeded" .retryFallbackSucceeded
+  let f5 ← checkTier3Kind f4 "EN25" "event_auto_retry_start.jsonl"
+    "auto_retry_start" .autoRetryStart
+  let f6 ← checkTier3Kind f5 "EN26" "event_auto_retry_end.jsonl"
+    "auto_retry_end" .autoRetryEnd
+  let f7 ← checkTier3Kind f6 "EN27" "event_extension_ui_request.jsonl"
+    "extension_ui_request" .extensionUiRequest
+  -- EN28: unknown kinds keep the no-outcome envelope.
+  let f8 ← checkUnknownKindFixture f7
+  checkUnknownNonObject f8
 
 private def runE3 : IO Nat := do
   let mut failures := 0
@@ -1075,6 +1157,8 @@ private def run : IO UInt32 := do
   failures := failures + e3Failures
   let e4Failures ← runE4
   failures := failures + e4Failures
+  let e6Failures ← runE6
+  failures := failures + e6Failures
 
   if failures == 0 then
     IO.println "engine checks: all passed"

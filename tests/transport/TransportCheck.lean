@@ -199,6 +199,7 @@ private def eventStr : SessionEvent → String
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
   | .messageDelta messageId event =>
       s!"messageDelta({reprStr messageId},{assistantEventStr event})"
+  | .tier3Event _ _ => "tier3Event"
 
 private def eventsStr (events : List SessionEvent) : String :=
   "[" ++ String.intercalate ", " (events.map eventStr) ++ "]"

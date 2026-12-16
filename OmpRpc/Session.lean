@@ -30,7 +30,9 @@ emits a typed `completionRefused` event naming the command and the refusal detai
 instead of `completed`, while responses for commands outside the table pass through and
 `failure` responses keep their `failed` event. Uncorrelated frames pass through as an
 observation. Engine yield, settled, and message-streaming outcomes — including each raw
-`messageDelta` event — pass through as typed queued events.
+`messageDelta` event — pass through as typed queued events. Engine tier-3 envelope
+outcomes pass through as `tier3Event` events carrying the event kind and the raw frame
+JSON unchanged.
 
 The decoded payload of a `completed` event is also available as a typed value.
 `Session.completedData?` returns the decoded `ResponseData`, and one
@@ -194,6 +196,10 @@ inductive SessionEvent where
   | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
   /-- A streamed message update's raw typed event keyed by optional `messageId`. -/
   | messageDelta (messageId : Option String) (event : AssistantMessageEvent)
+  /-- A tier-3 protocol event passed through from the engine: the typed event kind and
+  the raw frame JSON exactly as `Frame.unknown_frame` carries it, the whole frame object
+  including its `type` member, lossless. -/
+  | tier3Event (kind : Tier3EventKind) (payload : Lean.Json)
   deriving BEq, Inhabited
 
 /-- A typed refusal from the session driver surface. -/
@@ -1006,6 +1012,8 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
       (state, [.messageMismatch messageId assembled])
   | .messageDelta messageId event =>
       (state, [.messageDelta messageId event])
+  | .tier3Event kind payload =>
+      (state, [.tier3Event kind payload])
 
 /-- Feed one decoded incoming frame through the engine and append the resulting typed
 events to the state's observation queue, returning this step's events, engine replies,
@@ -1014,8 +1022,8 @@ and next state.
 A per-command response correlates to its submission record and emits exactly one
 completion or typed failure event; a duplicate terminator for a finished id surfaces as
 a stale-completion event; an uncorrelated frame passes through as an observation; yield,
-settled, and message outcomes pass through as typed events. An engine refusal surfaces
-as `SessionError.engineFailed`. -/
+settled, message, and tier-3 envelope outcomes pass through as typed events. An engine
+refusal surfaces as `SessionError.engineFailed`. -/
 def step (state : SessionDriverState) (frame : Frame) :
     Except SessionError SessionStep :=
   match Engine.step state.engine frame with
