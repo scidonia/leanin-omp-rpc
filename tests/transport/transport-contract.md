@@ -9,19 +9,20 @@ and TX4 reads the real parent environment; TX5–TX8 and TX10–TX13 drive
 executable and its four hand-written fixtures under `tests/transport/fixtures/`;
 TX14–TX15 drive `.custom` spawn plans through the scripted `fake_wrapper` fixture
 (which records the exact argv and environment it received and execs the fake child) via
-`runSession` and `makeHooks`, and TX16 drives a `.custom` missing-program spawn failure
-through `runSession`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
+`runSession` and `makeHooks`, TX16 drives a `.custom` missing-program spawn failure
+through `runSession`, and TX17 drives `Session.attach` over plan-built hooks from a
+`.custom` plan through `fake_wrapper`, pinning the attach composition; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
 with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
 (`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
 SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
 the stream hooks with the hand-written fixture transcripts (and an inline oversize
 transcript). TX3 is retired with the hand-rolled JSONL
-line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX16 ids
+line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, fake child, and fake wrapper, resolves `omp`, and exits nonzero on any
 mismatch or named setup failure; when `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
-mode — TX1–TX2, TX4–TX16, and SX1–SX4 run, TX9 not run (the skip is stated, never
+mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
@@ -805,6 +806,102 @@ states its actor, boundary, given, when, and observable outcome.
 - **Why:** pins the `.custom` route to the typed `SessionError.spawnFailed` family,
   carrying a diagnostic detail that binds the failure route and the missing program,
   without an outer exception.
+
+## Attach-composition decision record (TX17)
+
+The TX17 scenario covers the composition of the P22 attach machine
+(`OmpRpc/Session.lean:1559`, unchanged) with transport hooks built from a `.custom`
+spawn plan via `makeHooks`, driven in a LeanIn executor against `fake_child` behind the
+scripted `fake_wrapper`. Fields shared by TX17; the scenario's own section states its
+actor, boundary, given, when, and observable outcome.
+
+### Shared fields (TX17)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `e7ccd6769a71641817892bd3785c44ddcde18a3b`: `grep -rn attach tests/transport` finds
+  nothing at base, `fake_attach` occurs nowhere, and the composition's new pieces
+  (`SpawnPlan`, `.custom`, `makeHooks` over a plan, `fixtures/fake_attach.jsonl`) do not
+  resolve at base — the check source fails to compile at base with
+  `Unknown identifier 'SpawnPlan'` at the TX17 plan construction (absence, not a valid
+  red). Detector-validity control on the same completion/preservation assertion
+  mechanisms in the isolated reconstruction: `Session.attach` driven over scripted hooks
+  (the `tests/session` AX idiom: a synchronous `HookInterface` serving ready, negotiate,
+  and open_session frames against a rehydrated in-flight-steer state) completes the bind
+  and satisfies the same event, parsed-session-id, registry, pending-table, nextId,
+  negotiated/stretch, parse-error, and untorn-down assertions. Equivalent-exposure
+  check: `Session.attach` exists at base (`OmpRpc/Session.lean:1559`) and is pinned over
+  scripted hooks by the `tests/session` AX corpus (`attachM` at
+  `tests/session/SessionCheck.lean:901` drives `Session.attach.run` at `:904`, with
+  SS44/SS45 asserting the attach path) — the attach outcome family exists, but no
+  scenario composes it with transport hooks, and no plan-built hooks exist at base. The
+  composition is genuinely absent. No cut is constructed; the contract runs green on the
+  final bytes.
+- **Mock shape:** the scripted `fake_wrapper` fixture exec'ing `fake_child`, which serves
+  the new hand-written `tests/transport/fixtures/fake_attach.jsonl` (three lines: ready
+  frame; negotiate response id `"2"`; open_session response id `"3"` reporting
+  `sess-attach-1`); no model, network, or live binary. The wrapper records its argv and
+  environment under a temporary-directory prefix via `OMP_RPC_TXCHECK_RECORD`.
+- **Relational assertions:** exact list equality on `attached.events` against the decoded
+  fixture-frame completions (negotiate id `"2"`, open_session id `"3"`); the bind
+  completion's parsed payload is read through `Session.completedOpenSession?` and its
+  `sessionId` compared to `some "sess-attach-1"` (the attach-verification relation, not a
+  token search); exact `BEq` equality on `submissions`, `pendingCommands`,
+  `pendingPrompts`, `nextId`, and `parseErrors`; boolean bindings on `negotiated`,
+  `stretchOpen`, and `tornDown`; exact list equality on the wrapper's recorded argv
+  against the planned argv (program position included) and per-key last-wins lookups on
+  the recorded environment. An outer `IO` exception or outer `IO` error is recorded as an
+  assertion failure.
+- **Repository paths:** subject `OmpRpc/Session.lean` (unchanged) and
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
+  `tests/transport/TransportCheck.lean` (TX17, plus the generalised `captureRaiseError`
+  helper with its callers updated); fixture
+  `tests/transport/fixtures/fake_attach.jsonl`; scenario record
+  `tests/transport/transport-contract.md`; runner `tests/transport/run.sh` unchanged
+  (the `fake_wrapper` path is already passed).
+- **Focused command (runs TX1–TX2 and TX4–TX17 plus SX1–SX4 in one suite):**
+  `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the worktree root; exits
+  nonzero on any mismatch or named setup failure.
+
+### TX17 — attach composition over a .custom plan
+
+- **Actor:** a check caller building the hook record with `makeHooks push (.custom
+  plannedArgv delta)` and driving the public `Session.attach` over those hooks in a LeanIn
+  executor.
+- **Boundary:** the composition of the P22 attach machine (`OmpRpc/Session.lean:1559`,
+  unchanged) with the transport's plan-built `HookInterface`; the returned
+  `Except SessionError SessionDriverState`, the terminate outcome, and the wrapper's
+  recorded `/proc/self/cmdline` and `/proc/self/environ` are the observables.
+- **Given:** a temporary record prefix; requested session id `sess-attach-1`; planned
+  argv `[<fake_wrapper>, <fake_child>, "--mode", "rpc",
+  <fixtures/fake_attach.jsonl>]`; delta `[("OMP_RPC_TXCHECK_RECORD", <prefix>),
+  ("OMP_RPC_TXCHECK_TX17", "first"), ("OMP_RPC_TXCHECK_TX17", "final")]`; a rehydrated
+  driver state built through `Session.submit` and the `Session.snapshot`/`Session.restore`
+  round-trip holding one in-flight steer under id `"1"` — `pendingCommands
+  [("1", "steer")]`, `nextId 2`, unnegotiated, `submissions [("1", steer, .awaiting)]`
+  (pinned as rehydration preconditions); fresh hooks built with
+  `runWithFreshHooks (.custom plannedArgv delta)` and `makeHooks`, whose program drives
+  `Session.attach.run` for `sess-attach-1` and then `hooks.terminateFn`; fixture
+  `fake_attach.jsonl` (ready, negotiate response id `"2"`, open_session response id
+  `"3"` reporting `sess-attach-1`).
+- **When:** `Session.attach` is driven for `sess-attach-1` over the plan-built hooks in
+  the LeanIn executor; the wrapper records its argv and environment and execs the fake
+  child serving the fixture; the program terminates the child on the way out.
+- **Then:** the composition returns without an outer `IO` exception or `IO` error; the
+  terminate outcome is `.ok ()`; `Session.attach` returns `.ok attached` with:
+  `attached.events` exactly `[.completed "2" "negotiate_protocol" <decoded negotiate
+  response>, .completed "3" "open_session" <decoded open_session response>]`; the bind
+  completion's parsed `sessionId` is `some "sess-attach-1"`; `attached.submissions`
+  exactly `[("1", { command := "steer", status := .awaiting }), ("3", { command :=
+  "open_session", status := .finished })]`; `attached.engine.pendingCommands` exactly
+  `[("1", "steer")]`; `attached.engine.pendingPrompts` empty; `negotiated && !stretchOpen`;
+  `attached.engine.nextId == 4`; `attached.parseErrors == []`; `!attached.tornDown`; the
+  wrapper's recorded argv equals `plannedArgv` exactly (program position included); and
+  the recorded environment observes `OMP_RPC_TXCHECK_RECORD` as the temporary record
+  prefix and `OMP_RPC_TXCHECK_TX17` as `"final"` (last wins).
+- **Why:** pins the composition of the unchanged `Session.attach` machine with transport
+  hooks built from a `.custom` plan — the rehydrated in-flight steer survives, the bind
+  completes against the wrapper-served fake child with the requested session id verified
+  from the parsed completion payload, and the child is terminated cleanly.
 
 ## Scripted stream decision record (SX1)
 

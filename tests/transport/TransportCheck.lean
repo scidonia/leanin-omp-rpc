@@ -12,9 +12,11 @@ armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teard
 write failure through `runSession` with the fake child's `--close-stdin` flag, TX14 and
 TX15 drive `.custom` spawn plans through the `fake_wrapper` fixture (which records the exact
 argv and environment it received and execs the fake child) via `runSession` and `makeHooks`,
-TX16 drives a `.custom` missing-program spawn failure through `runSession`, TX9 spawns the real `omp` binary on PATH
+TX16 drives a `.custom` missing-program spawn failure through `runSession`, TX17 drives `Session.attach`
+over hooks built by `makeHooks` from a `.custom` plan through the `fake_wrapper` and a fixture serving the
+ready, negotiate response, and open_session response frames, TX9 spawns the real `omp` binary on PATH
 without a prompt frame (with `--skip-live` as the third argument the check runs
-TX1–TX2, TX4–TX16, and SX1–SX4 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
+TX1–TX2, TX4–TX17, and SX1–SX4 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
 line), and TX4 reads `/proc/self/environ`. SX1 drives the public scripted stream hooks
 `makeStreamHooks` directly over the fixture line bytes and inline transcripts (no child,
 no clock, no network, no model), and SX2–SX4 drive the session machines over those hooks
@@ -245,10 +247,10 @@ private def checkUnitError (label expected : String) (actual : Except String Uni
         ok := e == expected
         detail := s!"actual=error({reprStr e}) expected=error({reprStr expected})" }
 
-/-- Capture an async computation's `IO.Error`-channel failure as a value, so a throw from a
-hook is returned as a typed result instead of aborting the sequence. -/
-private def captureEAsyncError {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
-    LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
+/-- Capture an async computation's raise channel as a value, so a raise is returned as a
+typed result instead of aborting the sequence. -/
+private def captureRaiseError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 /-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
@@ -373,7 +375,7 @@ private def hookSequence (hooks : HookInterface) :
   let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
   let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
   let writeLate ← hookEAsync (hooks.writeFn (utf8 "late\n"))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -480,7 +482,7 @@ private def teardownCycle (hooks : HookInterface) :
   let _ ← hookEAsync hooks.closeStdinFn
   let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
   let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -623,7 +625,7 @@ private def tailSequence (hooks : HookInterface) :
   let _ ← hookEAsync hooks.closeStdinFn
   let readTail ← hookEAsync (hooks.readLineFn (some 5000))
   let readEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -929,6 +931,166 @@ private def runTX16 : IO Nat := do
             [ checkBool "runSession returns typed spawnFailed" false
                 s!"got {resultStr other}" ]
   report "TX16" assertions
+
+private def submissionsStr (entries : List (String × SubmissionRecord)) : String :=
+  entries.foldl (fun acc (id, record) =>
+    let status :=
+      match record.status with
+      | .awaiting => "awaiting"
+      | .finished => "finished"
+    acc ++ s!"({id},{record.command},{status}) ") "(empty)"
+
+private def promptTableStr (entries : List (String × PromptProgress)) : String :=
+  entries.foldl (fun acc (id, progress) =>
+    let label :=
+      match progress with
+      | .awaitingResult => "awaitingResult"
+      | .completed => "completed"
+    acc ++ s!"({id},{label}) ") "(empty)"
+
+/-- The attach machine over the plan-built hooks. -/
+async def attachSession (ops : HookInterface) (sessionId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  let attached : SessionDriverState := await (Session.attach.run ops sessionId state)
+  return attached
+
+/-- Drive `Session.attach` over the plan-built hooks and terminate the child on the way
+out, capturing both the typed attach result and the terminate outcome. -/
+private def attachProgram (sessionId : String) (state : SessionDriverState)
+    (hooks : HookInterface) :
+    LeanIn.Task.EAsync IO.Error
+      (Except SessionError SessionDriverState × Except IO.Error Unit) := do
+  let attached ← captureRaiseError (attachSession hooks sessionId state)
+  let terminated ← captureRaiseError (hookEAsync hooks.terminateFn)
+  pure (attached, terminated)
+
+/-- Build a rehydrated driver state holding one in-flight steer under id "1" by submitting
+through the public core and round-tripping it through `Session.snapshot`/`Session.restore`. -/
+private def rehydratedSteerState : Except String SessionDriverState :=
+  let steerParams : SteerParams := { message := "go", images := none }
+  match Session.submit SessionDriverState.new (.steer steerParams) with
+  | .error err => .error s!"steer submit refused: {reprStr err}"
+  | .ok (_, state) => Session.restore (Session.snapshot state)
+
+private def runTX17 (fakeChild fakeWrapper : String) : IO Nat := do
+  IO.FS.withTempDir fun dir => do
+    let recordBase := s!"{dir.toString}/tx17"
+    let requestedSessionId : String := "sess-attach-1"
+    let plannedArgv : List String :=
+      [ fakeWrapper, fakeChild, "--mode", "rpc", fixturePath "fake_attach.jsonl" ]
+    let delta : List (String × String) :=
+      [ ("OMP_RPC_TXCHECK_RECORD", recordBase),
+        ("OMP_RPC_TXCHECK_TX17", "first"),
+        ("OMP_RPC_TXCHECK_TX17", "final") ]
+    let plan : SpawnPlan := .custom plannedArgv delta
+    let lines ← readFixtureLines "fake_attach.jsonl"
+    match lines with
+    | [readyLine, negotiateLine, openLine] =>
+        match rehydratedSteerState with
+        | .error err =>
+            report "TX17" [checkBool "rehydrated steer state builds" false err]
+        | .ok rehydrated =>
+            let _readyFrame ← decodeFixtureFrame "fake_attach ready frame" readyLine
+            let negotiateFrame ←
+              decodeFixtureFrame "fake_attach negotiate response" negotiateLine
+            let openFrame ←
+              decodeFixtureFrame "fake_attach open_session response" openLine
+            let rehydrationAssertions : List Assertion :=
+              [ checkEq "rehydrated state keeps the in-flight steer pending under id 1"
+                  rehydrated.engine.pendingCommands [("1", "steer")]
+                  (fun entries => reprStr entries),
+                checkEq "rehydrated state advances nextId to 2"
+                  rehydrated.engine.nextId 2 toString,
+                checkBool "rehydrated state starts unnegotiated with the steer awaiting"
+                  (!rehydrated.engine.negotiated &&
+                    rehydrated.submissions ==
+                      [("1", { command := "steer", status := .awaiting })])
+                  s!"negotiated={rehydrated.engine.negotiated} submissions={submissionsStr rehydrated.submissions}" ]
+            let outcome : Except String
+                (Except IO.Error
+                  (Except SessionError SessionDriverState × Except IO.Error Unit)) ←
+              try
+                pure (.ok (← runWithFreshHooks plan
+                  (attachProgram requestedSessionId rehydrated)))
+              catch e =>
+                pure (.error (toString e))
+            let record ← readWrapperRecord recordBase
+            let argvAssertion : Assertion :=
+              match record with
+              | .ok (argv, _) =>
+                  checkEq "wrapper received exactly the planned argv through makeHooks"
+                    argv plannedArgv (fun xs => reprStr xs)
+              | .error detail =>
+                  checkBool "wrapper received exactly the planned argv through makeHooks"
+                    false detail
+            let envAssertions : List Assertion :=
+              match record with
+              | .ok (_, env) =>
+                  [ checkEq "record delta key present with its planned value"
+                      (envLookup "OMP_RPC_TXCHECK_RECORD" env) (some recordBase)
+                      (fun x => reprStr x),
+                    checkEq "delta key merged with its last value through makeHooks"
+                      (envLookup "OMP_RPC_TXCHECK_TX17" env) (some "final")
+                      (fun x => reprStr x) ]
+              | .error detail =>
+                  [ checkBool "record delta key present with its planned value" false detail,
+                    checkBool "delta key merged with its last value through makeHooks" false detail ]
+            let lifecycleAssertions : List Assertion :=
+              match outcome with
+              | .error err =>
+                  [ checkBool "attach composition completed without an outer IO exception" false
+                      s!"outer IO exception: {err}" ]
+              | .ok (.error ioErr) =>
+                  [ checkBool "attach composition completed without an outer IO error" false
+                      s!"outer IO error: {ioErr}" ]
+              | .ok (.ok (attachedResult, terminateResult)) =>
+                  [ checkIoUnitOk "terminate completes without error after attach" terminateResult ] ++
+                  match attachedResult with
+                  | .error err =>
+                      [ checkBool "Session.attach binds over the .custom plan hooks" false
+                          s!"got error({reprStr err})" ]
+                  | .ok attached =>
+                      let expectedEvents : List SessionEvent :=
+                        [ .completed "2" "negotiate_protocol" negotiateFrame,
+                          .completed "3" "open_session" openFrame ]
+                      let openSessionId? : Option String :=
+                        match attached.events.filter (fun event =>
+                            match event with
+                            | .completed id _ _ => id == "3"
+                            | _ => false) with
+                        | [event] => (Session.completedOpenSession? event).map
+                            (fun result => result.sessionId)
+                        | _ => none
+                      [ checkEq "attach events bind the renegotiate and open_session completions"
+                          attached.events expectedEvents eventsStr,
+                        checkEq "bind completion decodes the requested session id"
+                          openSessionId? (some requestedSessionId) (fun o => reprStr o),
+                        checkEq "attach preserves the steer registry and finishes the bind"
+                          attached.submissions
+                          [("1", { command := "steer", status := .awaiting }),
+                           ("3", { command := "open_session", status := .finished })]
+                          submissionsStr,
+                        checkEq "attach preserves pendingCommands with only steer left"
+                          attached.engine.pendingCommands [("1", "steer")]
+                          (fun entries => reprStr entries),
+                        checkEq "attach leaves no pending prompts"
+                          attached.engine.pendingPrompts
+                          ([] : List (String × PromptProgress)) promptTableStr,
+                        checkBool "attach renegotiates the engine and leaves the stretch closed"
+                          (attached.engine.negotiated && !attached.stretchOpen)
+                          s!"negotiated={attached.engine.negotiated} stretchOpen={attached.stretchOpen}",
+                        checkEq "attach advances nextId to 4"
+                          attached.engine.nextId 4 toString,
+                        checkEq "attach records no parse errors"
+                          attached.parseErrors ([] : List WireError) (fun errs => reprStr errs),
+                        checkBool "attach returns an untorn-down state" (!attached.tornDown)
+                          s!"tornDown={attached.tornDown}" ]
+            report "TX17"
+              (rehydrationAssertions ++ lifecycleAssertions ++ [argvAssertion] ++ envAssertions)
+    | _ =>
+        report "TX17"
+          [ checkBool "fake_attach fixture has three frame lines" false
+              s!"line count {lines.length}" ]
 
 private structure LiveResults where
   spawn : Except String Unit
@@ -1660,6 +1822,7 @@ private def run (fakeChild : Option String) (fakeWrapper : Option String)
       failures := failures + (← runTX14 fakeChild fakeWrapper)
       failures := failures + (← runTX15 fakeChild fakeWrapper)
       failures := failures + (← runTX16)
+      failures := failures + (← runTX17 fakeChild fakeWrapper)
       failures := failures + (← runSX1)
       failures := failures + (← runSX2)
       failures := failures + (← runSX3)
