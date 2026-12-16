@@ -1,169 +1,1077 @@
-# Session lifecycle behavior checks
+# Session behavior checks
 
-The behavior checks under `tests/session/` drive the public `Session.run` entry point of
-`OmpRpc.Session` over a pure scripted monad. They are deterministic, call no network,
-model, clock, or real child process, use hand-written sanitized JSONL fixtures from
-`tests/session/fixtures/` handed to the driver as raw line bytes, and build frames and
-request parameters in Lean from typed values where a fixture would be noise.
-`tests/session/run.sh` builds the library and check executable and exits nonzero on any
-mismatch.
+The behavior checks under `tests/session/` drive the public entry points of
+`OmpRpc.Session` — the pure `Session.submit` and `Session.step` core, the machine-form
+`Session.handshake`, `Session.send`, and `Session.pump` drivers over the injected
+`HookInterface`, and the precondition-guarded `Session.teardown` machine — over
+deterministic scripted frames and
+hand-written sanitized JSONL fixtures. They call no network, model, clock, or real child
+process; the hook callbacks of the machine-form mock are served synchronously in-process
+by the scripted substrate — observations are the typed event lists and recorded
+hook-action logs the entry points return. `tests/session/run.sh` builds the library and
+check executable and exits nonzero on any mismatch.
 
-## Decision record
+This file is the check area's decision record, maintained with the check area. It
+carries seven record sections — the pure submission/correlation core (SS1–SS10), the
+hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
+abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
+machine-form driver boundary (SS11–SS27), and streaming delta surfacing (SS28–SS29). The
+scenarios SS1–SS29 and fixtures below are the pinned contract surface; the observed red
+and green results against each base are run records, not recorded here.
 
-Fields shared by scenarios SE1–SE5; each scenario's own section states its actor,
-boundary, given, when, and observable outcome.
+## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
-- **Reachability: `new surface` for each of SE1–SE5.** Base observation at revision
-  `25c61e43c8cca9748795cbb26478198cecb772df`, extracted with
-  `git archive 25c61e43c8cca9748795cbb26478198cecb772df | tar -x -C <fresh temporary directory outside the repository>`:
-  `OmpRpc/Session.lean` and `tests/session/` are absent, and no session-lifecycle
-  boundary exists under any name — the engine drives frames but performs no
-  spawn/write/read/close/terminate phase walk. A detector scanning the base tree for
-  `SessionHooks`, `Session.run`, `SessionError`, `SessionRead`, `SessionConfig`, and
-  `SessionSummary` finds no match. Affirmative control for the same detector: it finds
-  `Engine.submit`, `Engine.step`, `decodeFrame`, `encodeFrame`, and the `Frame`
-  constructors at that revision. No cut is constructed: the contract runs green against
-  the current tree bytes.
-- **Mock shape:** a pure scripted monad over a queue of scripted hook results and a
-  recorded action log; an exhausted script is a loud setup failure (the harness reports a
-  failure and exits nonzero). No real child process, network, model, or clock — deadline
-  expiry is a scripted `timedOut` result and the armed budget is a recorded argument.
-  Fixtures are hand-written sanitized JSONL read by the harness only (its sole `IO` use,
-  alongside printing), handed to the driver as raw line bytes.
-- **Relational assertions:** recorded write bytes equal
-  `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` for the exact expected frame;
-  recorded armed budgets equal `config.shutdownDeadlineMs`; typed errors and summary
-  fields assert by exact `BEq` equality (constructor-level rendering for diagnostics
-  only).
-- **Repository paths:** subject `OmpRpc/Session.lean`; check source
-  `tests/session/SessionCheck.lean`; scenario record `tests/session/session-contract.md`;
-  fixtures `tests/session/fixtures/` (9 hand-written sanitized JSONL files); runner
-  `tests/session/run.sh`; package files `tests/session/lakefile.lean`,
-  `tests/session/lean-toolchain`, `tests/session/lake-manifest.json`.
-- **Focused command (runs SE1–SE5 in one suite):** `nix develop "path:$PWD" -c
-  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
-- **Scope fences:** `writeFailed`, `readFailed`, and `unexpectedEof` are typed surface
-  but unpinned; `timedOut` on an unarmed read, close/terminate failures, oversized ready
-  frames, and multi-prompt sessions are outside the pinned surface; `Engine` internals stay pinned by EN1–EN18 and M5–M6, not re-pinned here.
+- **Reachability: `new surface`.** Base observation at revision
+  `7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297` (the base revision the check area was
+  created against, extracted with
+  `git archive 7de7b2cc51387b8f2ba9d5b7ac7507b3e4a51297 | tar -x -C <fresh temporary
+  directory outside the repository>`): `OmpRpc/Converse.lean` and `tests/converse/` are
+  absent, and no async driver boundary exists under any name — the engine correlates
+  frames but exposes no submission registry, no queued typed observation events, and no
+  full-surface command renderer. A detector scanning the base tree for `Converse.submit`,
+  `Converse.step`, `ConverseState`, `ConverseRequest`, `ConverseEvent`, `ConverseError`,
+  `ConverseStep`, and `SubmissionRecord` finds no match. Affirmative control for the same
+  detector: it finds `Engine.submit`, `Engine.step`, `decodeFrame`, `encodeFrame`, the
+  `Frame` constructors, and `SessionHooks` at that revision. No cut is constructed: the
+  contract runs green against the current tree bytes.
+- **Mock shape:** no external system is reached. Inputs are typed values built in Lean
+  and frames decoded from hand-written sanitized JSONL fixtures read by this harness only;
+  the harness's `IO` use is reading those fixtures, printing, and serving the scripted
+  machine-form hook substrate described in the driver record below. There is no clock,
+  child, network, or model. Determinism comes from pure entry points over scripted
+  frames.
+- **Relational assertions:** a returned frame asserts by exact equality against the
+  expected public `Frame` constructor call built from the same params; the completion
+  registry's command name asserts against the wire name derived from the expected frame
+  by the harness's exhaustive `frameType` matcher (never retyped beside the actual
+  frame), so a registry label that diverges from the wire type fails; exactly-once
+  asserts by counted predicates (`completedCount`/`promptCompletedCount` == 1) beside a
+  stale event asserted for the duplicate; every event-list assertion binds the
+  correlation id, the command name, and the full frame together, so a token-preserving
+  near-miss (same id, wrong command; same command, wrong id) fails.
+- **Repository paths:** subject `OmpRpc/Session.lean` and the one `OmpRpc.lean` facade
+  line; check source `tests/session/SessionCheck.lean`; scenario record
+  `tests/session/session-contract.md`; fixtures `tests/session/fixtures/` (39
+  hand-written sanitized JSONL files); runner `tests/session/run.sh`; package files
+  `tests/session/lakefile.lean`, `tests/session/lean-toolchain`,
+  `tests/session/lake-manifest.json`.
+- **Focused command (runs SS1–SS10 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Design decisions pinned here:** one terminal failure observation per correlation id
+  — a failed response under a prompt-like command (`prompt` or `abort_and_prompt`)
+  surfaces as `promptNotAccepted` only (no generic `failed` event); `failed` is the
+  class for every other command. Generalized from prompt-only when the stretch-failure
+  rule in the teardown record section landed (see below). `prompt` and `bash` render
+  through `Engine.submit` so the engine
+  owns the prompt table and the bash capability withholding; every other command renders
+  from its public `Frame` constructor with the id from `EngineState.nextId`.
+  `abort_and_prompt` additionally registers in the pending-prompt table so its terminal
+  `prompt_result` correlates. `negotiate_protocol` is excluded from `SessionRequest`:
+  the handshake owns it as an engine reply. `abort_retry` is in the surface under the
+  full-tier-1 command mandate.
+- **Scope fences (updated as the record grew):** every `SessionError` constructor is now
+  pinned — hook failures and EOF by SS16, engine refusals by SS10/SS16/SS20, the
+  teardown refusals and the drain deadline by SS17–SS20. The follow-up settlement fence
+  from the driver record is resolved by the observed ruling in the teardown record
+  below: the first settle is
+  the final settle, and SS18 pins the drain delivering the queued follow-up's response.
+  Remaining fences: engine internals stay pinned by EN1–EN18 and M5–M6; nothing here
+  re-pins them.
 
-### Fixtures (exact bytes)
+## Decision record — hook-driven driver (shared by SS11–SS16)
 
+- **Reachability: `new surface` for each of SS11–SS16.** Base observation at revision
+  `716fe35` (the revision before the driver was introduced — the commit that landed the
+  pure core; extracted with
+  `git archive 716fe35 | tar -x -C <fresh temporary directory outside the repository>`):
+  the driver boundary is absent under any name — a detector scanning that tree for
+  `Converse.handshake`, `Converse.send`, `Converse.pump`, `ConversePump`,
+  `parseErrors` on `ConverseState`, and any code writing `stretchOpen := true` or
+  resetting `engine.settled` finds no match. Equivalent-exposure checks, named: (1)
+  `Session.run` at that revision offers a hook-driven lifecycle with typed
+  spawn/write/read failures and parse-error accumulation (SE3), but it is the
+  one-prompt-per-child driver — no send/pump decomposition, no caller-driven command
+  surface, no stretch bookkeeping — so it is not the same boundary under another name;
+  (2) `ConverseState.stretchOpen` exists at `716fe35` as a pure-core field but no code
+  ever
+  sets it true or reads it for settlement semantics, and the pure `settled` passthrough
+  is single-shot sticky — no stretch boundary exists. Affirmative control for the
+  detector: it finds `Session.run`, `SessionHooks`, `Engine.step`, `Converse.submit`,
+  and `Converse.step` at that revision (the pure-core surface as it stood). No cut is
+  constructed: the
+  contract runs green against the current tree bytes.
+- **Mock shape (extends the pure-core mock):** the `ScriptEntry` script is served from an
+  `IO.Ref ScriptState` through `HookInterface` callbacks (scripted results, the recorded
+  `ScriptAction` log, and setup-error capture); an exhausted script is a loud setup
+  failure. Each machine entry runs synchronously through the generated
+  `run ops args (completion : LeanIn.Async.CompletionOf SessionError R)`, delivering its
+  result or typed raise into `IO.Ref` cells with no executor, and the final state is
+  read back from the `IO.Ref`. The mock records spawn, every write with its exact bytes,
+  and every read with its armed budget (always `none` in SS11–SS16); closeStdin and
+  terminate are scripted and recorded once the teardown scenarios landed. No real
+  child, network, model, or clock; the hook callbacks are served synchronously by the
+  scripted mock.
+- **Relational assertions (extends the pure-core forms):** the action log asserts exact
+  order
+  and exact write bytes — `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` — so
+  "replies written immediately" and "the steer reaches the wire while the prompt is in
+  flight" bind the operand frame to its log position; per-stage state assertions
+  (`stretchOpen`, `engine.settled`, registry, pending tables) bind the settlement
+  bookkeeping to the stage that caused it; exactly-once asserts by counted predicates
+  (`settledCount`, `completedCount`, `promptCompletedCount`) across the accumulated
+  queue.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the driver section); check
+  source, record, fixtures, runner, and package files as the first record section lists;
+  8 new
+  fixtures.
+- **Focused command (runs SS1–SS16 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+## Decision record — teardown and stretch-failure bookkeeping (shared by SS17–SS22)
+
+- **Settlement ruling (observed basis):** a reported live-omp capture (omp v19.6.1, no
+  model call) shows that with a follow-up queued mid-run, omp emits exactly one
+  settlement pair — `prompt_result`
+  with `sessionSettled: true` for the original prompt id, then `session_settled` —
+  after the queued follow-up drains inside the same agent cycle; the follow-up receives
+  only its response ack, no `prompt_result` of its own. Ruling: the stretch closing at
+  the first settle is correct — that settle IS the final settle under omp deferred
+  settlement; no re-arm on follow_up; teardown at settle cannot interrupt queued work,
+  because the drain after closeStdin delivers the queued follow-up's response (pinned by
+  SS18).
+- **Reachability: `new surface` for SS17–SS20; `red` for SS21–SS22.** For SS17–SS20,
+  base observation at revision
+  `7aebba1` (the revision before teardown was introduced — the commit that landed the
+  hook-driven driver; extracted with
+  `git archive 7aebba1 | tar -x -C <fresh temporary directory outside the repository>`):
+  the teardown boundary is absent under any name — a detector scanning that tree finds
+  no `Converse.teardown`, no `drainToEof` within `OmpRpc/Converse.lean`, no
+  `ConverseError.shutdownDeadlineExpired`, no `teardownAfterTeardown`, and no write or
+  match of `tornDown := true`. Two declarations reserved by the pure-core surface exist
+  there
+  but carry no boundary: `teardownWithOpenStretch` is declared on `ConverseError` in
+  `OmpRpc/Converse.lean` at `7aebba1` yet never constructed and never matched by any
+  code, and the `tornDown` field is declared there and read only by `Converse.submit`'s
+  post-teardown refusal guard — nothing sets it
+  true, because no teardown route exists to raise or record either. The absence is the
+  route, not the identifiers.
+  Equivalent-exposure check, named: `Session.run` at that revision walks spawn,
+  intake, closeStdin, armed drain, terminate and surfaces
+  `SessionError.shutdownDeadlineExpired` (SE4), but it is the one-prompt lifecycle — no
+  caller-held state, no precondition gates on caller state, no post-teardown refusal
+  semantics — so it is not the same boundary under another name. Affirmative control for
+  the detector, with these anchors: it finds `Session.run`
+  (Session.lean:208), `SessionError.shutdownDeadlineExpired` (Session.lean:66),
+  `SessionHooks` (Session.lean:89) — anchors into files this item never changed — and
+  `Converse.handshake`, `Converse.send`, and `Converse.pump` in `OmpRpc/Converse.lean`
+  at that revision, cited by symbol (the driver surface as it stood). No
+  cut is constructed: the contract runs green against the current tree bytes.
+  For SS21–SS22 the classification is `red`, reproducing an existing defect. The
+  nominated base is the commit that landed teardown without the stretch-failure rule
+  (`fe4f949`) — the defect state — not `7aebba1`, where SS21/SS22 cannot run because
+  teardown does not exist there. At that revision code inspection verified the defect:
+  the
+  `promptNotAccepted` path produces its event without touching the stretch bookkeeping,
+  while the rejected prompt's submission opened the stretch, so `stretchOpen` stays true
+  forever and `Converse.teardown` refuses indefinitely — a session whose only prompt was
+  rejected can never settle and can never be torn down, conflicting with the outcome's
+  "per-command typed failures leave the session reusable" and "teardown waits for the
+  final settle". The red is reconstructed with `git archive fe4f949 |
+  tar -x -C <fresh temporary directory outside the repository>` and expects SS21/SS22 to
+  fail at their own `Then` — the teardown-succeeds assertions — then runs green on the
+  corrected tree.
+  Base-compatible port (prerequisite-blocked resolution): the verbatim port does not
+  compile at the defect-state base because `ConverseState.stretchOpeners` is introduced
+  by the correction itself, so the red runs on a base-compatible port of fe4f949 that
+  omits
+  exactly the `stretchOpeners` conjuncts and their diagnostic renderers — SS21's
+  post-failure conjunct reduces to `!stretchOpen`; SS22's stage conjuncts reduce to
+  `stretchOpen` alone at the B-rejection, steer-failure, and pre-close stages, and to
+  `!stretchOpen` after A's rejection. Every other assertion remains and is load-bearing
+  for the red: the mid-script `.error .teardownWithOpenStretch` refusals with zero-hook
+  action-log equality, the post-failure stretch-closed conjuncts, and the final
+  teardown-succeeds assertions (`.ok` with `tornDown == true`, the exact
+  closeStdin/armed-read/terminate action log, exactly-once counts, and the
+  post-teardown `submissionAfterTeardown` refusal). At fe4f949 the retained
+  assertions fail on the defect itself — the stretch never closes, so the final
+  teardowns refuse — which is the assertion-level red; the run record states which
+  revision each command used (fe4f949 for the red, the corrected tree for the green) and
+  the dropped conjuncts.
+- **Mock shape (extends the driver mock):** the closeStdin and terminate hooks are now
+  scripted and recorded actions; the harness counts them (`closeStdinCount`,
+  `terminateCount`) so exactly-once terminate and zero-hook refusals assert by count
+  beside the exact action log. Drain reads record their armed budget (`some budget`).
+  The IO-Ref-backed `HookInterface` substrate records the scripted actions and results
+  for the machine-form entries. No real child, network, model, or clock.
+- **Relational assertions (extends the driver forms):** refusal scenarios assert the exact
+  typed constructor, an action log identical to the pre-call log (zero hooks), and
+  unchanged caller state across every bookkeeping field (`stretchOpen`, `tornDown`,
+  `engine.settled`, pending tables, events); the success scenario asserts the exact
+  drain action log — closeStdin once, armed reads at `some budget` in order, terminate
+  exactly once — beside the drained state's events, parse errors, and `tornDown` flag;
+  the post-teardown refusals assert with the action log unchanged by them.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the teardown and stretch-failure
+  sections); check   source, record, fixtures, runner, and package files as the first record section
+  lists; three fixtures added for SS21/SS22 (26 total).
+- **Focused command (runs SS1–SS22 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Stretch-failure rule:** a settlement
+  stretch exists to keep the session open while submitted work can still produce
+  settlement. `SessionDriverState.stretchOpeners` records the correlation ids of
+  stretch-opening submissions (`prompt`, `abort_and_prompt`) outstanding in the current
+  stretch; a second prompt submitted under an open stretch is additional settleable
+  work, not a re-arm. When the failure path emits `promptNotAccepted` for an id in that
+  list, the id is removed, and when the list empties the stretch closes exactly as a
+  settle closes it — the engine's settlement was already re-armed at open, so the
+  failure-closed stretch needs no settle. Failures for non-stretch-opening commands
+  leave the stretch untouched. Companion: the one-terminal-failure rule in the core
+  record generalized to prompt-like commands. The
+  teardown gates are unchanged — the open stretch remains the only gate, and the rule
+  makes the gate honest for a session whose only prompt was rejected.
+
+## Decision record — abort and cancellation semantics (shared by SS23–SS26)
+
+- **Ruling (pinned by SS23/SS26, stated in the module documentation):** an abort
+  command's own response completes that submission once under its correlation id and is
+  not a settlement event; it never closes a stretch. A stretch closes only on the
+  settlement observation — a `prompt_result` with status aborted and
+  `sessionSettled := true` (the engine emits `promptCompleted` then `settled`), or a
+  following `session_settled`. An aborted prompt's `prompt_result` with
+  `sessionSettled := false` leaves the stretch open until the settlement arrives. Aborts
+  leave the outstanding-opener bookkeeping untouched: an abort is not an opener failure,
+  and the opener's terminal `prompt_result` is settlement-capable. Basis: the engine
+  settles only on `session_settled` or a `prompt_result` with `sessionSettled := true`
+  (its own pinned rules, EN9–EN10 — no abort-specific engine rule to fork), a reported
+  live-omp capture (omp v19.6.1, no model call) shows omp defers settlement until queued
+  work drains, and the stretch principle — it tracks work that can still produce
+  settlement.
+- **Reachability: `red` for each of SS23–SS26, produced by a named staged cut.** The
+  pinned behavior exists at the nominated base — the change this record accompanies is
+  documentation, not
+  logic — so these scenarios pin it for the first time, and a verbatim base run passes.
+  Pass alone is not accepted: the red is produced by disabling the pinned behavior in
+  the isolated copy, per scenario. Base observation at revision `9377e38` (the revision
+  before this record landed — the commit carrying the stretch-failure rule; extracted
+  with `git archive 9377e38 | tar -x -C <fresh temporary directory outside the
+  repository>`):
+  - SS23's cut: an `abort` response closes the stretch in the response-mapping arm.
+    Fails at "abort response leaves the stretch open pending settlement". Its isolated
+    run also fails SS26, which asserts the same behavior from the deferred-settlement
+    order — a corroborating co-failure under the condition above, with SS1–SS22 all
+    unchanged.
+  - SS24's cut: `bash` responses emit no completion event. Fails at "cancelled bash
+    response completes bash once".
+  - SS25's cut: duplicate terminators for `abort_and_restore_queue`,
+    `abort_and_deliver_queue`, and `cancel_subagent` emit a second completion instead of
+    the stale observation. Fails at "duplicate restore response surfaces stale".
+  - SS26's cut: a `promptCompleted` with status `aborted` closes the stretch regardless
+    of the settlement flag. Fails at "deferred settlement keeps the stretch open".
+  Each cut is checked against the staged-cut conditions in the same isolated run: it
+  has a caller on the boundary path the scenario drives, it is deterministic, and
+  running the full session suite under the cut leaves every previously pinned
+  scenario's outcome unchanged. A sibling scenario from the same record section may
+  fail under the same cut when it asserts the very behavior the cut disables — that
+  co-failure is corroborating, not contaminating: two witnesses of one behavior both
+  failing is what the cut reaching the pinned behavior looks like. The contaminating
+  outcomes the condition rejects are changes to scenarios that do not drive the cut
+  behavior. The green side runs on the current tree.
+- **Mock shape:** unchanged from the teardown record — the IO-Ref-backed scripted
+  `HookInterface` substrate, recorded actions including closeStdin and terminate,
+  counted predicates beside exact logs.
+- **Relational assertions:** as the prior records — exact event lists binding
+  correlation id, command name, and full frame; counted exactly-once predicates; exact
+  action logs binding write bytes and armed budgets to their positions; stretch
+  bookkeeping asserted per stage (`stretchOpen`, `engine.settled`, outstanding openers).
+- **Fence (no scenario pins it):** at pump EOF with a stretch still open, the stretch
+  stays open and teardown keeps refusing — the library ships no reconnect/resume, the
+  child is gone, and closing automatically would decide policy; the caller inspects the
+  typed state and starts from a fresh state over a new child.
+- **Repository paths:** subject `OmpRpc/Session.lean` (the module documentation of the
+  abort ruling; the production change is documentation only); check source, record,
+  fixtures, runner,
+  and package files as the first record section lists; twelve fixtures added (38 total).
+- **Focused command (runs SS1–SS26 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+## Decision record — cross-submit settlement (SS27)
+
+- **Ruling (what the fix implements):** a bare `session_settled` frame produces no
+  outcome while any prompt is still `awaitingResult` in `engine.pendingPrompts` — the
+  awaiting-gate. The frame is the deferred echo of a settlement already observed, and
+  the re-armed stretch closes only on its own opener's terminal outcome. Once no prompt
+  is awaiting, a bare `session_settled` settles as before (SS26's deferred shape stays
+  green because its opener has already completed when its bare frame arrives); the
+  correlated `prompt_result` settle path is untouched (SS14's second settle). The gate
+  is silent: no new `EngineOutcome`, `SessionEvent`, or `SessionError` constructor is
+  added, matching the engine's existing already-settled path.
+- **Reachability: `red`.** Base observation at revision
+  `5a3e1975dae0a05dfb4ca59d35a127f2ebd1370e` (the item base, clean HEAD): the boundary
+  exists under this name — `Converse.send`/`Converse.pump` step bare `session_settled`
+  frames, the re-arm at `OmpRpc/Converse.lean:384` clears `engine.settled`, the bare
+  settle re-fires at `OmpRpc/Engine.lean:267-274`/`:362`, and `foldOutcome` closes the
+  open stretch at `OmpRpc/Converse.lean:516-524`. The pinned contracts cover the twin
+  only before any next submit; the cross-submit ordering is unpinned there.
+  Affirmative control in the same suite: SS26 is green at that revision — the same
+  fixture frame driven by the same harness closes a first-settlement stretch — showing
+  the detector reaches the boundary. Expected failure: the twin-stage assertions —
+  events `[]`, `stretchOpen` true, `settledCount` still 1 — fail at the base, where the
+  twin pump returns exactly `[.settled]`, closes the stretch (`stretchOpen` false,
+  openers `[]`, `engine.settled` true), and `settledCount` reaches 2 with prompt 3
+  unstarted. The red is reconstructed with
+  `git archive 5a3e1975dae0a05dfb4ca59d35a127f2ebd1370e | tar -x -C <fresh temporary
+  directory outside the repository>`; the scenario's assertions are base-compatible and
+  run verbatim there. Deterministic: pure entry points over scripted frames, no clock
+  or thread.
+- **Mock shape:** unchanged from the teardown and abort records — the IO-Ref-backed
+  scripted `HookInterface` substrate with the synchronous machine runner; scripted hook
+  results and a recorded action log; closeStdin and terminate scripted and counted;
+  exhausted script is a loud setup failure. No real child, network, model, or clock.
+- **Relational assertions:** as the prior records — exact event lists binding
+  correlation id, command name, and full frame; the twin stage asserts the exact empty
+  event list beside `stretchOpen`, `stretchOpeners`, `engine.settled`,
+  `engine.pendingPrompts == [("2", .completed), ("3", .awaitingResult)]` (binding the
+  gate's operand to its table), and `settledCount`; the re-armed settlement asserts its
+  exact `[.promptCompleted "3" (.result true .completed none), .settled]` beside the
+  session-wide counted exactly-once predicates; the final teardown asserts the exact
+  action log with closeStdin and terminate exactly once.
+- **Repository paths:** subject `OmpRpc/Engine.lean` (the awaiting-gate at the
+  bare-frame intake site and docstrings) and `OmpRpc/Session.lean` (docstrings only);
+  check source, record, fixtures, runner, and package files as the first record section
+  lists; one fixture added (39 total).
+- **Focused command (runs SS1–SS27 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+## Decision record — machine-form driver boundary (shared by SS11–SS27)
+
+- **Ruling:** the hook-driven driver entries are compiled `async def` machines over the
+  public `HookInterface` callback record with raise type `SessionError`; the CPS hook
+  record is deleted and the transport builds and drives the `HookInterface` route. A raw
+  `IO.Error` entering the raise channel maps once through `IntoRaise` to
+  `SessionError.hookFailed`; the eight existing typed refusal constructors are unchanged.
+- **Reachability: `new surface`.** Base observation at revision
+  `3044acb1d559704f2e0ee4a98bb243bb992c47d9`: the machine-form boundary is absent under
+  any name — a detector scanning the base tree finds no `async def`, no
+  `Machine.awaitOp`, and no `Task.EAsync` in `OmpRpc/Session.lean`. Affirmative control
+  for the same detector: it finds the CPS hook record, `Session.handshake`,
+  `Session.send`, `Session.pump`, and `Session.teardown` (the CPS boundary the contracts
+  already pin). The scenario contracts are unchanged and accepted by their pinned green
+  replay on the final bytes; no cut is constructed.
+- **Mock-shape revision:** scripts, logs, assertions, and scenario ids are unchanged;
+  the harness serves the same `ScriptEntry` scripts from an `IO.Ref ScriptState` through
+  `HookInterface` callbacks and drives the generated `run` synchronously with a
+  `CompletionOf SessionError` completion into cells (no executor). Exhausted script
+  remains a loud setup failure.
+- **`hookFailed` fence:** `SessionError.hookFailed` is unpinned — the scripted hooks
+  never invoke the outer failure continuation, so no scenario observes it; it exists for
+  `IntoRaise` totality and honest labelling of raw machine-level hook failures.
+- **Awaiting-gate (ADOPTED-KEEP):** the awaiting-gate is kept; `race2` is not adopted for
+  settlement. Rationale: the gate adds zero match sites and its contract surface is
+  exactly SS27, while an adopted `race2` would need exactly-once loser-settlement
+  machinery for a losing read that is not genuinely disposable — the armed drain reads
+  own the stream during teardown and a loser could consume a real frame. `race2` remains
+  available only for a future terminal-stop arm with a genuinely disposable losing read;
+  no such arm exists in this driver's surface.
+- **Inherited reds remain the evidence:** SS21/SS22 at `fe4f949`, SS23–SS26 staged cuts
+  at `9377e38`, and SS27 at `5a3e1975dae0…` are carried unchanged; this conversion adds
+  no new red-producing behavior change and manufactures no cut.
+
+## Fixtures (exact bytes)
+
+- `command_set_label_1.jsonl`:
+  `{"entryId":"e1","id":"1","label":"bug","type":"set_label"}`
+- `response_steer_1.jsonl`: `{"id":"1","type":"response","command":"steer","success":true}`
+- `response_abort_1.jsonl`: `{"id":"1","type":"response","command":"abort","success":true}`
+- `response_abort_2.jsonl`: `{"id":"2","type":"response","command":"abort","success":true}`
+- `response_get_state_2.jsonl`:
+  `{"id":"2","type":"response","command":"get_state","success":true}`
+- `response_get_state_3.jsonl`:
+  `{"id":"3","type":"response","command":"get_state","success":true}`
+- `response_steer_failure_1.jsonl`:
+  `{"id":"1","type":"response","command":"steer","success":false,"error":"busy","code":"session_busy"}`
+- `response_prompt_ack_1.jsonl`:
+  `{"id":"1","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `response_prompt_failure_1.jsonl`:
+  `{"id":"1","type":"response","command":"prompt","success":false,"error":"rejected","code":"context_full"}`
+- `response_abort_and_prompt_1.jsonl`:
+  `{"id":"1","type":"response","command":"abort_and_prompt","success":true}`
+- `prompt_result_completed_1.jsonl`:
+  `{"id":"1","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":false}`
+- `prompt_result_aap_1.jsonl`:
+  `{"id":"1","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":false}`
+- `response_unknown_99.jsonl`:
+  `{"id":"99","type":"response","command":"abort","success":true}`
+- `response_noid_steer.jsonl`: `{"type":"response","command":"steer","success":true}`
 - `ready_v2_capability.jsonl`:
   `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}`
-- `response_negotiate_protocol_2.jsonl`:
+
+- `response_negotiate_protocol_1.jsonl`:
   `{"id":"1","type":"response","command":"negotiate_protocol","success":true,"data":{"protocolVersion":2}}`
-- `agent_start.jsonl`: `{"type":"agent_start"}`
-- `agent_end_yielded.jsonl`: `{"type":"agent_end","messages":[],"yielded":true}`
-- `response_prompt_2.jsonl`:
+- `response_prompt_ack_2.jsonl`:
   `{"id":"2","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
-- `prompt_result_completed_settled_2.jsonl`:
+- `response_prompt_ack_3.jsonl`:
+  `{"id":"3","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `response_steer_3.jsonl`: `{"id":"3","type":"response","command":"steer","success":true}`
+- `response_follow_up_3.jsonl`:
+  `{"id":"3","type":"response","command":"follow_up","success":true}`
+- `prompt_result_settled_2.jsonl`:
   `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
-- `turn_end.jsonl`: `{"type":"turn_end","message":{"role":"user","content":"ping","timestamp":0},"toolResults":[]}`
-- `ready_v1_supported.jsonl`: `{"type":"ready","supportedProtocolVersions":[1]}`
+- `prompt_result_settled_3.jsonl`:
+  `{"id":"3","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- `response_abort_and_prompt_3.jsonl`:
+  `{"id":"3","type":"response","command":"abort_and_prompt","success":true}`
 - `malformed.jsonl`: `not json` (invalid JSON text, sanitized)
+- `response_prompt_failure_2.jsonl`:
+  `{"id":"2","type":"response","command":"prompt","success":false,"error":"rejected","code":"context_full"}`
+- `response_prompt_failure_3.jsonl`:
+  `{"id":"3","type":"response","command":"prompt","success":false,"error":"rejected","code":"context_full"}`
+- `response_steer_4.jsonl`:
+  `{"id":"4","type":"response","command":"steer","success":false,"error":"busy","code":"session_busy"}`
+- `response_abort_3.jsonl`: `{"id":"3","type":"response","command":"abort","success":true}`
+- `prompt_result_aborted_settled_2.jsonl`:
+  `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"aborted","sessionSettled":true}`
+- `prompt_result_aborted_2.jsonl`:
+  `{"id":"2","type":"prompt_result","agentInvoked":true,"status":"aborted","sessionSettled":false}`
+- `session_settled.jsonl`: `{"type":"session_settled"}`
+- `response_prompt_ack_4.jsonl`:
+  `{"id":"4","type":"response","command":"prompt","success":true,"data":{"agentInvoked":true}}`
+- `prompt_result_settled_4.jsonl`:
+  `{"id":"4","type":"prompt_result","agentInvoked":true,"status":"completed","sessionSettled":true}`
+- `response_bash_cancelled_2.jsonl`:
+  `{"id":"2","type":"response","command":"bash","success":true,"data":{"output":"","cancelled":true,"truncated":false,"totalLines":0,"totalBytes":0,"outputLines":0,"outputBytes":0}}`
+- `response_abort_bash_3.jsonl`: `{"id":"3","type":"response","command":"abort_bash","success":true}`
+- `response_get_state_4.jsonl`: `{"id":"4","type":"response","command":"get_state","success":true}`
+- `response_abort_and_restore_queue_2.jsonl`:
+  `{"id":"2","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"queued steer"}],"followUp":[]}}`
+- `response_abort_and_deliver_queue_3.jsonl`:
+  `{"id":"3","type":"response","command":"abort_and_deliver_queue","success":true,"data":{"aborted":true}}`
+- `response_cancel_subagent_4.jsonl`:
+  `{"id":"4","type":"response","command":"cancel_subagent","success":true,"data":{"cancelled":true}}`
 
-The first four, `turn_end.jsonl`, and `ready_v1_supported.jsonl` carry the same bytes as
-their engine-area twins; the session area owns its own copies (self-contained check
-areas). `response_prompt_2.jsonl` and `prompt_result_completed_settled_2.jsonl` differ
-from their twins only in the correlation id ("2" — the prompt is the second submitted
-id; negotiation consumed "1").
 
-### SE1 — Full lifecycle walks in order
 
-- **Actor:** a session caller running `Session.run` from `session_check` over the
-  harness's pure scripted monad (`ScriptM`).
-- **Boundary:** `Session.run` on the public `OmpRpc.Session` surface; the recorded hook
-  invocations (the action log: every hook call with its argument bytes and armed budget,
-  in order) are the external boundary the scenario observes.
-- **Given:** config `{ prompt := { message := "hello", images := none,
-  streamingBehavior := none }, shutdownDeadlineMs := 5000 }`. Script: spawn ok;
-  read none → `ready_v2_capability`; read none → `response_negotiate_protocol_2`;
-  read none → `response_prompt_2`; read none → `agent_start`; read none →
-  `agent_end_yielded`; read none → `prompt_result_completed_settled_2`; closeStdin;
-  read some 5000 → `turn_end`; read some 5000 → eof; terminate.
-- **When:** `Session.run hooks config`.
-- **Then:** `.ok summary` where `outcomes` is exactly
-  `[.correlatedResponse "1" "negotiate_protocol" <decoded response frame>,
-  .correlatedResponse "2" "prompt" <decoded response frame>, .yielded,
-  .promptCompleted "2" (.result true .completed none), .settled]`, `parseErrors == []`,
-  `state.settled == true`, `state.pendingPrompts == [("2", .completed)]`,
-  `state.pendingCommands == []`, `state.nextId == 3`. The action log is exactly, in
-  order: spawn; readLine none; write `String.toUTF8 (encodeFrame (Frame.negotiate_protocol
-  (some "1") { protocolVersion := 2 }) ++ "\n")`; readLine none; write
-  `String.toUTF8 (encodeFrame (Frame.prompt (some "2") <config prompt>) ++ "\n")`;
-  readLine none ×4; closeStdin; readLine (some 5000) ×2; terminate.
-- **Why:** the full lifecycle walks ready, negotiation, prompt, result, settled, drain
-  and shutdown in the exact scripted order, observable as the recorded hook-action
-  sequence and the summary outcomes.
+The area owns its own copies of every fixture it uses (self-contained check areas per
+AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-area twin.
 
-### SE2 — Spawn failure typed, no other hook runs
+### SS1 — Submission renders expected frames, registers correlation, queues no events
 
-- **Actor:** a session caller running `Session.run` from `session_check` over the
-  harness's pure scripted monad (`ScriptM`).
-- **Boundary:** `Session.run` on the public `OmpRpc.Session` surface; the recorded hook
-  invocations (the action log: every hook call with its argument bytes and armed budget,
-  in order) are the external boundary the scenario observes.
-- **Given:** config as SE1. Script: spawn → `.error "exec failed"`; nothing else
-  scripted.
-- **When:** `Session.run hooks config`.
-- **Then:** result is exactly `.error (.spawnFailed "exec failed")`; the action log is
-  exactly `[spawn]` — no read, write, close, or terminate call (the exhausted script
-  fails the run loudly if any other hook fires).
-- **Why:** a spawn failure surfaces typed and stops the lifecycle before any other hook.
+- **Actor:** a session caller driving `Session.submit` from `session_check` over
+  deterministic scripted frames.
+- **Boundary:** `Session.submit` on the public pure core surface of `OmpRpc.Session`;
+  the returned frame, next state (engine tables, registry, event queue) are the external
+  boundary the scenario observes.
+- **Given:** fresh `SessionDriverState.new`; params `set_label { entryId := "e1", label :=
+  some "bug" }`, `prompt { message := "hello", images := none, streamingBehavior := none
+  }`, `bash { command := "ls", excludeFromContext := some true }`.
+- **When:** three sequential `submit` calls: `.set_label`, `.prompt`, `.bash`.
+- **Then:** the set_label frame's encoded bytes equal the `command_set_label_1` fixture
+  bytes and the frame equals `.set_label (some "1") <labelParams>`; the prompt frame
+  equals `.prompt (some "2") <promptParams>`; the bash frame equals
+  `.bash (some "3") { command := "ls", excludeFromContext := none }` (capability not yet
+  advertised, field withheld — the engine's rule, bound here through the driver);
+  `engine.nextId == 4`; `engine.pendingCommands == [("1","set_label"),("2","prompt"),
+  ("3","bash")]`; `engine.pendingPrompts == [("2", .awaitingResult)]`;
+  `submissions == [("1", set_label, awaiting), ("2", prompt, awaiting), ("3", bash,
+  awaiting)]`; `events == []` — submission queues no observations.
+- **Why:** submission is non-blocking rendering plus registration: ids minted in
+  sequence, every command registered in both the engine's pending-command table and the
+  driver registry, and no event until a frame is stepped.
 
-### SE3 — Recoverable parse error recorded typed, session completes
+### SS2 — Out-of-order responses correlate to their own submissions exactly once
 
-- **Actor:** a session caller running `Session.run` from `session_check` over the
-  harness's pure scripted monad (`ScriptM`).
-- **Boundary:** `Session.run` on the public `OmpRpc.Session` surface; the recorded hook
-  invocations (the action log: every hook call with its argument bytes and armed budget,
-  in order) are the external boundary the scenario observes.
-- **Given:** config as SE1. Script: spawn ok; read none → `ready_v2_capability`;
-  read none → `response_negotiate_protocol_2`; read none → `malformed`; read none →
-  `agent_start`; read none → `prompt_result_completed_settled_2`; closeStdin;
-  read some 5000 → eof; terminate.
-- **When:** `Session.run hooks config`.
-- **Then:** `.ok summary` where `parseErrors` is exactly one
-  `.malformedJson` with a nonempty detail; `outcomes` is exactly
-  `[.correlatedResponse "1" "negotiate_protocol" <frame>, .promptCompleted "2"
-  (.result true .completed none), .settled]`; no `SessionError` anywhere. The action log
-  is: spawn; readLine none; write (negotiate bytes); readLine none; write (prompt bytes);
-  readLine none ×3; closeStdin; readLine (some 5000); terminate.
-- **Why:** a malformed line surfaces as a typed value in the summary while intake
-  continues and the session completes normally.
+- **Actor / boundary:** as SS1, with `Session.step` consuming the responses.
+- **Given:** fresh state; `.steer`, `.abort`, `.get_state` submitted in that order (ids
+  1, 2, 3); response frames arrive in the order 2 (`response_abort_2`), 3
+  (`response_get_state_3`), 1 (`response_steer_1`).
+- **When:** three `step` calls in arrival order.
+- **Then:** each step's events are exactly the one completion for the id that arrived —
+  `.completed "2" "abort" <frame>`, `.completed "3" "get_state" <frame>`,
+  `.completed "1" "steer" <frame>` — each binding its own id, registry command name, and
+  full frame; the queue keeps emission order; `completedCount` is 1 for each of "1",
+  "2", "3"; the registry is all `finished` in submission order; `engine.pendingCommands`
+  drops exactly the responded id at each step and is empty after the third.
+- **Why:** correlation is id-owned and emission-order independent: the steer's
+  completion arrives last yet binds to id 1 and the steer record, never to another
+  command's response.
 
-### SE4 — Shutdown delivery deadline typed
+### SS3 — Duplicate terminator surfaces stale, never a second success
 
-- **Actor:** a session caller running `Session.run` from `session_check` over the
-  harness's pure scripted monad (`ScriptM`).
-- **Boundary:** `Session.run` on the public `OmpRpc.Session` surface; the recorded hook
-  invocations (the action log: every hook call with its argument bytes and armed budget,
-  in order) are the external boundary the scenario observes.
-- **Given:** config as SE1. Script: spawn ok; read none → `ready_v2_capability`;
-  read none → `response_negotiate_protocol_2`; read none →
-  `prompt_result_completed_settled_2`; closeStdin; read some 5000 → `timedOut`;
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.abort` submitted (id 1); the same `response_abort_1` frame
+  stepped twice.
+- **When:** two `step` calls with the identical frame.
+- **Then:** first step events exactly `[.completed "1" "abort" <frame>]`; second step
+  events exactly `[.staleCompletion "1" "abort" <frame>]`; `completedCount "1" == 1` in
+  the accumulated queue (the control that rejects the near-miss of a second success);
+  the queue keeps completion then stale.
+- **Why:** exactly-once completion holds under a repeated terminator: the duplicate is
+  an observation, never a second completion.
+
+### SS4 — Per-command failure surfaces typed for its own command, session reusable
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.steer` submitted (id 1); `response_steer_failure_1` (success
+  false, error "busy", code "session_busy") stepped; then `.abort` submitted (id 2) and
+  `response_abort_2` stepped.
+- **When:** the two submit/step rounds above.
+- **Then:** the failure step's events are exactly `[.failed "steer" "1" (some "busy")
+  (some "session_busy")]` — the command name bound to the steer record, not a generic
+  label; the next command completes exactly once
+  (`[.completed "2" "abort" <frame>]`); the registry records both terminal
+  (`finished`); `engine.pendingCommands` is empty after recovery; the queue keeps
+  failure then completion in order.
+- **Why:** a typed failure class leaves the session state open: the next command mints
+  a fresh id, correlates, and completes exactly once.
+
+### SS5 — Prompt completes once across response and prompt_result
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.prompt` submitted (id 1); `response_prompt_ack_1` (success,
+  `agentInvoked: true`) stepped; `prompt_result_completed_1` stepped; the same
+  `prompt_result` stepped again.
+- **When:** the three steps above.
+- **Then:** ack step events exactly `[.completed "1" "prompt" <ack frame>]`;
+  prompt_result step events exactly `[.promptCompleted "1" (.result true .completed
+  none)]`; duplicate step events exactly `[.staleCompletion "1" "prompt" <frame>]`;
+  `completedCount "1" == 1` and `promptCompletedCount "1" == 1` in the accumulated
+  queue; the queue keeps all three observations in order.
+- **Why:** an accepted prompt's terminal observation is exactly-once across its
+  response and its `prompt_result`; the duplicate terminator is stale under the prompt's
+  own registry name.
+
+### SS6 — Full-surface render sweep
+
+- **Actor / boundary:** as SS1.
+- **Given:** one (request, expectedFrame) pair for every `SessionRequest` constructor
+  (50 commands, prompt and bash included; `negotiate_protocol` is excluded by design);
+  each expected frame is the public `Frame` constructor call from the same params with
+  `some "1"`.
+- **When:** each request submitted from a fresh `SessionDriverState.new`.
+- **Then:** for every pair, the returned frame equals expectedFrame; `pendingCommands ==
+  [("1", frameType expectedFrame)]`; `submissions == [("1", { command := frameType
+  expectedFrame, status := .awaiting })]`; `events == []`. The expected command name is
+  derived by the harness's exhaustive `frameType` matcher, never retyped beside the
+  actual frame.
+- **Why:** the boundary inventory promises every constructor renders to its public
+  `Frame` constructor with an engine-assigned id; the sweep binds the registry name to
+  the wire name — the name carried by completion and failure events — for the whole
+  surface, not a sample. Controls: a registry name differing from the wire type fails
+  via pendingCommands; a dropped-params bug fails by frame equality on param-carrying
+  commands.
+
+### SS7 — Uncorrelated terminators pass through, no completion fabricated
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.abort` submitted (id 1); `response_unknown_99` (id "99")
+  stepped; `response_noid_steer` (no id field) stepped; `response_abort_1` stepped.
+- **When:** the three steps above.
+- **Then:** the first two steps' events are exactly one `.uncorrelatedFrame <frame>`
+  each; `completedCount "1" == 0` and `completedCount "99" == 0` after them (no
+  completion fabricated for an unknown id); the registry still holds `("1", abort,
+  awaiting)`; the final step completes exactly once
+  (`[.completed "1" "abort" <frame>]`).
+- **Why:** a terminator the engine cannot bind is an observation, never a fabricated
+  completion or a refusal, and the real submission still completes after the noise.
+
+### SS8 — Failed prompt response surfaces promptNotAccepted only, session reusable
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.prompt` submitted (id 1); `response_prompt_failure_1`
+  (success false, error "rejected", code "context_full") stepped; then `.get_state`
+  submitted (id 2) and `response_get_state_2` stepped.
+- **When:** the two submit/step rounds above.
+- **Then:** the failure step's events are exactly `[.promptNotAccepted "1" (some
+  "rejected") (some "context_full")]` — no `failed` event (one terminal failure
+  observation per id); the engine's
+  pending-prompt entry is dropped (`pendingPrompts == []`); the registry records the
+  prompt `finished`; `promptCompletedCount "1" == 0` (a dropped prompt owes no
+  completion); the next command completes exactly once
+  (`[.completed "2" "get_state" <frame>]`).
+- **Why:** the prompt failure class is `promptNotAccepted`, one terminal observation per
+  id, and the session stays open and reusable after it.
+
+### SS9 — abort_and_prompt correlates through the prompt table
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `.abort_and_prompt` submitted (id 1);
+  `response_abort_and_prompt_1` stepped; `prompt_result_aap_1` stepped; the same
+  `prompt_result` stepped again.
+- **When:** the submission and three steps above.
+- **Then:** submission registers `pendingPrompts == [("1", .awaitingResult)]` and
+  `pendingCommands == [("1", "abort_and_prompt")]`; the response completes exactly once
+  under the `abort_and_prompt` registry name; the `prompt_result` surfaces exactly
+  `[.promptCompleted "1" (.result true .completed none)]`; the duplicate surfaces
+  exactly `[.staleCompletion "1" "abort_and_prompt" <frame>]` — the stale event names
+  the submitted command from the registry, not "prompt" (the control); at the end
+  `completedCount "1" == 1` and `promptCompletedCount "1" == 1`.
+- **Why:** the abort-and-prompt path correlates both its response and its terminal
+  `prompt_result` under one id, exactly once, with the duplicate stale under its own
+  command name.
+
+### SS10 — Ready reply passthrough, engine refusal typed, reuse after refusal
+
+- **Actor / boundary:** as SS2.
+- **Given:** fresh state; `ready_v2_capability` stepped; the same frame stepped again;
+  then `.get_state` submitted from the state returned by the first step and
+  `response_get_state_2` stepped.
+- **When:** the steps above.
+- **Then:** the first step is `.ok` with `replies` exactly
+  `[Frame.negotiate_protocol (some "1") { protocolVersion := 2 }]` and `events == []`
+  (the engine's handshake reply surfaces through `SessionStep.replies` untouched); the
+  second step is exactly `.error (.engineFailed .duplicateReady)`; the refused step
+  returns no state, so the next submission mints id "2" from the pre-refusal state (the
+  control) and completes exactly once
+  (`[.completed "2" "get_state" <frame>]`).
+- **Why:** engine replies pass through to the caller verbatim, an engine refusal
+  surfaces as the typed `engineFailed` error, and a submission made after a refusal
+  still correlates and completes exactly once.
+
+### SS11 — Handshake walks once over the hooks
+
+- **Actor:** a session caller driving `Session.handshake` from `session_check` over
+  the scripted `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.handshake` on the public driver surface; the recorded
+  hook-action log and the returned state are the external boundary the scenario
+  observes.
+- **Given:** script: spawn ok; read none → `ready_v2_capability`; write ok; read none →
+  `response_negotiate_protocol_1`.
+- **When:** `Session.handshake` over the scripted hooks.
+- **Then:** `.ok state` where `engine.negotiated` is true, `pendingCommands` is empty
+  (the negotiate reply correlated and was consumed), `nextId == 2` (the first caller id
+  is minted after the handshake), `submissions` is empty, `stretchOpen` is false,
+  `events` is exactly `[.completed "1" "negotiate_protocol" <decoded frame>]`,
+  `parseErrors` is empty; the action log is exactly spawn; readLine none; write
+  `String.toUTF8 (encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 })
+  ++ "\n")`; readLine none.
+- **Why:** the handshake walks once, writes the engine's reply immediately, correlates
+  its own command, opens no stretch, and registers no caller submission; the exhausted
+  script fails loudly if the loop walked a second time.
+
+### SS12 — Steer while a prompt is in flight keeps the settlement stretch open
+
+- **Actor / boundary:** as SS11, driving `Session.send` and `Session.pump` after the
+  handshake.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.steer` while the prompt is in flight (id 3); pump → `response_steer_3`; pump →
+  `prompt_result_settled_2`.
+- **When:** the scripted sequence above.
+- **Then:** the prompt submission opens the stretch (`stretchOpen` true, `settled`
+  false); the prompt ack completes the prompt command and the stretch stays open; the
+  steer submission keeps the stretch open and registers awaiting correlation; the steer
+  response completes exactly once and the stretch still is open with `settledCount 0`;
+  the settlement pump produces exactly
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes the
+  stretch; `settledCount == 1` for the stretch; the steer's `completedCount == 1`; the
+  queue keeps the full emission order; the action log shows the steer write reaching the
+  wire between the pumps (the pinned "reaches the model" half).
+- **Why:** settlement stretches stay open across steering activity: the steer neither
+  closes nor re-arms the stretch, and the stretch's settle closes it exactly once with
+  the prompt completion.
+
+### SS13 — Follow-up before settle completes exactly once after the prompt
+
+- **Actor / boundary:** as SS12.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.follow_up` before settle (id 3); pump → `prompt_result_settled_2`; pump →
+  `response_follow_up_3`.
+- **When:** the scripted sequence above.
+- **Then:** the follow-up submission keeps the stretch open and registers awaiting
+  correlation; the settled prompt_result produces exactly
+  `[.promptCompleted "2" (.result true .completed none), .settled]` while the follow-up
+  has not completed (control: `completedCount "3" == 0` at that stage); the follow-up
+  response then completes exactly once (`completedCount "3" == 1` overall); the session
+  settled once across the follow-up activity (`settledCount == 1`, stretch closed); the
+  queue keeps prompt-before-follow-up order; the action log binds the follow-up write to
+  its position.
+- **Why:** the pinned interaction — a follow-up submitted before settle neither steals
+  nor pre-empts the prompt's completion; it completes exactly once after it. Whether omp
+  opens a new settlement stretch for the follow-up's own run is a fence, not pinned
+  here.
+
+### SS14 — Each stretch settles exactly once across two stretches
+
+- **Actor / boundary:** as SS12.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  pump → `prompt_result_settled_2`; send `.abort_and_prompt` (id 3); pump →
+  `response_abort_and_prompt_3`; pump → `prompt_result_settled_3`.
+- **When:** the scripted sequence above.
+- **Then:** the first stretch settles once with
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes with
+  `engine.settled` true; the `abort_and_prompt` submission reopens the stretch and
+  re-arms the engine's settlement (`stretchOpen` true, `settled` false,
+  `pendingPrompts == [("2", .completed), ("3", .awaitingResult)]`); its response
+  completes its command; the second stretch still is open before its settle with
+  `settledCount` still 1; the second settlement produces exactly
+  `[.promptCompleted "3" (.result true .completed none), .settled]`; at the end
+  `settledCount == 2` across both stretches, each `promptCompleted` once, the
+  `abort_and_prompt` completed once, and the final state has the stretch closed with
+  `engine.settled` true.
+- **Why:** each stretch's settle is observed exactly once — the re-arm through the
+  engine's public `settled` field makes a second settlement observable instead of
+  swallowed by the engine's single-shot stickiness.
+
+### SS15 — Parse-error recovery is typed and non-fatal
+
+- **Actor / boundary:** as SS11, driving the handshake and pumps with malformed lines.
+- **Given:** script: spawn ok; read none → `malformed`; read none →
+  `ready_v2_capability`; write ok; read none → `response_negotiate_protocol_1`; write
+  ok; read none → `malformed`; read none → `response_prompt_ack_2`; read none →
+  `prompt_result_settled_2`; with `.prompt` (id 2) sent after the handshake.
+- **When:** the scripted sequence above.
+- **Then:** the handshake accumulates one malformed parse error and still negotiates
+  (`nextId == 2`); the malformed pump line returns `.parseError` and accumulates a
+  second; the event queue is unchanged by parse errors; the engine and stretch
+  bookkeeping are untouched by them; the next lines complete the prompt and settle the
+  stretch exactly once; the action log shows no write for the malformed lines.
+- **Why:** a recoverable single-line decode failure is typed, accumulated, and
+  non-fatal — the driver's intake continues and the session completes normally.
+
+### SS16 — Hook failures, EOF, and engine refusals surface typed
+
+- **Actor / boundary:** as SS11, over eight small scripts, each exhausting at its
+  failing hook.
+- **Given:** eight scripts: spawn error "exec failed"; handshake write error "broken
+  pipe" after the ready read; pump read error "read broke"; pump unarmed `timedOut`;
+  pump EOF; pump of a second `ready_v2_capability` line from a post-ready state; send
+  write error "pipe closed"; pump reply-write error "reply write failed" after the
+  negotiate write.
+- **When:** each script run against its entry point.
+- **Then:** spawn failure is exactly `.error (.spawnFailed "exec failed")` with action
+  log `[spawn]` — no other hook runs; the handshake write failure is exactly
+  `.error (.writeFailed "broken pipe")` after the negotiate write; the pump read
+  failure is exactly `.error (.readFailed "read broke")`; the unarmed timeout is
+  exactly `.error (.readFailed <unarmed-read detail>)`; pump EOF is
+  `.ok (.eof, <state unchanged>)`; the duplicate ready through the pump is exactly
+  `.error (.engineFailed .duplicateReady)` with log `[readLine none]` and no write; the
+  send write failure is exactly `.error (.writeFailed "pipe closed")` with log
+  `[write get_state bytes]`; the pump reply-write failure is exactly
+  `.error (.writeFailed "reply write failed")` after the negotiate write.
+- **Why:** every hook and engine refusal surfaces as the typed `SessionError` naming
+  the failing path, EOF is a caller-decided terminal with state unchanged, and the
+  action log pins that a refused step performs no further hooks.
+
+### SS17 — Teardown with an open stretch refuses typed and changes nothing
+
+- **Actor:** a session caller driving `Session.teardown` from `session_check` over
+  the scripted `HookInterface` callbacks driven through the machine runner.
+- **Boundary:** `Session.teardown` on the public driver surface; the typed refusal,
+  the recorded hook-action log, and the caller-held state are the external boundary the
+  scenario observes.
+- **Given:** after the handshake, a `.prompt` (id 2) sent while its stretch is open
+  (`stretchOpen` true, `settled` false); no further scripted hook results exist.
+- **When:** `Session.teardown 5000 <state>` over the scripted hooks.
+- **Then:** the result is exactly `.error .teardownWithOpenStretch`; the action log is
+  byte-identical to the pre-call log — zero closeStdin and zero terminate calls (the
+  count controls); the caller-held state is unchanged in every bookkeeping field:
+  `stretchOpen` still true, `tornDown` false, `engine.settled` false, the prompt still
+  registered in `pendingCommands`, the event queue untouched.
+- **Why:** a teardown attempt before the final settle is a typed refusal that performs
+  no hook and changes nothing; the exhausted script would fail loudly if any hook ran.
+
+### SS18 — Teardown after the final settle: close, armed drain, exactly-once terminate
+
+- **Actor / boundary:** as SS17, over the full handshake→prompt→settle→teardown path.
+- **Given:** after the handshake: send `.prompt` (id 2); pump →
+  `response_prompt_ack_2`; send `.follow_up` (id 3); pump → `prompt_result_settled_2`
+  (the stretch closes — the settle that is final per the ruling above); then teardown
+  with budget 5000 over a drain script: read `response_follow_up_3`, read `malformed`,
+  read EOF.
+- **When:** `Session.teardown 5000 <settled state>` over the scripted hooks, then the
+  post-teardown refusals.
+- **Then:** the stretch is closed before the call; teardown returns `.ok` with
+  `tornDown` true and `stretchOpen` false; the drain processed the queued follow-up's
+  response so its completion lands exactly once (`completedCount "3" == 1`) after the
+  settle — the ruling's "teardown at settle cannot interrupt queued work"; the drain
+  parse error is accumulated; the action log is exactly: (handshake and caller writes as
+  scripted) closeStdin; readLine (some 5000) ×3; terminate — `closeStdinCount == 1`,
+  `terminateCount == 1`; after it, `Session.submit` and `Session.send` both refuse
+  exactly `.error .submissionAfterTeardown` and a second teardown refuses exactly
+  `.error .teardownAfterTeardown` — each with the action log unchanged by the refusal.
+- **Why:** teardown after the final settle closes stdin, drains to EOF under the armed
+  budget — completing in-flight submissions exactly once as their lines arrive — and
+  terminates exactly once, after which every mutating entry point refuses typed.
+
+### SS19 — Timed-out armed drain surfaces typed, terminates once, state retryable
+
+- **Actor / boundary:** as SS17, over the settled path with a draining drain.
+- **Given:** after the handshake, prompt ack, and settlement (stretch closed), teardown
+  with budget 5000 over a drain script whose first armed read returns `timedOut`.
+- **When:** `Session.teardown 5000 <settled state>` over the scripted hooks.
+- **Then:** the result is exactly `.error .shutdownDeadlineExpired`; the action log is
+  exactly: (handshake and caller writes) closeStdin; readLine (some 5000); terminate —
+  `terminateCount == 1` and no read after the timed-out one; the caller-held state is
+  unchanged: settled, stretch closed, `tornDown` false (the failed attempt is retryable
+  from the caller's state).
+- **Why:** an expired armed drain deadline surfaces as the typed
+  `shutdownDeadlineExpired` after exactly one terminate, mirroring the session driver's
+  drain rule, and leaves the caller's state honest for a retry.
+
+### SS20 — Fatal drain outcomes surface typed and still terminate exactly once
+
+- **Actor / boundary:** as SS17, over three small drain scripts.
+- **Given:** three teardowns from a closed-stretch state: drain read error "read broke";
+  drain line whose engine reply write fails ("reply write failed"); drain line that is a
+  duplicate `ready` frame from a post-ready state (engine refusal).
+- **When:** each `Session.teardown 5000 <state>` over the scripted hooks.
+- **Then:** the read failure is exactly `.error (.readFailed "read broke")`; the reply
+  write failure is exactly `.error (.writeFailed "reply write failed")`; the engine
+  refusal is exactly `.error (.engineFailed .duplicateReady)`; each action log ends
+  closeStdin, the armed reads actually made, terminate — `terminateCount == 1` in all
+  three; no outcome after the fatal one.
+- **Why:** every fatal drain outcome surfaces typed and still terminates the child
+  exactly once — no path leaves an unreaped child or an untyped failure.
+
+### SS21 (base-compatible port) — red reconstruction note
+
+In the base-compatible port of fe4f949 (see the Reachability field), SS21's
+`stretchOpeners` conjunct is omitted and the post-failure assertion is
+`!s2.stretchOpen`; every other Then clause runs unchanged, and the failing clause at
+the defect-state base is the final teardown-succeeds assertion.
+
+### SS21 — A rejected sole prompt closes the stretch; teardown then succeeds
+
+- **Actor / boundary:** as SS17, over the send→reject→teardown path.
+- **Given:** after the handshake, `.prompt` sent (id 2) with its stretch open; then a
+  failed prompt response (`response_prompt_failure_2`); then teardown with budget 5000.
+- **When:** `teardown` (while open, first), the failure pump, then `teardown` again.
+- **Then:** the first teardown — while the stretch is open — refuses exactly
+  `.error .teardownWithOpenStretch` with zero hook calls and the action log unchanged
+  (the affirmative control that the gate still fires when it should); the failure pump
+  produces exactly `[.promptNotAccepted "2" (some "rejected") (some "context_full")]`
+  (no generic `failed` event) and closes the stretch — `stretchOpen == false`,
+  `stretchOpeners == []`, `engine.settled == false`; the second teardown succeeds:
+  `.ok` with `tornDown == true`, action log exactly closeStdin; readLine (some 5000);
+  terminate, `closeStdinCount == 1`, `terminateCount == 1`; post-teardown `submit`
+  refuses exactly `.error .submissionAfterTeardown`.
+- **Why:** the rejected prompt's stretch can never settle, so it closes on the failure
+  exactly as a settle closes it — the session whose only prompt was rejected is
+  reusable right up to and including teardown.
+
+### SS22 (base-compatible port) — red reconstruction note
+
+In the base-compatible port of fe4f949, SS22's `stretchOpeners` conjuncts
+are omitted: the B-rejection, steer-failure, and pre-close stage assertions reduce to
+`stretchOpen` alone, the post-A-rejection assertion to `!stretchOpen`; every other Then
+clause runs unchanged, and the failing clauses at the defect-state base are the
+post-A-rejection stretch-closed conjunct and the final teardown-succeeds assertions.
+
+### SS22 — Only the last outstanding opener's failure closes the stretch
+
+- **Actor / boundary:** as SS17, over a two-prompt stretch with a non-opener failure.
+- **Given:** after the handshake: `.prompt` A sent (id 2); `.prompt` B sent (id 3) under
+  the same stretch; B's failed response pumped; teardown attempted; `.steer` sent (id 4);
+  steer's failed response pumped; teardown attempted; A's failed response pumped; then
+  teardown with budget 5000.
+- **When:** the scripted sequence above.
+- **Then:** B's rejection produces `[.promptNotAccepted "3" ...]` and leaves the stretch
+  OPEN with `stretchOpeners == ["2"]` — A still outstanding (control: teardown refuses,
+  zero hooks); the steer's failure produces `[.failed "steer" "4" (some "busy") (some
+  "session_busy")]` and leaves the stretch OPEN (control: teardown refuses, zero hooks —
+  a non-opener failure never closes it); A's rejection produces
+  `[.promptNotAccepted "2" ...]`, empties `stretchOpeners`, and closes the stretch; the
+  final teardown succeeds: `.ok` with `tornDown == true`, `terminateCount == 1`; the
+  event queue keeps emission order throughout.
+- **Why:** the stretch closes exactly when nothing submitted under it can still produce
+  settlement — opener failures remove only their own id, non-opener failures never
+  close, and the last outstanding opener's failure closes it.
+
+### SS23 — Abort mid-cycle: settlement closes, session reusable, teardown succeeds
+
+- **Actor / boundary:** as the teardown scenarios' actor, driving send, pump, and
+  teardown across an aborted cycle.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  send `.abort` (id 3); pump → `response_abort_3`; pump →
+  `prompt_result_aborted_settled_2` (status aborted, sessionSettled true); send `.prompt`
+  (id 4); pump → `response_prompt_ack_4`; pump → `prompt_result_settled_4`; teardown with
+  budget 5000 over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the prompt opens the stretch (outstanding opener "2"); the abort submission
+  registers awaiting without disturbing it; the abort response completes the abort
+  exactly once and leaves the stretch open pending settlement; the aborted settled
+  result produces exactly `[.promptCompleted "2" (.result true .aborted none), .settled]`
+  and closes the stretch (openers cleared, engine settled); the next prompt reopens and
+  re-arms (opener "4") and completes and settles once; counted once each: the abort, both
+  prompt completions, both prompt submissions, two settles; teardown succeeds
+  (`tornDown`, one closeStdin, one terminate); the action log binds every write and read
+  to its position.
+- **Why:** an abort mid-cycle leaves the session reusable — the settlement observation
+  closes the stretch, the next command opens a fresh one, and nothing completes twice.
+
+### SS24 — bash cancelled mid-flight completes once without corrupting the session
+
+- **Actor / boundary:** as SS23.
+- **Given:** send `.bash "sleep 60"` (id 2, no stretch); send `.abort_bash` (id 3); pump
+  → `response_abort_bash_3`; pump → `response_bash_cancelled_2`; pump the same bash
+  response again; send `.get_state` (id 4); pump → `response_get_state_4`; teardown over
+  an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** bash registers awaiting without opening a stretch; the abort_bash response
+  completes abort_bash once and leaves bash awaiting; the cancelled bash response
+  completes bash once (success true, `cancelled: true`); the duplicate surfaces exactly
+  `.staleCompletion "2" "bash" <frame>`; both submissions terminal; the next command
+  completes; no stretch opened and no settle observed across the whole run; teardown
+  succeeds with one closeStdin and one terminate; the action log is exact.
+- **Why:** a bash submit-and-cancel completes or cancels exactly once without
+  corrupting the session — the duplicate terminator is stale, the session stays
+  unsettled and reusable, and teardown works.
+
+### SS25 — the abort_and_* family and cancel_subagent correlate exactly once out of order
+
+- **Actor / boundary:** as SS23.
+- **Given:** send `.abort_and_restore_queue` (2), `.abort_and_deliver_queue` (3),
+  `.cancel_subagent` (4); pump the responses out of order (4, 2, 3), then the restore
+  response again; teardown over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** all three registered awaiting; the out-of-order completions each bind their
+  own id, command name, and full frame; the duplicate restore response surfaces exactly
+  `.staleCompletion "2" "abort_and_restore_queue" <frame>`; each command counted once;
+  the queue keeps emission order; the family leaves the session reusable and unsettled
+  (no stretch opened, no settle observed); teardown succeeds with one closeStdin and one
   terminate.
-- **When:** `Session.run hooks config`.
-- **Then:** result is exactly `.error .shutdownDeadlineExpired`; the action log ends
-  with closeStdin, readLine `(some 5000)`, terminate — no read after the timed-out one;
-  the full log is: spawn; readLine none; write (negotiate bytes); readLine none; write
-  (prompt bytes); readLine none; closeStdin; readLine (some 5000); terminate. The armed
-  budget recorded equals `config.shutdownDeadlineMs`.
-- **Why:** an expired output-delivery deadline surfaces as the typed failure after
-  exactly one terminate and no further reads.
+- **Why:** the abort-and-queue family and subagent cancellation ride the same id
+  correlation — exactly once, out-of-order safe, duplicate stale — without any stretch
+  or settlement side effect.
 
-### SE5 — Negotiation refusal surfaced typed through the session
+### SS26 — deferred settlement: the unsettled aborted result keeps the stretch open
 
-- **Actor:** a session caller running `Session.run` from `session_check` over the
-  harness's pure scripted monad (`ScriptM`).
-- **Boundary:** `Session.run` on the public `OmpRpc.Session` surface; the recorded hook
-  invocations (the action log: every hook call with its argument bytes and armed budget,
-  in order) are the external boundary the scenario observes.
-- **Given:** config as SE1. Script: spawn ok; read none → `ready_v1_supported`;
-  terminate.
-- **When:** `Session.run hooks config`.
-- **Then:** result is exactly `.error (.engineFailed (.protocolUnsupported [1]))`; the
-  action log is exactly: spawn; readLine none; terminate — with no write call.
-- **Why:** the engine's negotiation refusal surfaces through the session as the typed
-  `engineFailed` failure with the offered versions intact, and cleanup still terminates
-  the spawned child exactly once.
+- **Actor / boundary:** as SS23.
+- **Given:** send `.prompt` (2); pump → `response_prompt_ack_2`; send `.abort` (3); pump
+  → `response_abort_3`; pump → `prompt_result_aborted_2` (status aborted,
+  sessionSettled false); pump → `session_settled`; send `.get_state` (4); pump →
+  `response_get_state_4`; teardown over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the abort response completes once and leaves the stretch open; the aborted
+  result produces exactly `[.promptCompleted "2" (.result true .aborted none)]` — no
+  settled event — and the stretch stays open (opener "2" outstanding);
+  `session_settled` produces exactly `[.settled]` and closes it (openers cleared, engine
+  settled); the next command completes once; counted once each: abort, prompt
+  completion, next command, one settle; teardown succeeds.
+- **Why:** settlement, not the abort, closes the stretch — with settlement deferred the
+  stretch stays open across the prompt's terminal result, and the deferred
+  `session_settled` closes it.
+
+### SS27 — Deferred settlement twin does not close a re-armed stretch
+
+- **Actor / boundary:** as SS23, driving send, pump, and teardown across a settled
+  prompt followed by a re-armed second prompt.
+- **Given:** after the handshake: send `.prompt` (id 2); pump → `response_prompt_ack_2`;
+  pump → `prompt_result_settled_2` (first settlement observed, stretch closes); send
+  `.prompt` (id 3, the re-arm); pump → `session_settled` (the bare twin, before prompt
+  3's ack); pump → `response_prompt_ack_3`; pump → `prompt_result_settled_3`; teardown
+  with budget 5000 over an EOF drain.
+- **When:** the scripted sequence above.
+- **Then:** the first stretch settles once with
+  `[.promptCompleted "2" (.result true .completed none), .settled]` and closes; the
+  second prompt re-arms the stretch (`stretchOpen` true, `engine.settled` false,
+  `stretchOpeners == ["3"]`, `engine.pendingPrompts == [("2", .completed),
+  ("3", .awaitingResult)]`); the twin pump produces exactly `[]` (no `.settled` event)
+  and leaves the stretch open and unsettled with `stretchOpeners == ["3"]`,
+  `engine.pendingPrompts == [("2", .completed), ("3", .awaitingResult)]`, and
+  `settledCount == 1`; the prompt ack completes exactly once and leaves that state
+  intact; the second settlement produces exactly
+  `[.promptCompleted "3" (.result true .completed none), .settled]` and closes the
+  stretch; counted once each: both prompt acks, both prompt completions, two settles;
+  teardown succeeds (`tornDown`, one closeStdin, one terminate) with the exact action
+  log.
+- **Why:** after a settlement is observed, a re-armed stretch ignores the deferred bare
+  `session_settled` twin: the new stretch closes only on its own opener's terminal
+  outcome, and no settled event is reported for a prompt omp has not started.
+
+## Decision record — streaming delta surfacing (SS28–SS29)
+
+- **Reachability: `new surface` for SS28 and SS29.** Base observation at revision
+  `88c89d96866924b338f66096f579613447c20126`, extracted with
+  `git archive 88c89d96866924b338f66096f579613447c20126 | tar -x -C <fresh temporary
+  directory outside the repository>`: `OmpRpc/Session.lean` carries the
+  `messageDelivered`/`messageMismatch` passes into `SessionEvent`, but has no event
+  carrying an individual streaming delta under any name — `foldOutcome` maps only
+  `.messageDelivered` and `.messageMismatch` from the engine's streaming outcomes, and
+  `Session.pump` admits each line through `Session.step` without any delta event. A
+  detector scanning `OmpRpc/Session.lean` at that revision for `messageDelta` finds no
+  match. Affirmative control for the same detector: it finds the `.messageDelivered`
+  mapping arm (`OmpRpc/Session.lean:610`), the `.messageMismatch` arm (`:612`), and the
+  pinned SS11–SS27 scenarios demonstrate those session boundaries. Compile-safe base
+  probes running the scripted `HookInterface` substrate against that revision observed:
+  pumping the ready handshake, prompt ack, `message_start`, two `text_delta`
+  `message_update` lines, a matching `message_end`, and a settled `prompt_result`
+  yielded per pump: ack `.line [.completed "2" "prompt" <ack>] []`; `message_start`
+  `.line [] []`; each `text_delta` line `.line [] []` (zero fragment-bearing events);
+  matching `message_end` `.line [.messageDelivered (some "msg-1") <end>] []`; and
+  `prompt_result` `.line [.promptCompleted "2" (.result true .completed none), .settled] []`;
+  the queued events were exactly a completed negotiate response, the completed prompt
+  ack, `messageDelivered (some "msg-1")`, `promptCompleted`, and `settled`. Pumping the
+  same lines with a divergent `message_end` differed only at that pump:
+  `.line [.messageDelivered (some "msg-1") <divergent end>, .messageMismatch (some "msg-1") <assembled>] []`,
+  with both events in the queued list and still zero fragment events. No cut is
+  constructed: the contract runs green against the final bytes.
+- **Mock shape:** unchanged from the earlier records — the IO-Ref-backed scripted
+  `HookInterface` substrate with synchronous machine runner, scripted read/write results
+  and a recorded action log. The streaming `message_start`/`message_update`/`message_end`
+  lines are built in Lean as typed `Frame` values and encoded with `encodeFrame` into
+  scripted line bytes; no new fixture files and no real child, network, model, or clock.
+- **Relational assertions:** exact typed event lists per pump — each `.line` carries the
+  full `SessionEvent.messageDelta` value including the exact `AssistantMessageEvent`
+  (with its `partial` snapshot) and `messageId` `some "msg-1"` — beside the complete
+  queued-event list binding delta-before-delivered order, the completed prompt and
+  negotiate frames, and the settled/completed tail unchanged. `mismatchCount` counts
+  `messageMismatch` events so SS28 asserts zero and SS29 asserts one beside the exact
+  list.
+- **Repository paths:** subject `OmpRpc/Session.lean`; check source
+  `tests/session/SessionCheck.lean`; record `tests/session/session-contract.md`; runner
+  `tests/session/run.sh`; scenario sections `### SS28`–`### SS29` in this file. No new
+  fixtures.
+- **Focused command (runs SS1–SS29 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** `SessionEvent.messageDelta` is the only new event surface; the
+  engine's reassembly and mismatch semantics remain pinned by EN17–EN20, and
+  `message_start`/delivered/settled behavior stays unchanged. Scenario ids are `SS`-prefixed.
+
+### SS28 — Pump-time delta surfacing over a matching stream
+
+- **Actor:** A session caller driving `Session.handshake`, `Session.send`, and
+  `Session.pump` from `session_check` over the scripted in-process `HookInterface`
+  substrate.
+- **Boundary:** `Session.pump` on the public `OmpRpc.Session` driver surface; the pumped
+  `.line` events, replies, queued state, and action log are observed.
+- **Given:** After the handshake (spawn, ready, negotiate write, negotiate response),
+  a `.prompt` send (id `2`), then scripted lines: prompt ack `response_prompt_ack_2`;
+  `message_start` (assistant, empty content, `messageId` `msg-1`); two `message_update`
+  lines with `text_delta` events `"hel"` then `"lo world"` at contentIndex `0` and
+  partial snapshots whose text is `"hel"` then `"hello world"`;
+  a matching `message_end` delivering `"hello world"` with `completedAt` `20`; and
+  settled `prompt_result_settled_2`.
+- **When:** `Session.pump` is called once per scripted line in order after the prompt
+  send.
+- **Then:** The ack pump emits `[.completed "2" "prompt" <ack>]`; the `message_start`
+  pump emits `[]`; each `text_delta` pump emits exactly one
+  `.messageDelta (some "msg-1") (.textDelta 0 <fragment> <partial>)` with the exact
+  typed event and no reply; the matching `message_end` pump emits exactly
+  `[.messageDelivered (some "msg-1") <end message>]` with no `.messageMismatch`; the
+  settled `prompt_result` pump emits
+  `[.promptCompleted "2" (.result true .completed none), .settled]`. The queued events
+  are exactly the negotiate completion, prompt ack completion, the two exact
+  `messageDelta` events in fragment order, `messageDelivered`, `promptCompleted`, and
+  `settled`, with `mismatchCount == 0`; the recorded action log binds the writes and
+  reads to their positions.
+- **Why:** Streaming deltas surface through `Session.pump` with their exact typed events
+  and frame `messageId` before the delivered message, while a matching end frame adds no
+  mismatch and the completed/settled events are unchanged.
+
+### SS29 — Pump-time delta surfacing with a divergent end frame
+
+- **Actor / boundary:** as SS28.
+- **Given:** As SS28, except the scripted `message_end` delivers the assistant message
+  with text `"goodbye world"` (and `completedAt` `20`) while the two streamed
+  `text_delta` fragments remain `"hel"` and `"lo world"` (assembling to `"hello world"`).
+- **When:** The same sequence of `Session.pump` calls.
+- **Then:** The two `text_delta` pumps each emit exactly
+  `.messageDelta (some "msg-1") (.textDelta 0 <fragment> <partial>)`; the divergent
+  `message_end` pump emits exactly
+  `[.messageDelivered (some "msg-1") <divergent end message>, .messageMismatch (some "msg-1") <assembled>]`
+  with the assembled assistant message unmasked (`completedAt := none`); the settled
+  `prompt_result` pump emits the unchanged completion and settlement events. The queued
+  events are exactly the negotiate completion, prompt ack, both exact `messageDelta`
+  events, `messageDelivered`, `messageMismatch` with bound operands, `promptCompleted`,
+  and `settled`, with `mismatchCount == 1`; the action log is exact.
+- **Why:** Deltas surface before the delivered/mismatch pair at pump time, and the
+  mismatch observation binds the delivered divergent end frame to the faithful streamed
+  assembly.

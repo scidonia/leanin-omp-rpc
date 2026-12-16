@@ -56,6 +56,26 @@ After P13, the conductor bumps the leanin pin to v0.17.0 (its acceptance delta; 
 spawn from leanin#171 shipped there, with our used surface unchanged) and P14 adopts the
 scoped bracket, deleting the caller-side reaping scaffolding the bracket subsumes.
 
+**The 0.2.0 line: rename, integration, machine form, REPL.** Nothing consumes the library
+yet, so the naming is settled now: the long-lived driver is the library's session, and the
+one-shot prompt-per-child lifecycle is dropped — its only caller (the transport's bracket
+program) is rewritten on the renamed driver, and the one-shot's own check area retires with
+its surface (P15). The transport then moves to leanin v0.18.0, where `BufReader.readLine`
+replaces the hand-rolled line assembly and `LineBuffer` is deleted (P16). The driver
+compiles to `async def` machines with a typed raise channel — the leanin#183
+parameterization the methodology spike was blocked on — with `race2` evaluated against the
+awaiting-gate mechanism (P17). Finally, a REPL demo reads questions from the program's own
+stdio over one live session — self-stdio (#182) is the primitive it leans on — ending on an
+empty line or EOF (P18). The methodology spike's findings (scratch replay 46/46 in machine
+form, raise-form match collapse, `IO.Error`-channel blocker now resolved) are recorded in
+the run state and retro corpus.
+
+**Streaming (P20).** The wire is already streaming-shaped — `message_start`/`text_delta`/
+`message_end` with the engine's reassembler accumulating fragments — but the driver only
+surfaces an event at the end frame, so consumers print per-message. P20 surfaces delta
+events at pump time and makes the REPL stream answers fragment-by-fragment, reconciling to
+the end frame's full text; the divergence case rides the existing mismatch machinery.
+
 ## Items
 
 | Id | Item | Depends on |
@@ -70,6 +90,8 @@ scoped bracket, deleting the caller-side reaping scaffolding the bracket subsume
 | P8 | 0.1.0 documentation | P7 |
 | P9 | Transport child reaping | P7 |
 | P10 | Mismatch observation fidelity | P9 |
+| P15–P19 | 0.2.0 line (rename, leanin 0.18.0, machine form, REPL, CI) | serial, see prose |
+| P20 | Streaming delta surfacing and streaming REPL | P18 |
 
 Most of the chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -253,6 +275,59 @@ no further than the values it builds arguments from.
             "tests/transport",
             "packages/transport-leanin/lake-manifest.json",
             "tests/transport/lake-manifest.json"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 7,
+      "source": "#steering",
+      "reason": "P19's binding constraint (fake-child scenarios still run on CI) requires a skip-live mode in TransportCheck.lean itself; run.sh alone can only skip the whole invocation",
+      "changes": [
+        {
+          "item": "P19",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            ".github/workflows",
+            "tests/transport/run.sh"
+          ],
+          "to": [
+            ".github/workflows",
+            "tests/transport/run.sh",
+            "tests/transport/TransportCheck.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "P20's new SessionEvent/EngineOutcome constructor breaks the exhaustive eventStr renderer in TransportCheck and three outcome expectations in MessageCheck; same P6-revision-4 shape, expectations stay binding on both operands",
+      "changes": [
+        {
+          "item": "P20",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "tests/engine",
+            "tests/session",
+            "demo/Repl.lean",
+            "demo/repl_check"
+          ],
+          "to": [
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Session.lean",
+            "tests/engine",
+            "tests/session",
+            "demo/Repl.lean",
+            "demo/repl_check",
+            "tests/transport/TransportCheck.lean",
+            "tests/message/MessageCheck.lean"
           ],
           "basis": "shared-surface"
         }
@@ -562,6 +637,146 @@ no further than the values it builds arguments from.
         "the full gate green after the adoption"
       ],
       "commit": "refactor: adopt the scoped spawn bracket for transport children"
+    },
+    {
+      "id": "P15",
+      "title": "Session rename, one-shot retirement",
+      "outcome": "The long-lived driver is the library's session: `OmpRpc/Converse.lean` is renamed `OmpRpc/Session.lean` with every Converse-prefixed name moved to Session-prefixed names (module, facade, `ConverseState`, `ConverseEvent`, `ConverseError`, hooks type, call sites, demo, README), and the one-shot prompt-per-child lifecycle surface is removed — the transport's `runSession` bracket program is rewritten on the renamed driver's startup/teardown primitives, the old `tests/session/` area (one-shot SE1–SE5) retires with its surface, and `tests/converse/` becomes the session area with its scenario ids renumbered to the area prefix.",
+      "dependsOn": [
+        "P11",
+        "P14"
+      ],
+      "ownedPaths": [
+        "OmpRpc/",
+        "OmpRpc.lean",
+        "packages/transport-leanin/",
+        "tests/converse/",
+        "tests/session/",
+        "demo/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p15-session-rename",
+      "evidence": [
+        "clean cutover: no Converse-prefixed names and no one-shot surface remain (grep-census zero on both)",
+        "the renamed session area's full check suite green with renumbered ids, cross-references in other contract records updated",
+        "transport TX contracts green against the rewritten bracket program",
+        "README and facade documentation naming `OmpRpc.Session` only"
+      ],
+      "commit": "refactor: name the long-lived driver Session and retire the one-shot lifecycle"
+    },
+    {
+      "id": "P16",
+      "title": "leanin 0.18.0 integration",
+      "outcome": "The transport builds on leanin v0.18.0: the child's stdout JSONL is read through `BufReader.readLine` (delimiter-delimited read with mandatory cap and suffix retention), the hand-rolled `LineBuffer` module is deleted, and every TX contract holds with the read budget mapped to the cap as a stated, typed outcome.",
+      "dependsOn": [
+        "P15"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/transport/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p16-leanin-018",
+      "evidence": [
+        "tests/transport/run.sh green with LineBuffer deleted (grep-census zero)",
+        "the transport contract record states the budget-to-cap mapping and the EOF policy against recvUntil's documented semantics (RU1–RU6)",
+        "the full gate green on the bumped pin with regenerated manifests"
+      ],
+      "commit": "refactor: read JSONL with leanin BufReader on the 0.18.0 pin"
+    },
+    {
+      "id": "P17",
+      "title": "Session driver in machine form",
+      "outcome": "The session driver compiles to `async def` machines with a typed raise channel (leanin#183's `raises E` parameterization): the ok/error matching at the driver's CPS boundaries collapses into raise/catch, typed refusals survive as the machine's raise type, and every session contract replays green in machine form. `race2` with exactly-once loser settlement is evaluated against the awaiting-gate mechanism and adopted only if the contract surface simplifies without loss.",
+      "dependsOn": [
+        "P16"
+      ],
+      "ownedPaths": [
+        "OmpRpc/",
+        "tests/session/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p17-machine-form",
+      "evidence": [
+        "every renumbered session contract green against the machine-form driver",
+        "a stated match-count census for the driver layer before and after, per the methodology spike's instrument",
+        "the awaiting-gate decision (adopt race2 or keep the mechanism) recorded with its rationale either way",
+        "the full gate green"
+      ],
+      "commit": "refactor: compile the session driver to machine form"
+    },
+    {
+      "id": "P18",
+      "title": "stdio REPL demo",
+      "outcome": "`demo/Repl.lean` reads questions from the program's own stdio — leanin #182's self-stdio carriers — and answers each through one live omp session on the renamed driver, ending on an empty line or EOF with settle-guarded teardown. A check drives it over pipes with a scripted fake omp child (no model call); a live run against real omp is a reported smoke with a sanitized transcript.",
+      "dependsOn": [
+        "P17"
+      ],
+      "ownedPaths": [
+        "demo/"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p18-repl-demo",
+      "evidence": [
+        "a clean flake build of the demo",
+        "a pipe-driven check against a scripted fake child: question in, answer line out, empty line ends with clean teardown",
+        "a reported live run with a sanitized transcript",
+        "a README example section with the run command"
+      ],
+      "commit": "feat: add the stdio REPL demo"
+    },
+    {
+      "id": "P19",
+      "title": "CI gate workflow",
+      "outcome": "A GitHub Actions workflow runs the repository gate on push and on pull requests: `tests/gate/run.sh` over every model-free check area, with the transport area's live-omp handshake (TX9) skipping gracefully when no `omp` binary is present, and the skip recorded honestly rather than silently green. CI performs no model calls and requires no omp installation.",
+      "dependsOn": [
+        "P16"
+      ],
+      "ownedPaths": [
+        ".github/workflows",
+        "tests/transport/run.sh",
+        "tests/transport/TransportCheck.lean"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p19-ci-gate",
+      "evidence": [
+        "an observed workflow run on the pull request: gate green with the transport live check skipped for absence of omp, and the skip stated in the run output",
+        "the transport contract record states the skip condition as part of the check's environment contract, not a silent pass",
+        "the workflow file contains no secret-bearing steps and runs only the flake gate"
+      ],
+      "commit": "ci: run the repository gate on push and pull requests"
+    },
+    {
+      "id": "P20",
+      "title": "Streaming delta surfacing and streaming REPL",
+      "outcome": "The session driver surfaces assistant message deltas as they arrive — `text_delta`/`thinking_delta` fragments already carried by the wire and reassembled by the engine become `SessionEvent` values the caller observes at pump time — and the stdio REPL streams each answer's text fragment-by-fragment as it is delivered, reconciling to the full message text at the end frame. The delta transcript over a fake child is pinned; the live streaming run is reported, not gated.",
+      "dependsOn": [
+        "P18"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Session.lean",
+        "tests/engine",
+        "tests/session",
+        "demo/Repl.lean",
+        "demo/repl_check",
+        "tests/transport/TransportCheck.lean",
+        "tests/message/MessageCheck.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p20-streaming",
+      "evidence": [
+        "a fake-child scenario emitting text_delta frames whose red at the item's base is the absence of any delta event at pump time, pinned green after surfacing",
+        "the reconciliation contract: a streamed transcript that ends exactly at the end frame's full text, with a divergence case exercised against the mismatch machinery",
+        "repl_check scenarios extended for streamed fragments; a reported live streaming run with a sanitized transcript"
+      ],
+      "commit": "feat: stream assistant message deltas through the session driver"
     },
     {
       "id": "P9",

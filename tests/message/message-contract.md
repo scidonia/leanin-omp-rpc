@@ -126,8 +126,10 @@ builds the library and check executable and exits nonzero on any mismatch.
   13 frames; no stream step emits a reply; after the `message_end` step the in-flight
   assembly queried under the frame's `messageId` is absent, and after the stream the
   state equals `EngineState.new`; the collected outcomes are exactly one
-  `EngineOutcome.messageDelivered` whose `messageId` and message equal the
-  `message_end` frame's; the delivered message equals the typed expected assistant
+  `EngineOutcome.messageDelta` for each of the stream's eleven `message_update` frames,
+  in order, each carrying that frame's `messageId` and typed `AssistantMessageEvent`,
+  followed by one `EngineOutcome.messageDelivered` whose `messageId` and message equal
+  the `message_end` frame's; the delivered message equals the typed expected assistant
   message (text `hello world` with signature `sig-text`, thinking `reason` with
   signature `sig-thinking`, item id `item-1` and narration `true`, and tool call
   `call1` named `bash` with JSON arguments `{"command":"ls"}`, with usage input `10`,
@@ -137,14 +139,17 @@ builds the library and check executable and exits nonzero on any mismatch.
   `AssistantMessageAccumulator` assembly of the stream's `message_update` events keyed
   by their `messageId`; the orphan `message_end` produces no outcomes and no replies
   and leaves the state equal to `EngineState.new`; the orphan `message_update` produces
-  no outcomes and no replies, and its seeded assembly is present under `none`.
-  On this conforming stream no outcome other than `EngineOutcome.messageDelivered` is
-  emitted — in particular no reassembly-mismatch observation; `fixtures/stream_divergent.jsonl`
-  (M6) is the same-run affirmative control for that non-delivered outcome detector.
+  exactly one `EngineOutcome.messageDelta` carrying `messageId` `none` and its typed
+  `text_delta` event (content index `0`, delta `x`, the expected final assistant
+  message as `partial`), no replies, and its seeded assembly is present under `none`.
+  No reassembly-mismatch observation is emitted on this conforming stream;
+  `fixtures/stream_divergent.jsonl` (M6) is the same-run affirmative control for that
+  detector.
 - **Why:** The engine reduces a fragmented `message_start`/`message_update`/
-  `message_end` stream to one delivered message, drops the in-flight assembly at
-  `message_end`, and handles orphan end and update frames without emitting spurious
-  outcomes or leaving state behind.
+  `message_end` stream to one delivered message, passes each `message_update`'s typed
+  event through as a raw delta outcome, drops the in-flight assembly at `message_end`,
+  and handles orphan end and update frames without emitting spurious outcomes or
+  leaving state behind.
 
 ### M6 — Reassembly divergence is observed, not silent
 
@@ -162,7 +167,10 @@ builds the library and check executable and exits nonzero on any mismatch.
   `EngineState.new`, collecting each step's outcomes, replies and the engine state.
 - **Then:** Every stream frame decodes and every `Engine.step` succeeds, consuming all
   13 frames; no stream step emits a reply; after the stream the state equals
-  `EngineState.new`. The collected outcomes are exactly
+  `EngineState.new`. The collected outcomes are exactly one
+  `EngineOutcome.messageDelta` for each of the stream's eleven `message_update` frames,
+  in order, each carrying that frame's `messageId` and typed `AssistantMessageEvent`,
+  followed by
   `[EngineOutcome.messageDelivered frameMessageId frameMessage, EngineOutcome.messageMismatch frameMessageId assembled]`,
   where `frameMessageId` and `frameMessage` are the `message_end` frame's own
   `messageId` and message (the authoritative `goodbye world` assistant message), and

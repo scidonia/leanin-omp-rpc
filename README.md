@@ -5,12 +5,16 @@ protocol — the frame values, the wire codecs, and the session engine — and a
 implementation that spawns `omp` as a subprocess and carries the protocol over its stdio
 with [LeanIn](https://github.com/scidonia/leanin).
 
-The core package models the protocol as a pure state machine. It imports no runtime,
-invokes no `IO` action in its pure modules, and opens no process. Commands, responses and
-events reach it as JSON values and leave it as a typed refusal or a state transition.
-Correlation by `id`, protocol negotiation, oversized-frame reassembly, and the
-yield-versus-settled session lifecycle are decisions the model makes, not behaviors a
-caller assembles.
+The core package models the protocol as a pure state machine. Its protocol model
+(`OmpRpc.Value`, `OmpRpc.Message`, `OmpRpc.Wire`, `OmpRpc.Chunk`, `OmpRpc.Spawn`,
+`OmpRpc.Engine`) and `OmpRpc.Session`'s pure core are runtime-free: they invoke no `IO`
+action and open no process. The session driver layer of `OmpRpc.Session` compiles to
+LeanIn's compiled-machine form (`async def`/`raises`) over an injected hook interface, so
+the core depends on LeanIn's compiled-machine layer; the process, pipes, and clock stay
+under `packages/`. Commands, responses and events reach the model as JSON values and
+leave it as a typed refusal or a state transition. Correlation by `id`, protocol
+negotiation, oversized-frame reassembly, and the yield-versus-settled session lifecycle
+are decisions the model makes, not behaviors a caller assembles.
 
 The concrete implementation ships separately under `packages/`. It spawns `omp` with the
 flags and environment a session needs, and carries the engine's emitted actions over the
@@ -23,10 +27,9 @@ The 0.1.0 surface is complete. The root package ships the `OmpRpc` library: the 
 module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Message`
 (tier-2 conversation content), `OmpRpc.Wire` (the JSONL frame codec), `OmpRpc.Chunk`
 (v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model), `OmpRpc.Engine` (the
-pure session engine), `OmpRpc.Session` (the session lifecycle driver), and `OmpRpc.Converse`
-(the async long-lived session driver core). The concrete
+pure session engine), and `OmpRpc.Session` (the async long-lived session driver). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
-pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.17.0`.
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.18.0`.
 
 ## Build
 
@@ -36,8 +39,8 @@ nix develop "path:$PWD" -c lake build
 
 ## Checks
 
-Behavior is checked by eight areas under `tests/` — `wire`, `chunk`, `spawn`, `engine`,
-`session`, `message`, `transport`, and `converse` — each self-contained, with its own `run.sh` and a
+Behavior is checked by seven areas under `tests/` — `wire`, `chunk`, `spawn`, `engine`,
+`session`, `message`, `transport` — each self-contained, with its own `run.sh` and a
 behavior contract at `tests/<area>/<area>-contract.md` that names the actor and the
 boundary every check drives. The `transport` area checks the concrete package against a
 fake child and includes a live `omp --mode rpc` handshake with no model call. The gate
@@ -53,8 +56,9 @@ nix develop "path:$PWD" -c tests/gate/run.sh
 `demo/SessionDemo.lean` drives one live multi-prompt session end to end through the
 library and the LeanIn transport: one child, one long-lived session, prompts in sequence,
 each answer printed as it arrives, then a clean drain and a typed exit. The optional
-argument selects the model (`--model`); without it, omp's configured default answers.
-Running it drives a real model, so it is not part of the checks; only its build is.
+argument is the model pattern, passed to omp as its `--model` value; without it, omp's
+configured default answers. Running it drives a real model, so it is not part of the
+checks; only its build is.
 
 ```sh
 cd demo
@@ -73,6 +77,33 @@ A2: A cow moos.
 Q3: What do the previous two questions have in common? Answer in one short sentence.
 A3: Both are simple factual questions unrelated to the repository.
 ```
+
+`demo/Repl.lean` reads questions from the program's own stdio — LeanIn's self-stdio
+carriers over its real stdin and stdout — and answers each through one live session,
+printing each answer line (`A<n>: ...`) as it arrives. An empty line or end of input ends
+the loop; the child then tears down with a settle guard and the process exits 0. Like
+`session_demo`, the optional argument is the model pattern, passed to omp as its `--model`
+value; without it, omp's configured default answers. Interactive use on a terminal and
+pipe-driven use both work.
+
+```sh
+cd demo
+nix develop "path:$PWD/.." -c lake build
+nix develop "path:$PWD/.." -c ./.lake/build/bin/repl
+```
+
+The REPL does not echo questions. With three questions typed on stdin, one per line, and
+an empty line to end, its stdout is the three answer lines the live session returned:
+
+```text
+A1: The capital of France is Paris.
+A2: A cow makes a mooing sound.
+A3: Both are one-sentence factual answers, each naming a single well-known thing.
+```
+
+The demo's build is checked, and `demo/repl_check/run.sh` drives the REPL over pipes
+against a scripted fake child with no model call (`nix develop "path:$PWD" -c bash
+demo/repl_check/run.sh` from the repository root).
 
 ## License
 

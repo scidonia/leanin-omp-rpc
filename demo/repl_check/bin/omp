@@ -1,0 +1,124 @@
+#!/bin/sh
+# Fake omp child for the stdio REPL check: hand-written sanitized JSONL only.
+# No model, no network, no clock. Exit 0 on stdin EOF; loud stderr and nonzero on an
+# unknown or unparseable request line.
+set -eu
+
+emit() {
+  printf '%s\n' "$1"
+}
+
+extract_id() {
+  printf '%s\n' "$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'
+}
+
+assistant_text_json() {
+  printf '{"role":"assistant","content":[{"type":"text","text":"%s","textSignature":"sig-text"}],"api":"anthropic-messages","provider":"p1","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":10,"duration":5,"ttft":1}' "$1"
+}
+
+assistant_end_json() {
+  printf '{"role":"assistant","content":[{"type":"text","text":"%s","textSignature":"sig-text"}],"api":"anthropic-messages","provider":"p1","model":"m1","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":10,"duration":5,"ttft":1,"completedAt":20}' "$1"
+}
+
+emit_assistant_start() {
+  emit "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"anthropic-messages\",\"provider\":\"p1\",\"model\":\"m1\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":10,\"duration\":5,\"ttft\":1},\"messageId\":\"$message_id\"}"
+}
+
+emit_delta_update() {
+  update_delta="$1"
+  update_text="$2"
+  update_message="$(assistant_text_json "$update_text")"
+  emit "{\"type\":\"message_update\",\"message\":$update_message,\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"$update_delta\",\"partial\":$update_message},\"messageId\":\"$message_id\"}"
+}
+
+emit_assistant_end() {
+  end_message="$(assistant_end_json "$1")"
+  emit "{\"type\":\"message_end\",\"message\":$end_message,\"messageId\":\"$message_id\"}"
+}
+
+# Ready frame: protocol version 1, supports 1 and 2, with frame limits and bash capability.
+emit '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}'
+
+if [ -n "${REPL_FAKE_ARGV:-}" ]; then
+  printf '%s\n' "$*" >> "$REPL_FAKE_ARGV"
+fi
+
+# First request line is the negotiate request.
+if ! IFS= read -r line; then
+  printf 'omp fake: expected negotiate_protocol request, got EOF\n' >&2
+  exit 1
+fi
+case "$line" in
+  *'"type":"negotiate_protocol"'*) ;;
+  *)
+    printf 'omp fake: expected negotiate_protocol request, got: %s\n' "$line" >&2
+    exit 1
+    ;;
+esac
+id="$(extract_id "$line")"
+if [ -z "$id" ]; then
+  printf 'omp fake: negotiate_protocol request has no id: %s\n' "$line" >&2
+  exit 1
+fi
+emit "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"negotiate_protocol\",\"success\":true,\"data\":{\"protocolVersion\":2}}"
+
+# Subsequent request lines are prompts.
+prompt_count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*) ;;
+    *)
+      printf 'omp fake: unsupported request line: %s\n' "$line" >&2
+      exit 1
+      ;;
+  esac
+  id="$(extract_id "$line")"
+  if [ -z "$id" ]; then
+    printf 'omp fake: prompt request has no id: %s\n' "$line" >&2
+    exit 1
+  fi
+  prompt_count=$((prompt_count + 1))
+  if [ "$prompt_count" -eq 1 ]; then
+    answer='hello world'
+  else
+    answer='hello again'
+  fi
+  message_id="msg-$prompt_count"
+
+  # (a) prompt acknowledgment under the echoed id.
+  emit "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":true}}"
+
+  case "$line" in
+    *'"message":"stream divergent"'*)
+      # RD1: streamed fragments diverge from the end frame's full text.
+      emit_assistant_start
+      emit_delta_update 'hel' 'hel'
+      emit_delta_update 'lo wor' 'hello wor'
+      emit_assistant_end 'hello world'
+      ;;
+    *'"message":"stream matching"'*)
+      # RD2: streamed fragments concatenate to the matching end frame's full text.
+      emit_assistant_start
+      emit_delta_update 'hel' 'hel'
+      emit_delta_update 'lo world' 'hello world'
+      emit_assistant_end 'hello world'
+      ;;
+    *'"message":"stream eof"'*)
+      # RD3: streamed fragments with no message_end before EOF.
+      emit_assistant_start
+      emit_delta_update 'hel' 'hel'
+      emit_delta_update 'lo wor' 'hello wor'
+      exit 0
+      ;;
+    *)
+      # (b) message_start and message_end in the engine fixture's assistant-message shape.
+      emit "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"anthropic-messages\",\"provider\":\"p1\",\"model\":\"m1\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":10,\"duration\":5,\"ttft\":1},\"messageId\":\"$message_id\"}"
+      emit "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$answer\",\"textSignature\":\"sig-text\"}],\"api\":\"anthropic-messages\",\"provider\":\"p1\",\"model\":\"m1\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":10,\"duration\":5,\"ttft\":1,\"completedAt\":20},\"messageId\":\"$message_id\"}"
+      ;;
+  esac
+
+  # (c) settled prompt result under the echoed id.
+  emit "{\"id\":\"$id\",\"type\":\"prompt_result\",\"agentInvoked\":true,\"status\":\"completed\",\"sessionSettled\":true}"
+done
+
+exit 0

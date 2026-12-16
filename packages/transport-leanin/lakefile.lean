@@ -3,8 +3,8 @@ open Lake DSL
 
 /-!
 The `omp-transport-leanin` package: the concrete transport over a LeanIn-spawned
-`omp --mode rpc` child for the `omp-rpc` protocol model. The core model stays runtime-free;
-this package owns the process, the pipes and the clock.
+`omp --mode rpc` child for the `omp-rpc` protocol model. The protocol model and the pure
+session core stay runtime-free; this package owns the process, the pipes and the clock.
 
 The `transport_leanin` library's root module is `OmpRpcTransport.LeanIn`, with every
 submodule under `OmpRpcTransport/LeanIn/` included by the library's globs.
@@ -19,7 +19,7 @@ package «omp-transport-leanin» where
   fixedToolchain := true
 
 require «omp-rpc» from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.17.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 
 /-- The `transport_leanin` library. Its root module is `OmpRpcTransport.LeanIn`. -/
 @[default_target]

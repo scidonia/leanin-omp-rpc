@@ -34,7 +34,8 @@ no outcome and the state unchanged. The settled transition is sticky and emitted
 exactly once; events carrying neither marker produce no transition. Streaming message
 frames reduce through the pure `AssistantMessageAccumulator` from `OmpRpc.Message`:
 `message_start` records an assistant message, `message_update` applies its typed
-`AssistantMessageEvent` keyed by optional `messageId`, and `message_end` emits
+`AssistantMessageEvent` keyed by optional `messageId` and emits one raw `messageDelta`
+outcome carrying that typed event, and `message_end` emits
 `messageDelivered` carrying the frame's
 delivered message and drops the in-flight assembly. When the end frame's message differs
 from the assembled assistant message beyond the end-only completion metadata omp stamps
@@ -161,6 +162,9 @@ inductive EngineOutcome where
   assembly unmasked. This is an observation, not a refusal: the end frame remains
   authoritative. -/
   | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
+  /-- A `message_update` frame carried its typed streaming event keyed by optional
+  `messageId`; the raw event is passed through as the accumulator applies it. -/
+  | messageDelta (messageId : Option String) (event : AssistantMessageEvent)
   deriving BEq, Inhabited
 
 /-- What one `Engine.step` observed, what it wants sent, and the next state. -/
@@ -388,7 +392,7 @@ private def handleFrame (state : EngineState) (frame : Frame) :
         | _ => state
       .ok { outcomes := [], replies := [], state := state' }
   | .message_update _ assistantMessageEvent messageId =>
-      .ok { outcomes := [], replies := []
+      .ok { outcomes := [.messageDelta messageId assistantMessageEvent], replies := []
             state := { state with
               messageAssembly :=
                 state.messageAssembly.apply messageId assistantMessageEvent } }
@@ -432,7 +436,8 @@ a `ready` frame offering no version 2 is refused as `protocolUnsupported`, and a
 `ready` after negotiation as `duplicateReady`. A `message_start` records an assistant
 message in
 `EngineState.messageAssembly`, a `message_update` applies its assistant message event
-keyed by optional `messageId`, and a `message_end` with an in-flight assembly emits
+keyed by optional `messageId` and emits one raw `messageDelta` outcome carrying that
+typed event, and a `message_end` with an in-flight assembly emits
 `messageDelivered` carrying the delivered message, appends `messageMismatch` naming the
 unmasked assembly when the frame's message differs from that assembled assistant message
 beyond the end-only completion metadata (`completedAt`, excluded from both sides), and

@@ -22,3 +22,8 @@ require «omp-transport-leanin» from "../packages/transport-leanin"
 @[default_target]
 lean_exe session_demo where
   root := `SessionDemo
+
+/-- The stdio REPL demo: questions from the program's own stdio, one live session. -/
+@[default_target]
+lean_exe repl where
+  root := `Repl

@@ -51,6 +51,28 @@ private def completionStr : PromptCompletion → String
   | .result agentInvoked status error =>
       s!"result({agentInvoked},{statusStr status},{promptErrorStr error})"
 
+private def assistantEventStr : AssistantMessageEvent → String
+  | .start _ => "start"
+  | .textStart contentIndex _ => s!"textStart({contentIndex})"
+  | .textDelta contentIndex delta _ => s!"textDelta({contentIndex},{reprStr delta})"
+  | .textEnd contentIndex content _ => s!"textEnd({contentIndex},{reprStr content})"
+  | .thinkingStart contentIndex _ => s!"thinkingStart({contentIndex})"
+  | .thinkingDelta contentIndex delta _ => s!"thinkingDelta({contentIndex},{reprStr delta})"
+  | .thinkingEnd contentIndex content _ => s!"thinkingEnd({contentIndex},{reprStr content})"
+  | .imageEnd contentIndex _ _ => s!"imageEnd({contentIndex})"
+  | .toolCallStart contentIndex _ => s!"toolCallStart({contentIndex})"
+  | .toolCallDelta contentIndex delta _ => s!"toolCallDelta({contentIndex},{reprStr delta})"
+  | .toolCallEnd contentIndex toolCall _ => s!"toolCallEnd({contentIndex},{reprStr toolCall.id})"
+  | .done _ message =>
+      s!"done({encodeFrame (.message_end (.assistant message) none)})"
+  | .error _ error =>
+      s!"error({encodeFrame (.message_end (.assistant error) none)})"
+
+private def assembledStr : Option AssistantMessage → String
+  | some assembled =>
+      s!"some({encodeFrame (.message_end (.assistant assembled) none)})"
+  | none => "none"
+
 private def outcomeStr : EngineOutcome → String
   | .correlatedResponse id command response =>
       s!"correlatedResponse({id},{command},{encodeFrame response})"
@@ -66,6 +88,8 @@ private def outcomeStr : EngineOutcome → String
       s!"messageDelivered({reprStr messageId},{encodeFrame (.message_end message messageId)})"
   | .messageMismatch messageId assembled =>
       s!"messageMismatch({reprStr messageId},{encodeFrame (.message_end (.assistant assembled) messageId)})"
+  | .messageDelta messageId event =>
+      s!"messageDelta({reprStr messageId},{assistantEventStr event})"
 
 private def outcomesStr (outcomes : List EngineOutcome) : String :=
   outcomes.foldl (fun acc o => acc ++ outcomeStr o ++ "; ") ""
@@ -228,6 +252,32 @@ private def streamMessage (text : String) (usageOutput : Int)
     ttft := some 1.0
     completedAt := completedAt }
 
+private def updateEvents : List Frame → List AssistantMessageEvent
+  | [] => []
+  | .message_update _ event _ :: rest => event :: updateEvents rest
+  | _ :: rest => updateEvents rest
+
+private def faithfulStreamEvents (first second : String) : List AssistantMessageEvent :=
+  let partialStart := streamMessage "" 0 none
+  let partialFirst := streamMessage first 0 none
+  let partialFull := streamMessage (first ++ second) 0 none
+  [ .textStart 0 partialStart,
+    .textDelta 0 first partialFirst,
+    .textDelta 0 second partialFull,
+    .textEnd 0 (first ++ second) partialFull ]
+
+private def firstDelivered : List EngineOutcome →
+    Option (Option String × AgentMessage)
+  | [] => none
+  | .messageDelivered messageId message :: _ => some (messageId, message)
+  | _ :: rest => firstDelivered rest
+
+private def firstMismatch : List EngineOutcome →
+    Option (Option String × AssistantMessage)
+  | [] => none
+  | .messageMismatch messageId assembled :: _ => some (messageId, assembled)
+  | _ :: rest => firstMismatch rest
+
 private def checkDivergence (failures : Nat) (label fixture : String)
     (endMessage assembledMessage : AssistantMessage) : IO Nat := do
   let frames ← loadFrames fixture
@@ -242,15 +292,20 @@ private def checkDivergence (failures : Nat) (label fixture : String)
   failures ← check failures s!"{label} emits no replies"
     (replies == [])
     s!"replies={reprStr (replies.map encodeFrame)}"
+  let expectedEvents := faithfulStreamEvents "hello" " world"
+  failures ← check failures
+    s!"{label} fixture update events equal the typed text event sequence"
+    (updateEvents frames == expectedEvents)
+    s!"events={reprStr ((updateEvents frames).map assistantEventStr)} expected={reprStr (expectedEvents.map assistantEventStr)}"
   failures ← expectOutcomes failures
-    s!"{label} emits delivered then mismatch with frame and assembly operands"
+    s!"{label} emits four raw deltas then delivered then mismatch with frame and assembly operands"
     { outcomes := outcomes, replies := replies, state := state }
-    [.messageDelivered (some "msg-1") (.assistant endMessage),
-     .messageMismatch (some "msg-1") assembledMessage]
+    ((expectedEvents.map
+        (fun event => EngineOutcome.messageDelta (some "msg-1") event)) ++
+      [.messageDelivered (some "msg-1") (.assistant endMessage),
+       .messageMismatch (some "msg-1") assembledMessage])
   let mismatch : Option (Option String × AssistantMessage) :=
-    match outcomes with
-    | [.messageDelivered .., .messageMismatch mid assembled] => some (mid, assembled)
-    | _ => none
+    firstMismatch outcomes
   match mismatch, pureAssembly frames (some "msg-1") with
   | some (mid, assembled), some pure =>
       failures ← check failures
@@ -286,13 +341,20 @@ private def runE4 : IO Nat := do
   let replies17 := r.2.2.2
   failures ← check failures "EN17 completed stream emits no replies"
     (replies17 == []) s!"replies={reprStr (replies17.map encodeFrame)}"
+  let expectedEvents17 := faithfulStreamEvents "hello" " world"
+  failures ← check failures
+    "EN17 fixture update events equal the typed text event sequence"
+    (updateEvents frames17 == expectedEvents17)
+    s!"events={reprStr ((updateEvents frames17).map assistantEventStr)} expected={reprStr (expectedEvents17.map assistantEventStr)}"
   failures ← expectOutcomes failures
-    "EN17 faithful stream emits only messageDelivered with no mismatch"
+    "EN17 faithful stream emits four raw deltas then messageDelivered with no mismatch"
     { outcomes := outcomes17, replies := replies17, state := state17 }
-    [.messageDelivered (some "msg-1") (.assistant completedMessage)]
+    ((expectedEvents17.map
+        (fun event => EngineOutcome.messageDelta (some "msg-1") event)) ++
+      [.messageDelivered (some "msg-1") (.assistant completedMessage)])
   let delivered17 : Option AssistantMessage :=
-    match outcomes17 with
-    | .messageDelivered (some "msg-1") (.assistant message) :: _ => some message
+    match firstDelivered outcomes17 with
+    | some (some "msg-1", .assistant message) => some message
     | _ => none
   failures ← check failures
     "EN17 delivered message equals expected and carries completedAt 20"
@@ -333,6 +395,91 @@ private def runE4 : IO Nat := do
     "message_stream_divergent_usage.jsonl"
     (streamMessage "hello world" 30 (some 20.0))
     assembledMessage
+
+  -- EN19: raw delta sequence over the faithful completed stream.
+  let frames19 ← loadFrames "message_stream_completed.jsonl"
+  failures ← check failures "EN19 completed stream fixture has six frames"
+    (frames19.length == 6) s!"got {frames19.length}"
+  let expectedEvents19 := faithfulStreamEvents "hello" " world"
+  failures ← check failures
+    "EN19 fixture update events equal the typed text event sequence"
+    (updateEvents frames19 == expectedEvents19)
+    s!"events={reprStr ((updateEvents frames19).map assistantEventStr)} expected={reprStr (expectedEvents19.map assistantEventStr)}"
+  let r ← stepFrames failures "EN19 completed stream" EngineState.new frames19
+  failures := r.1
+  let state19 := r.2.1
+  let outcomes19 := r.2.2.1
+  let replies19 := r.2.2.2
+  failures ← check failures "EN19 completed stream emits no replies"
+    (replies19 == [])
+    s!"replies={reprStr (replies19.map encodeFrame)}"
+  failures ← expectOutcomes failures
+    "EN19 faithful stream emits four raw deltas before messageDelivered"
+    { outcomes := outcomes19, replies := replies19, state := state19 }
+    ((expectedEvents19.map
+        (fun event => EngineOutcome.messageDelta (some "msg-1") event)) ++
+      [.messageDelivered (some "msg-1") (.assistant completedMessage)])
+  failures ← check failures "EN19 final state returns fresh"
+    (state19 == EngineState.new)
+    (stateStrE3 state19)
+
+  -- EN20: orphan thinking and tool-call deltas pass through with their exact event.
+  let thinkingPartial : AssistantMessage :=
+    { streamMessage "" 0 none with
+      content :=
+        [ .thinking { thinking := "", thinkingSignature := none, itemId := none,
+                      narration := none } ] }
+  let thinkingEvent : AssistantMessageEvent :=
+    .thinkingDelta 0 "think" thinkingPartial
+  let thinkingFrame : Frame :=
+    .message_update (.assistant thinkingPartial) thinkingEvent none
+  let r ← stepOkOr failures "EN20 orphan thinking delta step ok"
+    EngineState.new thinkingFrame
+  failures := r.1
+  let thinkingStep := r.2
+  failures ← expectOutcomes failures
+    "EN20 orphan thinking delta emits exactly one messageDelta none with exact event"
+    thinkingStep [.messageDelta none thinkingEvent]
+  failures ← check failures "EN20 orphan thinking delta emits no reply"
+    (thinkingStep.replies == [])
+    s!"replies={reprStr (thinkingStep.replies.map encodeFrame)}"
+  let expectedThinkingAcc :=
+    AssistantMessageAccumulator.new.apply none thinkingEvent
+  failures ← check failures "EN20 orphan thinking delta applies assembly"
+    (thinkingStep.state.messageAssembly == expectedThinkingAcc &&
+      expectedThinkingAcc.assemble? none != none)
+    s!"assembly={assembledStr (thinkingStep.state.messageAssembly.assemble? none)}"
+  let toolCall : ToolCall :=
+    { id := "call-1",
+      name := "bash",
+      arguments := Lean.Json.mkObj [("command", Lean.Json.str "ls")],
+      thoughtSignature := none,
+      intent := none,
+      rawBlock := none,
+      customWireName := none,
+      providerMetadata := none }
+  let toolPartial : AssistantMessage :=
+    { streamMessage "" 0 none with content := [.toolCall toolCall] }
+  let toolEvent : AssistantMessageEvent :=
+    .toolCallDelta 0 "{\"command\":\"ls\"}" toolPartial
+  let toolFrame : Frame :=
+    .message_update (.assistant toolPartial) toolEvent none
+  let r ← stepOkOr failures "EN20 orphan toolcall delta step ok"
+    EngineState.new toolFrame
+  failures := r.1
+  let toolStep := r.2
+  failures ← expectOutcomes failures
+    "EN20 orphan toolcall delta emits exactly one messageDelta none with exact event"
+    toolStep [.messageDelta none toolEvent]
+  failures ← check failures "EN20 orphan toolcall delta emits no reply"
+    (toolStep.replies == [])
+    s!"replies={reprStr (toolStep.replies.map encodeFrame)}"
+  let expectedToolAcc :=
+    AssistantMessageAccumulator.new.apply none toolEvent
+  failures ← check failures "EN20 orphan toolcall delta applies assembly"
+    (toolStep.state.messageAssembly == expectedToolAcc &&
+      expectedToolAcc.assemble? none != none)
+    s!"assembly={assembledStr (toolStep.state.messageAssembly.assemble? none)}"
   pure failures
 
 private def runE3 : IO Nat := do

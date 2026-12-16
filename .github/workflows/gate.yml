@@ -1,0 +1,22 @@
+name: gate
+
+on:
+  push:
+    branches:
+      - main
+      - dag/0-1-0
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+      - name: Run the repository gate
+        run: nix develop "path:$PWD" -c tests/gate/run.sh

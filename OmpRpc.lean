@@ -5,7 +5,6 @@ import OmpRpc.Chunk
 import OmpRpc.Spawn
 import OmpRpc.Engine
 import OmpRpc.Session
-import OmpRpc.Converse
 
 /-!
 # `OmpRpc`
@@ -15,10 +14,11 @@ tier-1 protocol values from `OmpRpc.Value`; tier-2 conversation content, typed m
 attachments, message roles, streaming events, and the pure delta reassembler from
 `OmpRpc.Message`; the JSONL wire codec from `OmpRpc.Wire`; the v2 chunk reassembler
 from `OmpRpc.Chunk`; the spawn-options model from `OmpRpc.Spawn`; the pure session
-engine from `OmpRpc.Engine`; the session lifecycle driver from `OmpRpc.Session`; and the
-async long-lived session driver core from `OmpRpc.Converse`.
+engine from `OmpRpc.Engine`; and the session lifecycle driver from `OmpRpc.Session`.
 
-This module imports only the library's own modules, so a consumer of the protocol model
-takes no runtime adapter with it. The concrete implementation over a spawned `omp` child
-ships in its own package under `packages/`.
+The protocol model (`OmpRpc.Value`, `OmpRpc.Message`, `OmpRpc.Wire`, `OmpRpc.Chunk`,
+`OmpRpc.Spawn`, `OmpRpc.Engine`) and `OmpRpc.Session`'s pure core are runtime-free. The
+`OmpRpc.Session` driver machines depend on LeanIn's compiled-machine layer
+(`async def`/`raises`) over an injected hook interface; the concrete process, pipes, and
+clock over a spawned `omp` child stay in their own package under `packages/`.
 -/
