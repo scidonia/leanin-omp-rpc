@@ -7,13 +7,17 @@ child-environment assembly) — TX1–TX2 are pure assertions over inline Lean b
 and TX4 reads the real parent environment; TX5–TX8 and TX10–TX13 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
 executable and its four hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
-with no fixtures and no model call. TX3 is retired with the hand-rolled JSONL
+with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
+(`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
+SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
+the stream hooks with the hand-written fixture transcripts (and an inline oversize
+transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX13 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
 setup failure; when `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
-mode — TX1–TX2 and TX4–TX13 on the fake child, TX9 not run (the skip is stated, never
+mode — TX1–TX2, TX4–TX13, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
@@ -27,7 +31,14 @@ delivers its value (or outer `IO.Error`) to the callbacks' continuations; the sp
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
 `Session.teardown.run`; `runSession` keeps its outer structure and typed result
 `Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
-the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The historical
+the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The package's
+other `HookInterface` construction entry is
+`makeStreamHooks (transcript : ByteArray) : IO StreamHooks` from
+`OmpRpcTransport.LeanIn.Stream`: it builds the same callback record over a scripted
+in-memory bidirectional stream, delivering continuations synchronously from plain `IO`
+with no executor, live clock, or process, under the same documented `readLine` cap and
+EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive `driveSession` and
+`Session.handshake`/`Session.send` over it. The historical
 base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
 sections below.
 
