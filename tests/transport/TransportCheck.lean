@@ -185,6 +185,8 @@ private def eventStr : SessionEvent → String
       s!"completed({id},{command},{encodeFrame response})"
   | .failed command id error code =>
       s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .completionRefused id command detail =>
+      s!"completionRefused({id},{command},{reprStr detail})"
   | .staleCompletion id command frame =>
       s!"staleCompletion({id},{command},{encodeFrame frame})"
   | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"

@@ -1075,3 +1075,112 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** Deltas surface before the delivered/mismatch pair at pump time, and the
   mismatch observation binds the delivered divergent end frame to the faithful streamed
   assembly.
+
+## Decision record — typed completion refusal (SS30–SS31)
+
+- **Reachability: `red` for SS30 and SS31.** Base observation at revision
+  `32092faa98f69177ca9eb5a851984bf60bd036fd`, extracted with
+  `git archive 32092faa98f69177ca9eb5a851984bf60bd036fd | tar -x -C <fresh temporary
+  directory outside the repository>`: `responseEvents` maps every non-failed correlated
+  response to `.completed` regardless of data shape (base `OmpRpc/Session.lean:546-551`),
+  so the base-compatible ported scenarios observe each malformed or mismatched success
+  ack complete as `.completed` (`completedCount == 1`), failing their `completedCount == 0`
+  assertions while the control completion and uncorrelated passthrough hold.
+- **Actor:** caller of `Session.submit` + `Session.step` (pure core) over hand-written
+  scripted JSONL fixtures.
+- **Boundary:** the driver's success-response → event mapping for a correlated response
+  whose decoded data does not bind to the submitted command's declared payload family —
+  `responseEvents` over `bindResponseData`, including the no-registry-record fallback
+  keyed on the frame's command name. `.uncorrelatedFrame` and `staleCompletion`
+  passthrough are outside the boundary and must not change.
+- **Observable outcome:** a success response that decodes but whose data is outside the
+  submitted command's declared family emits exactly one
+  `SessionEvent.completionRefused (id, command, detail)` — `id` bound to the submitted
+  correlation id, `command` bound to the submitted command name, `detail` the exact
+  refusal string
+  `response data for command '<command>' does not bind to its declared payload family: expected <declared>, got <actual>`
+  — with no `.completed` for that id and the submission marked finished; affirmative
+  controls prove the refusal does not over-apply.
+- **Base-compatible port (red side):** at the base revision the `completionRefused`
+  constructor does not exist, so the ported scenarios replace exactly the refusal-event
+  equality assertions with the base-visible form `completedCount "<id>" == 0` (the
+  submission does not complete), which fails at base because the count is 1; they retain
+  the submission-finished assertion, the steer-ack completion control, the uncorrelated
+  unknown-command passthrough control, and the uncorrelated no-completion control. Every
+  other assertion is dropped only where it references the new constructor, matching the
+  SS21/SS22 port pattern.
+- **Mock shape:** no external system. Typed values built in Lean plus hand-written
+  sanitized JSONL fixtures read by this harness only; pure deterministic entry points;
+  no clock, child, network, or model. Fixture ids align with the engine-assigned
+  correlation ids of the existing SS1–SS10 idiom: SS30 submits steer/abort/get_state in
+  that order (ids 1/2/3) and uses the third id; SS31 submits steer/abort/get_state/get_state
+  (ids 1/2/3/4), using id 3 for variant (a) and the second get_state's id 4 for variant
+  (b).
+- **Fixtures (exact bytes):**
+  - `response_get_state_nodata_1.jsonl`:
+    `{"id":"3","type":"response","command":"get_state","success":true}`
+  - `response_set_slow_mode_mismatch_1.jsonl`:
+    `{"id":"3","type":"response","command":"set_slow_mode","success":true,"data":{"enabled":true}}`
+  - `response_unknown_cmd_raw_1.jsonl`:
+    `{"id":"4","type":"response","command":"frobnicate","success":true,"data":{"note":"untyped"}}`
+- **Repository paths:** subject `OmpRpc/Session.lean`; check source
+  `tests/session/SessionCheck.lean` (`runSS30`/`runSS31` and `main` registration after
+  `runSS29`); record `tests/session/session-contract.md`; fixtures
+  `tests/session/fixtures/`; runner `tests/session/run.sh`.
+- **Focused command (runs SS1–SS31 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Explicitly unpinned:** the no-registry-record fallback's frame-command keying is
+  observable only by synthesizing a driver state whose engine holds a pending id the
+  registry lacks — wiring, not a caller path; it stays an implementation detail of the
+  boundary statement, not a scenario.
+
+### SS30 — A typed command's success response without `data` refuses completion
+
+- **Actor:** A session caller driving `Session.submit` and `Session.step` from
+  `session_check` over hand-written scripted JSONL fixtures.
+- **Boundary:** The driver's success-response → event mapping on the pure
+  `OmpRpc.Session` core surface; the step's emitted events, queued state, and submission
+  registry are observed.
+- **Given:** Fresh `SessionDriverState.new`; `.steer`, `.abort`, `.get_state` submitted
+  in that order (ids 1, 2, 3); `response_get_state_nodata_1` (id 3, command `get_state`,
+  success, no `data` member) and `response_steer_1` (id 1, command `steer`, success, no
+  `data` member).
+- **When:** `Session.step` consumes `response_get_state_nodata_1`, then `Session.step`
+  consumes `response_steer_1`.
+- **Then:** The get_state step's events are exactly
+  `[.completionRefused "3" "get_state" "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got noData"]`;
+  `completedCount "3" == 0` in that step's accumulated queue; the registry records id 3
+  `finished` (alongside ids 1 and 2 still `awaiting`); the steer ack completes as exactly
+  `[.completed "1" "steer" <frame>]` — affirmative control that a declared no-data
+  command's data-less success still completes.
+- **Why:** A success response for a typed command whose decoded data is `noData` surfaces
+  a typed refusal naming the submitted command and the parse refusal detail, never a
+  `.completed`, while a no-data command's bare ack keeps completing.
+
+### SS31 — Payload-family mismatch and untyped raw data refuse; uncorrelated and no-data controls hold
+
+- **Actor:** As SS30.
+- **Boundary:** As SS30; the refusal binds the submitted command name and correlation id
+  even when the response frame carries a different command.
+- **Given:** Fresh `SessionDriverState.new`; `.steer`, `.abort`, `.get_state`,
+  `.get_state` submitted in that order (ids 1, 2, 3, 4);
+  `response_set_slow_mode_mismatch_1` (id 3, command `set_slow_mode`, data
+  `{"enabled":true}`), `response_steer_1` (id 1), `response_unknown_cmd_raw_1` (id 4,
+  command `frobnicate`, data `{"note":"untyped"}`, which the wire decodes to `.raw`);
+  plus a fresh state for the uncorrelated control.
+- **When:** `Session.step` consumes `response_set_slow_mode_mismatch_1`, then
+  `response_steer_1`, then `response_unknown_cmd_raw_1`; separately `Session.step`
+  consumes `response_unknown_cmd_raw_1` from a fresh state with no pending submissions.
+- **Then:** Variant (a)'s step emits exactly
+  `[.completionRefused "3" "get_state" "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got enabled"]`,
+  `completedCount "3" == 0`, and marks id 3 `finished`; the steer ack completes as
+  exactly `[.completed "1" "steer" <frame>]`; variant (b)'s step emits exactly
+  `[.completionRefused "4" "get_state" "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got raw"]`,
+  `completedCount "4" == 0`, and marks id 4 `finished`; the uncorrelated step emits
+  exactly `[.uncorrelatedFrame <frame>]` unchanged with `completedCount "4" == 0` —
+  affirmative controls that unknown commands pass through when uncorrelated and that
+  declared no-data commands still complete.
+- **Why:** Refusal binds both operands — the submitted command's declared payload family
+  (`sessionState`) and the actual decoded constructor (`enabled`, `raw`) — under the
+  submitted correlation id, and does not over-apply to uncorrelated frames or no-data
+  commands.

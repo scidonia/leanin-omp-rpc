@@ -23,9 +23,14 @@ the same way a `prompt`'s does). The engine's `correlatedResponse` outcome stays
 response path; the driver maps each response onto its submission record in the
 driver-side registry and emits exactly one completion or typed failure event per id.
 A duplicate terminator for an id already finished surfaces as a stale-completion event,
-never a second completion. Uncorrelated frames pass through as an observation. Engine
-yield, settled, and message-streaming outcomes — including each raw `messageDelta`
-event — pass through as typed queued events.
+never a second completion. Success responses are classified against a driver-side bind
+table mirroring the wire decoder's per-command response-data mapping: a success response
+whose decoded data does not bind to the submitted command's declared payload family
+emits a typed `completionRefused` event naming the command and the refusal detail
+instead of `completed`, while responses for commands outside the table pass through and
+`failure` responses keep their `failed` event. Uncorrelated frames pass through as an
+observation. Engine yield, settled, and message-streaming outcomes — including each raw
+`messageDelta` event — pass through as typed queued events.
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
@@ -147,6 +152,10 @@ inductive SessionEvent where
   /-- One command failed: the correlation id, the command name it was submitted under,
   and the failure detail carried by the response. -/
   | failed (command : String) (id : String) (error : Option String) (code : Option String)
+  /-- A success response whose decoded data does not bind to the submitted command's
+  declared payload family: the correlation id, the submitted command name, and the parse
+  refusal detail. -/
+  | completionRefused (id : String) (command : String) (detail : String)
   /-- A duplicate or late terminator for an id already finished; no second completion is
   emitted. -/
   | staleCompletion (id : String) (command : String) (frame : Frame)
@@ -536,17 +545,119 @@ private def markFinished (id : String) (entries : List (String × SubmissionReco
   entries.map fun entry =>
     if entry.1 == id then (entry.1, { entry.2 with status := .finished }) else entry
 
+/-- The command name carried by a response frame, when the frame is a response. -/
+private def responseFrameCommand? : Frame → Option String
+  | .response _ command _ _ _ _ => some command
+  | _ => none
+
 /-- The correlation id carried by a correlated terminator frame, when present. -/
 private def terminatorId? : Frame → Option String
   | .response (some id) _ _ _ _ _ => some id
   | .prompt_result (some id) _ _ _ _ => some id
   | _ => none
 
+/-- Constructor identity of a decoded response-data payload, used to bind a success
+response's data to the family its submitted command declares. -/
+private def responseDataFamily : ResponseData → String
+  | .noData => "noData"
+  | .raw _ => "raw"
+  | .negotiateProtocol _ => "negotiateProtocol"
+  | .promptAck _ => "promptAck"
+  | .removeQueuedMessage _ => "removeQueuedMessage"
+  | .promoteQueuedMessage _ => "promoteQueuedMessage"
+  | .abortAndDeliverQueue _ => "abortAndDeliverQueue"
+  | .abortAndRestoreQueue _ => "abortAndRestoreQueue"
+  | .cancellation _ => "cancellation"
+  | .clearContext _ => "clearContext"
+  | .openSession _ => "openSession"
+  | .sessionState _ => "sessionState"
+  | .fastMode _ => "fastMode"
+  | .enabled _ => "enabled"
+  | .thinkingLevelCycle _ => "thinkingLevelCycle"
+  | .availableThinkingLevels _ => "availableThinkingLevels"
+  | .cacheWarmingMode _ => "cacheWarmingMode"
+  | .sessionLease _ _ => "sessionLease"
+  | .goal _ => "goal"
+  | .todos _ => "todos"
+  | .eventFilter _ _ => "eventFilter"
+  | .hostTools _ => "hostTools"
+  | .uriSchemes _ => "uriSchemes"
+  | .subagentSubscription _ => "subagentSubscription"
+  | .model _ => "model"
+  | .modelCycle _ => "modelCycle"
+  | .models _ => "models"
+  | .modelPicker _ => "modelPicker"
+  | .slashCommands _ => "slashCommands"
+  | .sessionStats _ => "sessionStats"
+  | .bashResult _ => "bashResult"
+  | .subagents _ => "subagents"
+  | .getMessages _ => "getMessages"
+  | .messagesPage _ => "messagesPage"
+
+/-- Declared response-data constructor family for a submitted command name, mirroring
+`decodeResponseData` in `OmpRpc.Wire`. `none` marks commands outside the bind table and
+the prompt command family, whose response handling is unchanged. -/
+private def declaredResponseDataFamily? : String → Option String
+  | "negotiate_protocol" => some "negotiateProtocol"
+  | "remove_queued_message" => some "removeQueuedMessage"
+  | "promote_queued_message" => some "promoteQueuedMessage"
+  | "abort_and_restore_queue" => some "abortAndRestoreQueue"
+  | "abort_and_deliver_queue" => some "abortAndDeliverQueue"
+  | "bash" => some "bashResult"
+  | "get_state" => some "sessionState"
+  | "set_fast_mode" => some "fastMode"
+  | "set_slow_mode" => some "enabled"
+  | "set_cache_warming" => some "cacheWarmingMode"
+  | "cycle_thinking_level" => some "thinkingLevelCycle"
+  | "get_available_thinking_levels" => some "availableThinkingLevels"
+  | "set_ask_dialog" => some "enabled"
+  | "new_session" | "switch_session" | "cancel_subagent" => some "cancellation"
+  | "open_session" => some "openSession"
+  | "clear_context" => some "clearContext"
+  | "get_session_lease" => some "sessionLease"
+  | "get_subagents" => some "subagents"
+  | "goal" => some "goal"
+  | "set_todos" => some "todos"
+  | "set_event_filter" => some "eventFilter"
+  | "set_host_tools" => some "hostTools"
+  | "set_host_uri_schemes" => some "uriSchemes"
+  | "set_subagent_subscription" => some "subagentSubscription"
+  | "set_model" => some "model"
+  | "cycle_model" => some "modelCycle"
+  | "get_available_models" => some "models"
+  | "get_model_picker" => some "modelPicker"
+  | "get_available_commands" => some "slashCommands"
+  | "get_session_stats" => some "sessionStats"
+  | "get_messages" => some "getMessages"
+  | "get_messages_page" => some "messagesPage"
+  -- No-data commands (`steer`, `follow_up`, `abort`, `resume`, `abort_bash`, the
+  -- `set_*` ack family, and the other commands whose success response declares no
+  -- `data` member), prompt commands, and commands outside the table declare no payload
+  -- to bind; their success responses keep their existing completion passthrough.
+  | _ => none
+
+/-- Check that a success response's decoded data binds to the family declared by the
+submitted command name. Commands outside the table accept any decoded data. -/
+private def bindResponseData (command : String) (data : ResponseData) :
+    Except String Unit :=
+  match declaredResponseDataFamily? command with
+  | none => .ok ()
+  | some expected =>
+      let actual := responseDataFamily data
+      if actual == expected then
+        .ok ()
+      else
+        .error s!"response data for command '{command}' does not bind to its declared \
+          payload family: expected {expected}, got {actual}"
+
 /-- Completion or typed-failure event(s) for a response frame under its command name. -/
 private def responseEvents (id command : String) (response : Frame) :
     List SessionEvent :=
   match response with
-  | .response _ _ true _ _ _ => [.completed id command response]
+  | .response _ _ true data _ _ =>
+      match bindResponseData command data with
+      | .ok () => [.completed id command response]
+      | .error detail => [.completionRefused id command detail]
   | .response _ _ false _ error code => [.failed command id error code]
   | _ => [.completed id command response]
 
@@ -578,6 +689,7 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
           | .finished =>
               (state, [.staleCompletion id record.command response])
       | none =>
+          let command := (responseFrameCommand? response).getD command
           (state, responseEvents id command response)
   | .promptCompleted id completion =>
       (state, [.promptCompleted id completion])

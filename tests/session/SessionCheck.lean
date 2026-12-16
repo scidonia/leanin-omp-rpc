@@ -114,6 +114,8 @@ private def eventStr : SessionEvent → String
       s!"completed({id},{command},{encodeFrame response})"
   | .failed command id error code =>
       s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .completionRefused id command detail =>
+      s!"completionRefused({id},{command},{reprStr detail})"
   | .staleCompletion id command frame =>
       s!"staleCompletion({id},{command},{encodeFrame frame})"
   | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
@@ -2997,6 +2999,95 @@ private def runSS29 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS29" st.setupError assertions
 
+private def runSS30 : IO Nat := do
+  let steer1 ← loadFrame "response_steer_1.jsonl"
+  let nodata3 ← loadFrame "response_get_state_nodata_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let refusalDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got noData"
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .abort
+    let (_, st3) ← submitOk st2 .get_state
+    let refusedStep ← stepOk st3 nodata3
+    let controlStep ← stepOk refusedStep.state steer1
+    pure
+      [ checkEq "get_state response without data refuses with exact detail"
+          refusedStep.events
+          [.completionRefused "3" "get_state" refusalDetail]
+          eventsStr,
+        checkEq "refused get_state emits no completion"
+          (completedCount "3" refusedStep.state.events) 0 toString,
+        checkEq "refused get_state submission is finished"
+          refusedStep.state.submissions
+          [("1", { command := "steer", status := .awaiting }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished })]
+          submissionsStr,
+        checkEq "steer ack on declared no-data command still completes"
+          controlStep.events [.completed "1" "steer" steer1] eventsStr ]
+  match result with
+  | .ok assertions => report "SS30" none assertions
+  | .error message => report "SS30" (some message) []
+
+private def runSS31 : IO Nat := do
+  let steer1 ← loadFrame "response_steer_1.jsonl"
+  let setSlow3 ← loadFrame "response_set_slow_mode_mismatch_1.jsonl"
+  let unknownRaw4 ← loadFrame "response_unknown_cmd_raw_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let enabledDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got enabled"
+  let rawDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got raw"
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .abort
+    let (_, st3) ← submitOk st2 .get_state
+    let (_, st4) ← submitOk st3 .get_state
+    let variantA ← stepOk st4 setSlow3
+    let steerControl ← stepOk variantA.state steer1
+    let variantB ← stepOk steerControl.state unknownRaw4
+    let uncorrelatedStep ← stepOk SessionDriverState.new unknownRaw4
+    pure
+      [ checkEq "variant (a) set_slow_mode data under get_state refuses with enabled detail"
+          variantA.events
+          [.completionRefused "3" "get_state" enabledDetail]
+          eventsStr,
+        checkEq "variant (a) refusal emits no completion for id 3"
+          (completedCount "3" variantA.state.events) 0 toString,
+        checkEq "variant (a) refusal marks get_state id 3 finished"
+          variantA.state.submissions
+          [("1", { command := "steer", status := .awaiting }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished }),
+           ("4", { command := "get_state", status := .awaiting })]
+          submissionsStr,
+        checkEq "steer ack still completes after refusal"
+          steerControl.events [.completed "1" "steer" steer1] eventsStr,
+        checkEq "variant (b) raw unknown-command data under get_state refuses with raw detail"
+          variantB.events
+          [.completionRefused "4" "get_state" rawDetail]
+          eventsStr,
+        checkEq "variant (b) refusal emits no completion for id 4"
+          (completedCount "4" variantB.state.events) 0 toString,
+        checkEq "variant (b) refusal marks get_state id 4 finished"
+          variantB.state.submissions
+          [("1", { command := "steer", status := .finished }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished }),
+           ("4", { command := "get_state", status := .finished })]
+          submissionsStr,
+        checkEq "unknown-command response with uncorrelated id passes through unchanged"
+          uncorrelatedStep.events [.uncorrelatedFrame unknownRaw4] eventsStr,
+        checkEq "uncorrelated unknown-command response fabricates no completion"
+          (completedCount "4" uncorrelatedStep.state.events) 0 toString ]
+  match result with
+  | .ok assertions => report "SS31" none assertions
+  | .error message => report "SS31" (some message) []
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3029,6 +3120,8 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS27)
   failures := failures + (← runSS28)
   failures := failures + (← runSS29)
+  failures := failures + (← runSS30)
+  failures := failures + (← runSS31)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
