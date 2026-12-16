@@ -27,7 +27,9 @@ The 0.1.0 surface is complete. The root package ships the `OmpRpc` library: the 
 module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Message`
 (tier-2 conversation content), `OmpRpc.Wire` (the JSONL frame codec), `OmpRpc.Chunk`
 (v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model), `OmpRpc.Engine` (the
-pure session engine), and `OmpRpc.Session` (the async long-lived session driver). The concrete
+pure session engine), and `OmpRpc.Session` (the async long-lived session driver, with
+predicate-await combinators — `awaitEvent`, `awaitCompletion`, `awaitPromptSettlement` —
+over its event queue). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
 pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.18.0`.
 
