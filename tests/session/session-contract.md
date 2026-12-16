@@ -1184,3 +1184,143 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   (`sessionState`) and the actual decoded constructor (`enabled`, `raw`) — under the
   submitted correlation id, and does not over-apply to uncorrelated frames or no-data
   commands.
+
+## Decision record — typed completion accessors (SS32–SS34)
+
+- **Reachability: `new surface` at base revision
+  `32092faa98f69177ca9eb5a851984bf60bd036fd`.** Base observation: the base tree was
+  extracted outside the repository with
+  `git archive 32092faa98f69177ca9eb5a851984bf60bd036fd | tar -x -C /tmp/p21-c1-base-CV7w4N`.
+  The detector scan in that copy,
+  `grep -rn "completedData?\|completedPayloadFor?\|selectCompleted\|completedSessionState?\|completedBashResult?\|completedSubagents?" --include="*.lean" .`,
+  found no matches (exit 1): the accessor boundary is absent under any name at the base.
+  Affirmative control for the same detector, run in the same copy,
+  `grep -rn "inductive SessionEvent\|inductive ResponseData\|def responseEvents" --include="*.lean" OmpRpc/`,
+  matched:
+  `OmpRpc/Session.lean:144:inductive SessionEvent where`,
+  `OmpRpc/Session.lean:546:private def responseEvents (id command : String) (response : Frame) :`,
+  and `OmpRpc/Value.lean:828:inductive ResponseData where`.
+  No cut is constructed; the contracts are pinned green on the final bytes.
+- **Actor:** caller of the public `Session.completed*?` accessors over `SessionEvent`
+  values — positives produced by `Session.submit` + `Session.step` over scripted frames,
+  near-miss controls as directly constructed `SessionEvent` values (the accessor
+  boundary takes the event, so a constructed event is a legitimate control input, not a
+  boundary crossing).
+- **Boundary:** the accessor family — `Session.completedData?` plus the 30 per-family
+  accessors — each binding the event's submitted command name, the response frame's own
+  command name (must equal it), and the payload constructor family.
+- **Observable outcome:** each per-family accessor returns `some <exact typed payload>`
+  exactly for its command set's well-formed success completion and `none` for everything
+  else — a different command's event, a same-command event carrying a different payload
+  family, a refused/failed/non-response event. `completedData?` returns the decoded data
+  of any success completion.
+- **Mock shape:** no external system. Positives: typed values built in Lean and frames
+  decoded from hand-written sanitized JSONL fixtures or constructed as public `Frame`
+  values, driven through `Session.submit`/`Session.step`. Controls: constructed
+  `SessionEvent` values. No clock, child, network, or model.
+- **Repository paths:** subject `OmpRpc/Session.lean`; check source
+  `tests/session/SessionCheck.lean` (`runSS32`–`runSS34` and `main` registration after
+  `runSS31`); record `tests/session/session-contract.md`; fixtures
+  `tests/session/fixtures/`; runner `tests/session/run.sh`.
+- **Focused command:** `nix develop "path:$PWD" -c bash tests/session/run.sh` from the
+  worktree root; exits nonzero on any mismatch.
+- **Fixture bytes (exact):**
+  - `response_get_subagents_1.jsonl`:
+    `{"id":"1","type":"response","command":"get_subagents","success":true,"data":{"subagents":[{"id":"sub-1","index":0,"agent":"scout","agentSource":"bundled","status":"running","lastUpdate":7}]}}`
+    — the subagent object carries exactly the required fields
+    `id`, `index`, `agent`, `agentSource`, `status`, and `lastUpdate` that `decodeSubagentSnapshot`
+    reads before its optional fields; id `1` matches the first submission from a fresh
+    state.
+- **Explicitly unpinned:** accessor behavior on a `staleCompletion` event and the
+  no-record-fallback path; the accessors' `none`-on-non-completed behavior is covered by
+  the constructed-event controls in SS32 and the refusal/failure/uncorrelated controls in
+  SS34.
+
+### SS32 — Headline typed accessors bind fixture payloads; near-miss events yield none
+
+- **Actor:** A session caller driving `Session.submit` and `Session.step` and reading the
+  emitted event through the public `Session.completed*?` accessors.
+- **Boundary:** The public accessor surface over `SessionEvent`, fed positives from the
+  pure `OmpRpc.Session` driver and controls as directly constructed events.
+- **Given:** Existing fixtures `response_get_state_2` (id 2, command `get_state`, data
+  `{"sessionId":"session-2"}`), `response_bash_cancelled_2` (id 2, command `bash`,
+  cancelled bash payload), and new `response_get_subagents_1` (id 1, command
+  `get_subagents`, minimal subagent snapshot); three fresh states each submitting the
+  preceding command needed to mint the fixture's correlation id (`steer` then `get_state`
+  for id 2; `steer` then `bash` for id 2; `get_subagents` first for id 1); constructed
+  events: `.completed "9" "get_state"` with frame command `get_state` carrying
+  `.enabled true`; `.completed "9" "get_state"` with frame command `set_slow_mode`
+  carrying `.sessionState <fixture state>`; `.completionRefused "9" "get_state" <detail>`;
+  `.failed "get_state" "9" (some "busy") (some "session_busy")`.
+- **When:** `Session.step` consumes each fixture response; the constructed events are fed
+  directly to the accessors.
+- **Then:** Each response step emits its `.completed` event carrying the raw fixture
+  frame; `completedSessionState?` returns exactly `some <fixture-derived SessionState>`,
+  `completedBashResult?` returns exactly `some <fixture-derived BashResult>`, and
+  `completedSubagents?` returns exactly `some <fixture-derived subagent list>`. On the
+  get_state event, `completedBashResult?` and `completedSubagents?` are `none` and
+  `completedData?` is exactly `some (.sessionState <fixture-derived SessionState>)`. The
+  same-command/wrong-family event, the same-family/wrong-frame-command event, the
+  completionRefused event, and the failed event each yield `none` from
+  `completedSessionState?`, and the last two yield `none` from `completedData?`.
+- **Why:** Each headline accessor binds the submitted command, the response frame's
+  command, and the payload constructor family to the exact typed value decoded from a
+  serialized fixture, and rejects wrong-family, wrong-frame-command, refused, and failed
+  near-misses.
+
+### SS33 — Shared-family accessors bind every command in their declared set
+
+- **Actor:** A session caller driving `Session.submit` and `Session.step` and reading the
+  emitted event through `Session.completedCancellation?` and `Session.completedEnabled?`.
+- **Boundary:** The shared-family accessors over `SessionEvent`, with positives through
+  the driver.
+- **Given:** Five fresh states submitting, respectively, `new_session`, `switch_session`,
+  `cancel_subagent`, `set_slow_mode`, and `set_ask_dialog`; each stepped with a
+  constructed `.response` for id 1 carrying `.cancellation { cancelled := true }`,
+  `.cancellation { cancelled := false }`, `.cancellation { cancelled := true }`,
+  `.enabled true`, and `.enabled false`.
+- **When:** `Session.step` consumes each constructed success response.
+- **Then:** Each step emits its completion with the raw constructed frame;
+  `completedCancellation?` returns exactly the `CancellationResult` payload for each of
+  the `new_session`, `switch_session`, and `cancel_subagent` events;
+  `completedEnabled?` returns exactly the flag for each of the `set_slow_mode` and
+  `set_ask_dialog` events. On the `set_slow_mode` event `completedCancellation?` is
+  `none`; on the `new_session` event `completedEnabled?` is `none`.
+- **Why:** Multi-command payload families bind every declared command name to the exact
+  payload and do not leak across families.
+
+### SS34 — Every remaining family binds its exact payload; refused, failed, and uncorrelated events yield none
+
+- **Actor:** A session caller driving `Session.submit` and `Session.step` and reading the
+  emitted event through each remaining public `Session.completed*?` accessor.
+- **Boundary:** The remaining 25 per-family accessors over `SessionEvent`, with positives
+  through the driver and refusal/failure/uncorrelated controls.
+- **Given:** For each remaining accessor family, a fresh state submitting its command and
+  stepping a constructed protocol-valid success `.response` for id 1 carrying the typed
+  payload: `remove_queued_message`, `promote_queued_message`, `abort_and_restore_queue`,
+  `abort_and_deliver_queue`, `clear_context`, `open_session`, `set_fast_mode`,
+  `cycle_thinking_level` (both a selected level and the nullable `none` result),
+  `get_available_thinking_levels`, `set_cache_warming`, `get_session_lease`, `goal`,
+  `set_todos`, `set_event_filter`, `set_host_tools`, `set_host_uri_schemes`,
+  `set_subagent_subscription`, `set_model`, `cycle_model` (both a selected result and the
+  nullable `none` result), `get_available_models`, `get_model_picker`,
+  `get_available_commands`, `get_session_stats`, `get_messages`, and
+  `get_messages_page`. Controls: a fresh state submitting `steer`, `abort`, `get_state`
+  and stepping the data-less fixture `response_get_state_nodata_1` (driver-produced
+  `.completionRefused`); a constructed `.failed "get_state" "1" (some "busy") (some
+  "session_busy")` event; and a fresh state stepping the unattached response frame
+  `.response (some "77") "abort" true .noData none none` (driver-produced
+  `.uncorrelatedFrame`).
+- **When:** `Session.step` consumes each constructed success frame; the three controls
+  are produced by their described steps or constructed directly.
+- **Then:** Each success step emits its completion with the raw constructed frame and its
+  accessor returns exactly the typed payload (`completedThinkingLevelCycle?` and
+  `completedModelCycle?` return `some <result>` for the selected result and `some none`
+  for the nullable `none` result). The refusal step emits
+  `.completionRefused "3" "get_state" "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got noData"`,
+  and `completedData?` and `completedSessionState?` are `none` on it; `completedData?` is
+  `none` on the failed event; the unattached step emits `[.uncorrelatedFrame <frame>]` and
+  `completedData?` is `none` on that event.
+- **Why:** Every remaining non-prompt tier-1 payload family has an exact typed binding,
+  including both nullable shapes, and accessors never read a refusal, failure, or
+  uncorrelated observation as data.

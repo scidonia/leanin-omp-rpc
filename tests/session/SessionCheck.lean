@@ -3088,6 +3088,554 @@ private def runSS31 : IO Nat := do
   | .ok assertions => report "SS31" none assertions
   | .error message => report "SS31" (some message) []
 
+private def runSS32 : IO Nat := do
+  let getStateFrame ← loadFrame "response_get_state_2.jsonl"
+  let bashFrame ← loadFrame "response_bash_cancelled_2.jsonl"
+  let subagentsFrame ← loadFrame "response_get_subagents_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let bashParams : BashParams :=
+    { command := "sleep 60", excludeFromContext := some true }
+  let expectedState : SessionState :=
+    { model := none, thinkingLevel := none, configuredThinkingLevel := none,
+      thinkingLevels := none, isStreaming := false, isCompacting := false,
+      steeringMode := .oneAtATime, followUpMode := .oneAtATime,
+      interruptMode := .immediate, continueShortcuts := none, sessionFile := none,
+      sessionId := "session-2", sessionName := none,
+      autoCompactionEnabled := false, fastModeEnabled := false,
+      fastModeActive := false, slowModeSupported := false, slowModeEnabled := false,
+      slowModeScope := none, usageLimit := none, tokensPerSecond := none,
+      messageCount := 0, queuedMessageCount := 0, hasPendingAsyncWork := false,
+      isSettled := false,
+      queuedMessages := { steering := [], followUp := [], liveSteered := 0 },
+      todoPhases := [], systemPrompt := [], dumpTools := [],
+      contextUsage := none, goal := none }
+  let expectedBash : BashResult :=
+    { backgroundJobs := none, output := "", exitCode := none, cancelled := true,
+      timedOut := none, outputIncomplete := none, truncated := false,
+      totalLines := 0, totalBytes := 0, outputLines := 0, outputBytes := 0,
+      artifactId := none, artifactElidedBytes := none, elidedBytes := none,
+      elidedLines := none, columnDroppedBytes := none, columnTruncatedLines := none,
+      columnTruncatedRange := none, columnMax := none, artifactError := none,
+      minimized := none, workingDir := none, movedCwd := none, errexit := none,
+      exited := none, images := none, trace := none, fork := none }
+  let expectedSubagents : List SubagentSnapshot :=
+    [{ id := "sub-1", index := 0, agent := "scout", agentSource := .bundled,
+       description := none, status := .running, task := none, assignment := none,
+       sessionFile := none, lastUpdate := 7, progress := none,
+       parentToolCallId := none }]
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let wrongFamilyEvent : SessionEvent :=
+    .completed "9" "get_state"
+      (.response (some "9") "get_state" true (.enabled true) none none)
+  let wrongFrameCommandEvent : SessionEvent :=
+    .completed "9" "get_state"
+      (.response (some "9") "set_slow_mode" true (.sessionState expectedState) none none)
+  let refusedEvent : SessionEvent :=
+    .completionRefused "9" "get_state"
+      "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got noData"
+  let failedEvent : SessionEvent :=
+    .failed "get_state" "9" (some "busy") (some "session_busy")
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .get_state
+    let getStateStep ← stepOk st2 getStateFrame
+    let getStateEvent :=
+      match getStateStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, bst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, bst2) ← submitOk bst1 (.bash bashParams)
+    let bashStep ← stepOk bst2 bashFrame
+    let bashEvent :=
+      match bashStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, sst1) ← submitOk SessionDriverState.new .get_subagents
+    let subagentsStep ← stepOk sst1 subagentsFrame
+    let subagentsEvent :=
+      match subagentsStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq "get_state response emits the completion with its raw frame"
+          getStateStep.events [.completed "2" "get_state" getStateFrame] eventsStr,
+        checkEq "completedSessionState? returns the exact typed SessionState"
+          ((Session.completedSessionState? getStateEvent).map
+            (fun state => ResponseData.sessionState state))
+          (some (.sessionState expectedState)) renderData,
+        checkEq "completedData? returns the exact sessionState payload"
+          (Session.completedData? getStateEvent)
+          (some (.sessionState expectedState)) renderData,
+        checkEq "completedBashResult? none on the get_state event"
+          ((Session.completedBashResult? getStateEvent).map
+            (fun result => ResponseData.bashResult result))
+          none renderData,
+        checkEq "completedSubagents? none on the get_state event"
+          ((Session.completedSubagents? getStateEvent).map
+            (fun subagents => ResponseData.subagents subagents))
+          none renderData,
+        checkEq "bash response emits the completion with its raw frame"
+          bashStep.events [.completed "2" "bash" bashFrame] eventsStr,
+        checkEq "completedBashResult? returns the exact typed BashResult"
+          ((Session.completedBashResult? bashEvent).map
+            (fun result => ResponseData.bashResult result))
+          (some (.bashResult expectedBash)) renderData,
+        checkEq "get_subagents response emits the completion with its raw frame"
+          subagentsStep.events
+          [.completed "1" "get_subagents" subagentsFrame] eventsStr,
+        checkEq "completedSubagents? returns the exact typed subagent list"
+          ((Session.completedSubagents? subagentsEvent).map
+            (fun subagents => ResponseData.subagents subagents))
+          (some (.subagents expectedSubagents)) renderData,
+        checkEq "same-command wrong-family event returns no SessionState"
+          ((Session.completedSessionState? wrongFamilyEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "same-family wrong-frame-command event returns no SessionState"
+          ((Session.completedSessionState? wrongFrameCommandEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "completionRefused event yields no completedData?"
+          (Session.completedData? refusedEvent) none renderData,
+        checkEq "completionRefused event yields no SessionState"
+          ((Session.completedSessionState? refusedEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "failed event yields no completedData?"
+          (Session.completedData? failedEvent) none renderData,
+        checkEq "failed event yields no SessionState"
+          ((Session.completedSessionState? failedEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData ]
+  match result with
+  | .ok assertions => report "SS32" none assertions
+  | .error message => report "SS32" (some message) []
+
+private def runSS33 : IO Nat := do
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let newParams : NewSessionParams :=
+    { parentSession := none, sessionId := some "sess-1" }
+  let switchParams : SwitchSessionParams :=
+    { sessionPath := none, sessionId := some "sess-2", provider := none, modelId := none }
+  let cancelParams : CancelSubagentParams := { subagentId := "sub-1" }
+  let slowParams : SetSlowModeParams := { enabled := true }
+  let askParams : SetAskDialogParams := { enabled := false }
+  let newPayload : CancellationResult := { cancelled := true }
+  let switchPayload : CancellationResult := { cancelled := false }
+  let cancelPayload : CancellationResult := { cancelled := true }
+  let slowPayload : Bool := true
+  let askPayload : Bool := false
+  let result : Except String (List Assertion) := do
+    let (_, nst) ← submitOk SessionDriverState.new (.new_session newParams)
+    let newFrame : Frame :=
+      .response (some "1") "new_session" true (.cancellation newPayload) none none
+    let newStep ← stepOk nst newFrame
+    let newEvent :=
+      match newStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, wst) ← submitOk SessionDriverState.new (.switch_session switchParams)
+    let switchFrame : Frame :=
+      .response (some "1") "switch_session" true (.cancellation switchPayload) none none
+    let switchStep ← stepOk wst switchFrame
+    let switchEvent :=
+      match switchStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, cst) ← submitOk SessionDriverState.new (.cancel_subagent cancelParams)
+    let cancelFrame : Frame :=
+      .response (some "1") "cancel_subagent" true (.cancellation cancelPayload) none none
+    let cancelStep ← stepOk cst cancelFrame
+    let cancelEvent :=
+      match cancelStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, lst) ← submitOk SessionDriverState.new (.set_slow_mode slowParams)
+    let slowFrame : Frame :=
+      .response (some "1") "set_slow_mode" true (.enabled slowPayload) none none
+    let slowStep ← stepOk lst slowFrame
+    let slowEvent :=
+      match slowStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, ast) ← submitOk SessionDriverState.new (.set_ask_dialog askParams)
+    let askFrame : Frame :=
+      .response (some "1") "set_ask_dialog" true (.enabled askPayload) none none
+    let askStep ← stepOk ast askFrame
+    let askEvent :=
+      match askStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq "new_session response emits the completion"
+          newStep.events [.completed "1" "new_session" newFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for new_session"
+          ((Session.completedCancellation? newEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation newPayload)) renderData,
+        checkEq "switch_session response emits the completion"
+          switchStep.events [.completed "1" "switch_session" switchFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for switch_session"
+          ((Session.completedCancellation? switchEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation switchPayload)) renderData,
+        checkEq "cancel_subagent response emits the completion"
+          cancelStep.events [.completed "1" "cancel_subagent" cancelFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for cancel_subagent"
+          ((Session.completedCancellation? cancelEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation cancelPayload)) renderData,
+        checkEq "set_slow_mode response emits the completion"
+          slowStep.events [.completed "1" "set_slow_mode" slowFrame] eventsStr,
+        checkEq "completedEnabled? returns the exact flag for set_slow_mode"
+          ((Session.completedEnabled? slowEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          (some (.enabled slowPayload)) renderData,
+        checkEq "set_ask_dialog response emits the completion"
+          askStep.events [.completed "1" "set_ask_dialog" askFrame] eventsStr,
+        checkEq "completedEnabled? returns the exact flag for set_ask_dialog"
+          ((Session.completedEnabled? askEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          (some (.enabled askPayload)) renderData,
+        checkEq "completedCancellation? none on a set_slow_mode event"
+          ((Session.completedCancellation? slowEvent).map
+            (fun result => ResponseData.cancellation result))
+          none renderData,
+        checkEq "completedEnabled? none on a new_session event"
+          ((Session.completedEnabled? newEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          none renderData ]
+  match result with
+  | .ok assertions => report "SS33" none assertions
+  | .error message => report "SS33" (some message) []
+
+private def runSS34 : IO Nat := do
+  let nodataFrame ← loadFrame "response_get_state_nodata_1.jsonl"
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let modelCost : ModelCost :=
+    { input := 1.0, output := 2.0, cacheRead := 0.5, cacheWrite := 0.25 }
+  let modelInfo : ModelInfo :=
+    { id := "model-1", name := "Model 1", api := "api-1", provider := "provider-1",
+      baseUrl := "https://example.invalid", reasoning := true, input := ["text"],
+      cost := modelCost, contextWindow := some 1000, maxTokens := some 200,
+      headers := none, premiumMultiplier := none, preferWebsockets := none,
+      contextPromotionTarget := none, priority := none, thinking := none,
+      compat := none }
+  let goalValue : Goal :=
+    { id := "goal-1", objective := "ship", status := .active, tokenBudget := some 100,
+      tokensUsed := 5, timeUsedSeconds := 1.5, createdAt := 10, updatedAt := 11 }
+  let restored : RestoredQueuedMessage :=
+    { text := "queued steer", richText := none, images := none, audios := none }
+  let todoPhases : List TodoPhase :=
+    [{ name := "phase-1",
+       tasks := [{ content := "task-1", status := .pending, details := some "details",
+                   notes := none }] }]
+  let message : AgentMessage :=
+    .branchSummary { summary := "sum-1", fromId := "from-1", timestamp := 1.0 }
+  let expectedRemove : RemoveQueuedMessageResult :=
+    { removed := true, images := none, imagesDropped := none }
+  let expectedPromote : PromoteQueuedMessageResult := { promoted := true }
+  let expectedRestore : AbortAndRestoreQueueResult :=
+    { steering := [restored], followUp := [], imagesDropped := none, truncated := none }
+  let expectedDeliver : Bool := true
+  let expectedDropped : Float := 3.0
+  let expectedOpen : OpenSessionResult :=
+    { cancelled := false, resumed := true, sessionId := "sess-open", sessionFile := none }
+  let expectedFast : FastModeResult := { enabled := true, active := false }
+  let expectedCycleLevel : ThinkingLevelCycleResult := { level := .high }
+  let expectedLevels : List ThinkingLevel := [.off, .effort .high]
+  let expectedCache : CacheWarmingMode := .streaming
+  let expectedHeld : List String := ["held-1"]
+  let expectedUnknown : List String := ["unknown-1"]
+  let expectedGoal : GoalResult := { goal := some goalValue, state := none }
+  let expectedFilterEvents : Option (List String) := some ["agent_start"]
+  let expectedMessageUpdates : Option MessageUpdates := some .delta
+  let expectedHostTools : List String := ["tool-1", "tool-2"]
+  let expectedSchemes : List String := ["scheme-1"]
+  let expectedSubscription : SubagentSubscriptionLevel := .events
+  let expectedModelCycle : ModelCycleResult :=
+    { model := modelInfo, thinkingLevel := some (.effort .high), isScoped := false }
+  let expectedModels : List ModelInfo := [modelInfo]
+  let pickerRow : ModelPickerRow :=
+    { provider := "provider-1", id := "m1", name := "M1", role := none, roles := none,
+      thinking := none, thinkingLevel := none, overContext := none, current := some true }
+  let expectedPicker : ModelPickerResult :=
+    { rows := [pickerRow], recent := 1, total := 2 }
+  let expectedSlash : List AvailableSlashCommand :=
+    [{ name := "/help", aliases := some ["/h"], description := some "help",
+       input := some { hint := some "query" }, subcommands := none, source := .builtin }]
+  let expectedTokens : TokenUsage :=
+    { input := 5, output := 6, reasoning := 0, cacheRead := 1, cacheWrite := 2, total := 14 }
+  let expectedStats : SessionStats :=
+    { sessionFile := none, sessionId := "session-stats", userMessages := 1,
+      assistantMessages := 2, toolCalls := 3, toolResults := 4, totalMessages := 10,
+      tokens := expectedTokens, premiumRequests := 0.5, cost := 1.25,
+      credits := none, tokensMissingCalls := none, aiu := none, routedModels := none,
+      editRejections := none, contextUsage := none }
+  let expectedMessages : List AgentMessage := [message]
+  let expectedPage : MessagesPage :=
+    { messages := [message], totalMessages := 1, nextCursor := none }
+  let checkOne (request : SessionRequest) (command : String) (data : ResponseData)
+      (check : SessionEvent → List Assertion) : Except String (List Assertion) := do
+    let (_, st) ← submitOk SessionDriverState.new request
+    let frame : Frame := .response (some "1") command true data none none
+    let stepped ← stepOk st frame
+    let event :=
+      match stepped.events with
+      | [event] => event
+      | _ => .yielded
+    let driverCheck :=
+      checkEq s!"{command} response emits its completion"
+        stepped.events [.completed "1" command frame] eventsStr
+    pure (driverCheck :: check event)
+  let result : Except String (List Assertion) := do
+    let a1 ← checkOne (.remove_queued_message { message := "rm-1", queue := .steering })
+      "remove_queued_message" (.removeQueuedMessage expectedRemove)
+      fun event => [
+        checkEq "completedRemoveQueuedMessage? returns the exact result"
+          ((Session.completedRemoveQueuedMessage? event).map
+            (fun result => ResponseData.removeQueuedMessage result))
+          (some (.removeQueuedMessage expectedRemove)) renderData ]
+    let a2 ← checkOne (.promote_queued_message { message := "promote-1" })
+      "promote_queued_message" (.promoteQueuedMessage expectedPromote)
+      fun event => [
+        checkEq "completedPromoteQueuedMessage? returns the exact result"
+          ((Session.completedPromoteQueuedMessage? event).map
+            (fun result => ResponseData.promoteQueuedMessage result))
+          (some (.promoteQueuedMessage expectedPromote)) renderData ]
+    let a3 ← checkOne .abort_and_restore_queue
+      "abort_and_restore_queue" (.abortAndRestoreQueue expectedRestore)
+      fun event => [
+        checkEq "completedAbortAndRestoreQueue? returns the exact result"
+          ((Session.completedAbortAndRestoreQueue? event).map
+            (fun result => ResponseData.abortAndRestoreQueue result))
+          (some (.abortAndRestoreQueue expectedRestore)) renderData ]
+    let a4 ← checkOne .abort_and_deliver_queue
+      "abort_and_deliver_queue" (.abortAndDeliverQueue expectedDeliver)
+      fun event => [
+        checkEq "completedAbortAndDeliverQueue? returns the exact flag"
+          ((Session.completedAbortAndDeliverQueue? event).map
+            (fun aborted => ResponseData.abortAndDeliverQueue aborted))
+          (some (.abortAndDeliverQueue expectedDeliver)) renderData ]
+    let a5 ← checkOne .clear_context
+      "clear_context" (.clearContext expectedDropped)
+      fun event => [
+        checkEq "completedClearContext? returns the exact dropped count"
+          ((Session.completedClearContext? event).map
+            (fun dropped => ResponseData.clearContext dropped))
+          (some (.clearContext expectedDropped)) renderData ]
+    let a6 ← checkOne
+      (.open_session { sessionDir := none, sessionId := some "sess-open",
+                       provider := none, modelId := none })
+      "open_session" (.openSession expectedOpen)
+      fun event => [
+        checkEq "completedOpenSession? returns the exact result"
+          ((Session.completedOpenSession? event).map
+            (fun result => ResponseData.openSession result))
+          (some (.openSession expectedOpen)) renderData ]
+    let a7 ← checkOne (.set_fast_mode { enabled := true })
+      "set_fast_mode" (.fastMode expectedFast)
+      fun event => [
+        checkEq "completedFastMode? returns the exact result"
+          ((Session.completedFastMode? event).map
+            (fun result => ResponseData.fastMode result))
+          (some (.fastMode expectedFast)) renderData ]
+    let a8 ← checkOne .cycle_thinking_level
+      "cycle_thinking_level" (.thinkingLevelCycle (some expectedCycleLevel))
+      fun event => [
+        checkEq "completedThinkingLevelCycle? returns the selected level"
+          ((Session.completedThinkingLevelCycle? event).map
+            (fun result => ResponseData.thinkingLevelCycle result))
+          (some (.thinkingLevelCycle (some expectedCycleLevel))) renderData ]
+    let a9 ← checkOne .cycle_thinking_level
+      "cycle_thinking_level" (.thinkingLevelCycle none)
+      fun event => [
+        checkEq "completedThinkingLevelCycle? returns some none for null result"
+          ((Session.completedThinkingLevelCycle? event).map
+            (fun result => ResponseData.thinkingLevelCycle result))
+          (some (.thinkingLevelCycle none)) renderData ]
+    let a10 ← checkOne .get_available_thinking_levels
+      "get_available_thinking_levels" (.availableThinkingLevels expectedLevels)
+      fun event => [
+        checkEq "completedAvailableThinkingLevels? returns the exact list"
+          ((Session.completedAvailableThinkingLevels? event).map
+            (fun levels => ResponseData.availableThinkingLevels levels))
+          (some (.availableThinkingLevels expectedLevels)) renderData ]
+    let a11 ← checkOne (.set_cache_warming { mode := .streaming })
+      "set_cache_warming" (.cacheWarmingMode expectedCache)
+      fun event => [
+        checkEq "completedCacheWarmingMode? returns the exact mode"
+          ((Session.completedCacheWarmingMode? event).map
+            (fun mode => ResponseData.cacheWarmingMode mode))
+          (some (.cacheWarmingMode expectedCache)) renderData ]
+    let a12 ← checkOne (.get_session_lease { sessionIds := ["lease-1"] })
+      "get_session_lease" (.sessionLease expectedHeld expectedUnknown)
+      fun event => [
+        checkEq "completedSessionLease? returns the exact held and unknown ids"
+          ((Session.completedSessionLease? event).map
+            (fun ids => ResponseData.sessionLease ids.1 ids.2))
+          (some (.sessionLease expectedHeld expectedUnknown)) renderData ]
+    let a13 ← checkOne (.goal { op := .get, objective := none, tokenBudget := none })
+      "goal" (.goal expectedGoal)
+      fun event => [
+        checkEq "completedGoal? returns the exact result"
+          ((Session.completedGoal? event).map
+            (fun result => ResponseData.goal result))
+          (some (.goal expectedGoal)) renderData ]
+    let a14 ← checkOne (.set_todos { phases := todoPhases })
+      "set_todos" (.todos todoPhases)
+      fun event => [
+        checkEq "completedTodos? returns the exact phases"
+          ((Session.completedTodos? event).map
+            (fun phases => ResponseData.todos phases))
+          (some (.todos todoPhases)) renderData ]
+    let a15 ← checkOne (.set_event_filter { events := some ["agent_start"] })
+      "set_event_filter"
+      (.eventFilter expectedFilterEvents expectedMessageUpdates)
+      fun event => [
+        checkEq "completedEventFilter? returns the exact filters"
+          ((Session.completedEventFilter? event).map
+            (fun filter => ResponseData.eventFilter filter.1 filter.2))
+          (some (.eventFilter expectedFilterEvents expectedMessageUpdates)) renderData ]
+    let a16 ← checkOne (.set_host_tools { tools := [] })
+      "set_host_tools" (.hostTools expectedHostTools)
+      fun event => [
+        checkEq "completedHostTools? returns the exact tool names"
+          ((Session.completedHostTools? event).map
+            (fun names => ResponseData.hostTools names))
+          (some (.hostTools expectedHostTools)) renderData ]
+    let a17 ← checkOne (.set_host_uri_schemes { schemes := [] })
+      "set_host_uri_schemes" (.uriSchemes expectedSchemes)
+      fun event => [
+        checkEq "completedUriSchemes? returns the exact schemes"
+          ((Session.completedUriSchemes? event).map
+            (fun schemes => ResponseData.uriSchemes schemes))
+          (some (.uriSchemes expectedSchemes)) renderData ]
+    let a18 ← checkOne (.set_subagent_subscription { level := .progress })
+      "set_subagent_subscription" (.subagentSubscription expectedSubscription)
+      fun event => [
+        checkEq "completedSubagentSubscription? returns the exact level"
+          ((Session.completedSubagentSubscription? event).map
+            (fun level => ResponseData.subagentSubscription level))
+          (some (.subagentSubscription expectedSubscription)) renderData ]
+    let a19 ← checkOne
+      (.set_model { provider := "provider-1", modelId := "model-1",
+                    thinkingLevel := none, role := none })
+      "set_model" (.model modelInfo)
+      fun event => [
+        checkEq "completedModel? returns the exact model"
+          ((Session.completedModel? event).map
+            (fun model => ResponseData.model model))
+          (some (.model modelInfo)) renderData ]
+    let a20 ← checkOne .cycle_model
+      "cycle_model" (.modelCycle (some expectedModelCycle))
+      fun event => [
+        checkEq "completedModelCycle? returns the selected model result"
+          ((Session.completedModelCycle? event).map
+            (fun result => ResponseData.modelCycle result))
+          (some (.modelCycle (some expectedModelCycle))) renderData ]
+    let a21 ← checkOne .cycle_model
+      "cycle_model" (.modelCycle none)
+      fun event => [
+        checkEq "completedModelCycle? returns some none for null result"
+          ((Session.completedModelCycle? event).map
+            (fun result => ResponseData.modelCycle result))
+          (some (.modelCycle none)) renderData ]
+    let a22 ← checkOne .get_available_models
+      "get_available_models" (.models expectedModels)
+      fun event => [
+        checkEq "completedModels? returns the exact model list"
+          ((Session.completedModels? event).map
+            (fun models => ResponseData.models models))
+          (some (.models expectedModels)) renderData ]
+    let a23 ← checkOne (.get_model_picker { query := none, limit := none })
+      "get_model_picker" (.modelPicker expectedPicker)
+      fun event => [
+        checkEq "completedModelPicker? returns the exact picker result"
+          ((Session.completedModelPicker? event).map
+            (fun result => ResponseData.modelPicker result))
+          (some (.modelPicker expectedPicker)) renderData ]
+    let a24 ← checkOne .get_available_commands
+      "get_available_commands" (.slashCommands expectedSlash)
+      fun event => [
+        checkEq "completedSlashCommands? returns the exact command list"
+          ((Session.completedSlashCommands? event).map
+            (fun commands => ResponseData.slashCommands commands))
+          (some (.slashCommands expectedSlash)) renderData ]
+    let a25 ← checkOne .get_session_stats
+      "get_session_stats" (.sessionStats expectedStats)
+      fun event => [
+        checkEq "completedSessionStats? returns the exact stats"
+          ((Session.completedSessionStats? event).map
+            (fun stats => ResponseData.sessionStats stats))
+          (some (.sessionStats expectedStats)) renderData ]
+    let a26 ← checkOne .get_messages
+      "get_messages" (.getMessages expectedMessages)
+      fun event => [
+        checkEq "completedMessages? returns the exact message list"
+          ((Session.completedMessages? event).map
+            (fun messages => ResponseData.getMessages messages))
+          (some (.getMessages expectedMessages)) renderData ]
+    let a27 ← checkOne (.get_messages_page { cursor := none, limit := some 10 })
+      "get_messages_page" (.messagesPage expectedPage)
+      fun event => [
+        checkEq "completedMessagesPage? returns the exact page"
+          ((Session.completedMessagesPage? event).map
+            (fun page => ResponseData.messagesPage page))
+          (some (.messagesPage expectedPage)) renderData ]
+    let (_, rst1) ← submitOk SessionDriverState.new
+      (.steer { message := "go", images := none })
+    let (_, rst2) ← submitOk rst1 .abort
+    let (_, rst3) ← submitOk rst2 .get_state
+    let refusedStep ← stepOk rst3 nodataFrame
+    let refusedEvent :=
+      match refusedStep.events with
+      | [event] => event
+      | _ => .yielded
+    let refusalDetail : String :=
+      "response data for command 'get_state' does not bind to its declared payload family: " ++
+        "expected sessionState, got noData"
+    let failedEvent : SessionEvent :=
+      .failed "get_state" "1" (some "busy") (some "session_busy")
+    let uncorrelatedFrame : Frame :=
+      .response (some "77") "abort" true .noData none none
+    let uncorrelatedStep ← stepOk SessionDriverState.new uncorrelatedFrame
+    let uncorrelatedEvent :=
+      match uncorrelatedStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      (a1 ++ a2 ++ a3 ++ a4 ++ a5 ++ a6 ++ a7 ++ a8 ++ a9 ++ a10 ++ a11 ++ a12
+        ++ a13 ++ a14 ++ a15 ++ a16 ++ a17 ++ a18 ++ a19 ++ a20 ++ a21 ++ a22
+        ++ a23 ++ a24 ++ a25 ++ a26 ++ a27 ++
+        [ checkEq "driver-produced refusal emits the typed refusal event"
+            refusedStep.events
+            [.completionRefused "3" "get_state" refusalDetail] eventsStr,
+          checkEq "completionRefused event yields no completedData?"
+            (Session.completedData? refusedEvent) none renderData,
+          checkEq "completionRefused event yields no SessionState"
+            ((Session.completedSessionState? refusedEvent).map
+              (fun state => ResponseData.sessionState state))
+            none renderData,
+          checkEq "failed event yields no completedData?"
+            (Session.completedData? failedEvent) none renderData,
+          checkEq "uncorrelated response emits an uncorrelatedFrame event"
+            uncorrelatedStep.events [.uncorrelatedFrame uncorrelatedFrame] eventsStr,
+          checkEq "uncorrelatedFrame event yields no completedData?"
+            (Session.completedData? uncorrelatedEvent) none renderData ])
+  match result with
+  | .ok assertions => report "SS34" none assertions
+  | .error message => report "SS34" (some message) []
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3122,6 +3670,9 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS29)
   failures := failures + (← runSS30)
   failures := failures + (← runSS31)
+  failures := failures + (← runSS32)
+  failures := failures + (← runSS33)
+  failures := failures + (← runSS34)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
