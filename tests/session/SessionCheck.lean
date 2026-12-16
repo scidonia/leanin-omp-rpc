@@ -3872,6 +3872,279 @@ private def runSS36 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS36" st.setupError assertions
 
+private def runSS37 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let openOtherBytes ← readBytes "response_open_session_4_other.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line openOtherBytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 => do
+        match ← attachM requestedSessionId s1 with
+        | .ok state =>
+            pure [checkBool "attach onto a child reporting another session id must refuse"
+              false (sessionResultStr (.ok state))]
+        | .error err => do
+            let current ← get
+            let attachStage := (current.log.drop 5).take 6
+            pure
+              [ checkEq "attach refuses typed naming the requested session id"
+                  err (.attachSessionUnknown requestedSessionId)
+                  (fun e => reprStr e),
+                checkEq "rehydration leaves steer awaiting under id 2"
+                  s1.submissions
+                  [("2", { command := "steer", status := .awaiting })]
+                  submissionsStr,
+                checkEq "rehydration advances nextId to 3"
+                  s1.engine.nextId 3 toString,
+                checkEq "full action log"
+                  current.log expectedFullLog actionsStr,
+                checkEq "attach-stage action log"
+                  attachStage expectedAttachStage actionsStr,
+                checkEq "attach writes exactly the negotiate reply and bind frame"
+                  (writesOf attachStage)
+                  [.write (writeBytes negotiate3Frame),
+                   .write (writeBytes bindFrame)]
+                  actionsStr,
+                checkEq "closeStdin not called after refusal"
+                  (closeStdinCount current.log) 0 toString,
+                checkEq "terminate not called after refusal"
+                  (terminateCount current.log) 0 toString ]
+  let (assertions, st) ← runScript program script
+  report "SS37" st.setupError assertions
+
+private def runSS38 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let negotiate1Resp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let negotiate3Resp ← loadFrame "response_negotiate_protocol_3.jsonl"
+  let open4Resp ← loadFrame "response_open_session_4.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let promptFrame : Frame := .prompt (some "2") promptParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line promptResultBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes promptFrame),
+      .readLine none,
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let expectedAttachedEvents : List SessionEvent :=
+    [ .completed "1" "negotiate_protocol" negotiate1Resp,
+      .completed "2" "prompt" promptAck2,
+      .completed "3" "negotiate_protocol" negotiate3Resp,
+      .completed "4" "open_session" open4Resp ]
+  let expectedAttachedSubmissions : List (String × SubmissionRecord) :=
+    [("2", { command := "prompt", status := .finished }),
+     ("4", { command := "open_session", status := .finished })]
+  let observedStretchChecks (stage : String) (state : SessionDriverState) :
+      List Assertion :=
+    [ checkBool s!"{stage}: stretch open" state.stretchOpen
+        s!"stretchOpen={state.stretchOpen}",
+      checkEq s!"{stage}: stretch openers" state.stretchOpeners ["2"]
+        (fun l => reprStr l),
+      checkBool s!"{stage}: engine settlement observation re-armed false"
+        (!state.engine.settled) s!"settled={state.engine.settled}",
+      checkEq s!"{stage}: pending prompts" state.engine.pendingPrompts
+        [("2", .awaitingResult)] promptTableStr ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds" (sendM s0 (.prompt promptParams)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1) fun (_, s2) =>
+          withOk "attach succeeds" (attachM requestedSessionId s2)
+            fun sAttached => do
+            let preRefusal ← get
+            let refusalAssertions ←
+              match ← teardownM budget sAttached with
+              | .ok _ =>
+                  pure [checkBool "teardown with open stretch must refuse"
+                    false "got ok state"]
+              | .error err => do
+                  let afterRefusal ← get
+                  let refusedTyped :=
+                    match err with
+                    | .teardownWithOpenStretch => true
+                    | _ => false
+                  pure
+                    [ checkBool "teardown with open stretch refuses typed"
+                        refusedTyped (sessionResultStr (.error err)),
+                      checkEq "refusal performs no hook calls"
+                        afterRefusal.log preRefusal.log actionsStr,
+                      checkEq "closeStdin not called during refusal"
+                        (closeStdinCount afterRefusal.log) 0 toString,
+                      checkEq "terminate not called during refusal"
+                        (terminateCount afterRefusal.log) 0 toString ]
+            withOk "pump prompt settlement succeeds" (pumpM sAttached)
+              fun (pumpOut, sSettled) => do
+              let attachStateChecks : List Assertion :=
+                observedStretchChecks "rehydrated" s2 ++
+                observedStretchChecks "attached" sAttached ++
+                refusalAssertions ++
+                [ checkEq "attach preserves the inherited events"
+                    sAttached.events expectedAttachedEvents eventsStr,
+                  checkEq "attach preserves the inherited registry"
+                    sAttached.submissions expectedAttachedSubmissions
+                    submissionsStr,
+                  checkEq "attach leaves no pending commands"
+                    sAttached.engine.pendingCommands
+                    ([] : List (String × String)) (fun e => reprStr e),
+                  checkBool "mid-stretch refusal leaves tornDown false"
+                    (!sAttached.tornDown)
+                    s!"tornDown={sAttached.tornDown}" ]
+              let settleChecks : List Assertion :=
+                [ checkEq "settle pump emits only promptCompleted then settled"
+                    pumpOut
+                    (.line [.promptCompleted "2" (.result true .completed none),
+                            .settled] [])
+                    pumpStr,
+                  checkEq "settled event counted once"
+                    (settledCount sSettled.events) 1 toString,
+                  checkEq "prompt completion for id 2 counted once"
+                    (promptCompletedCount "2" sSettled.events) 1 toString,
+                  checkBool "settle closes the stretch"
+                    (!sSettled.stretchOpen)
+                    s!"stretchOpen={sSettled.stretchOpen}",
+                  checkEq "settle clears the stretch openers"
+                    sSettled.stretchOpeners ([] : List String)
+                    (fun l => reprStr l),
+                  checkBool "settle sets the engine settled flag"
+                    sSettled.engine.settled
+                    s!"settled={sSettled.engine.settled}" ]
+              let preTeardown ← get
+              match ← teardownM budget sSettled with
+              | .error terr =>
+                  pure <|
+                    attachStateChecks ++ settleChecks ++
+                    [ checkBool "teardown after settle must succeed" false
+                        (sessionResultStr (.error terr)) ]
+              | .ok torn => do
+                  let afterTeardown ← get
+                  let teardownStage :=
+                    afterTeardown.log.drop preTeardown.log.length
+                  let teardownChecks : List Assertion :=
+                    [ checkEq "teardown action log closes stdin, drains armed, terminates"
+                        teardownStage
+                        [.closeStdin, .readLine (some budget), .terminate]
+                        actionsStr,
+                      checkEq "full action log"
+                        afterTeardown.log expectedFullLog actionsStr,
+                      checkEq "closeStdin called once"
+                        (closeStdinCount afterTeardown.log) 1 toString,
+                      checkEq "terminate called exactly once"
+                        (terminateCount afterTeardown.log) 1 toString,
+                      checkBool "teardown returns torn down state"
+                        (torn.tornDown && !torn.stretchOpen)
+                        s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}" ]
+                  match ← sendM torn .abort with
+                  | .ok state =>
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown must refuse" false
+                            (sessionResultStr (.ok state)) ]
+                  | .error sendErr => do
+                      let afterSend ← get
+                      let sendRefused :=
+                        match sendErr with
+                        | .submissionAfterTeardown => true
+                        | _ => false
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown refuses typed"
+                            sendRefused (sessionResultStr (.error sendErr)),
+                          checkEq "action log unchanged by post-teardown refusal"
+                            afterSend.log afterTeardown.log actionsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS38" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3911,6 +4184,8 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS34)
   failures := failures + (← runSS35)
   failures := failures + (← runSS36)
+  failures := failures + (← runSS37)
+  failures := failures + (← runSS38)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0
