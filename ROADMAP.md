@@ -3,8 +3,9 @@
 0.1.0 delivers the omp session RPC protocol as a Lean library in two halves: a pure model
 under `OmpRpc/` — the frame values, the JSONL wire codec, the v2 chunk reassembler, the
 correlation engine, the session lifecycle driver, and the spawn-options model — and a
-concrete implementation under `packages/transport-leanin/` that spawns `omp --mode rpc`
-and carries the model's actions over the child's stdio with LeanIn.
+concrete implementation under `packages/transport-leanin/` that carries the model's
+actions over child stdio (spawning `omp --mode rpc`) or a scripted bidirectional stream
+with LeanIn.
 
 ## Protocol decisions
 
@@ -407,6 +408,36 @@ no further than the values it builds arguments from.
             "tests/engine"
           ],
           "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "P26's clean-cutover makeHooks reshape (SpawnOptions -> SpawnPlan) breaks the two demo call sites; one-time mechanical migration granted (wrap in .omp), same treatment as P17's demo migration",
+      "changes": [
+        {
+          "item": "P26",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Spawn.lean",
+            "OmpRpc/Session.lean",
+            "packages/transport-leanin",
+            "tests/spawn",
+            "tests/session",
+            "tests/transport"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "OmpRpc/Spawn.lean",
+            "OmpRpc/Session.lean",
+            "tests/spawn",
+            "tests/transport",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -974,8 +1005,18 @@ no further than the values it builds arguments from.
       "id": "P26",
       "title": "Pluggable spawn plans (sandbox wrappers)",
       "outcome": "A caller spawns omp through a wrapper with arbitrary calling semantics: `SessionRunConfig` carries `spawn : SpawnPlan` — `.omp options` renders as today (the default, byte-identical behavior) and `.custom argv env` passes a pre-rendered command verbatim (argv includes the program; the library never interprets it; no separate program field) — and `openChild` takes the plan instead of rendering internally. The RPC-mode flag-refusal checks remain available as a utility a wrapper author may apply. The `.omp` path is pinned byte-identical to today by the existing spawn golden tests; the `.custom` path is pinned by fake-child scenarios with a wrapper-shaped argv (a scripted fake wrapper standing in for a sandbox launcher), including env-merge behavior and the wrapper's own spawn-failure surfacing as the typed `SessionError.hookFailed`-family failure.",
-      "dependsOn": ["P25"],
-      "ownedPaths": ["OmpRpc/Spawn.lean", "OmpRpc/Session.lean", "packages/transport-leanin", "tests/spawn", "tests/session", "tests/transport"],
+      "dependsOn": [
+        "P25"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin",
+        "OmpRpc/Spawn.lean",
+        "OmpRpc/Session.lean",
+        "tests/spawn",
+        "tests/transport",
+        "demo/Repl.lean",
+        "demo/SessionDemo.lean"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/p26-spawnplans",
