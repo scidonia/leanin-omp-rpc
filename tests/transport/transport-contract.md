@@ -11,7 +11,10 @@ with no fixtures and no model call. TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX13 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
-setup failure.
+setup failure; when `omp` is absent from `PATH` it prints
+`transport: live handshake skipped (omp not found)` and runs the suite in skip-live
+mode — TX1–TX2 and TX4–TX13 on the fake child, TX9 not run (the skip is stated, never
+silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
 
@@ -341,10 +344,17 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `encodeFrame`, `decodeFrame`, `Frame.get_state`. No cut is constructed; the contract
   runs green against the final bytes.
 - **Mock/fake shape:** the child is the REAL `omp` binary, located by `run.sh` with
-  `command -v omp`; its absence is a loud named setup failure
-  (`FAIL setup: … 'omp' is not on PATH`, exit 2), never a silent skip — an unobservable
-  check is reported. No network, no model call (bound by the outgoing-write assertion
-  below). The drain reads are armed with the real live clock and budget 10000 per read
+  `command -v omp`. Environment contract for `omp`'s absence (the CI case — CI
+  performs no model calls and installs no `omp`): `run.sh` prints the distinct line
+  `transport: live handshake skipped (omp not found)` and invokes the check in
+  skip-live mode (`transport_check <fake_child> --skip-live`), which runs TX1–TX2 and
+  TX4–TX8/TX10–TX13 fully on the fake child and omits TX9 only — a CI row whose
+  transport area is green with no such line on an `omp`-less machine is a silent
+  failure, not a pass, and a green row whose output lacks the fake-child `PASS TX`
+  lines means the area did not run. Affirmative control: with `omp` present on PATH,
+  no skip line is printed, the flag is not passed, and TX9 runs fully — the skip is
+  conditional, never a removal. No network, no model call (bound by the outgoing-write
+  assertion below). The drain reads are armed with the real live clock and budget 10000 per read
   (D8); the handshake skip-loop reads are unarmed. An outer `timeout 120` wraps the
   check as a belt-and-braces guard on top of the armed reads. **No fixture files:** the
   live child's frames are never captured into the
@@ -360,13 +370,18 @@ scenario's own section states its actor, boundary, given, when, and observable o
   delta are printed before the handshake.
 - **Repository paths:** subject `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`
   (unchanged when TX9 was added — the scenario exercises the same public hook surface); check source
-  `tests/transport/TransportCheck.lean` (TX9 added; TX1–TX8 untouched); scenario record
+  `tests/transport/TransportCheck.lean` (TX9 added; skip-live mode added: `--skip-live`
+  runs TX1–TX2 and TX4–TX13, omits TX9, and keeps the missing-argument exit-2 setup
+  failure; the TX1–TX8/TX10–TX13 scenario bodies untouched); scenario record
   `tests/transport/transport-contract.md` (the TX9 record section appended); runner
   `tests/transport/run.sh` (locates `omp`, passes its resolved path as
-  `transport_check`'s second argument, wraps the run in `timeout 120`).
+  `transport_check`'s second argument, wraps the run in `timeout 120`; with `omp`
+  absent from `PATH` prints the skip line and passes `--skip-live` instead).
 - **Focused command (runs TX1–TX2 and TX4–TX13 in one suite):** `nix develop "path:$PWD" -c
-  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch, exit 2
-  on a named setup failure (missing `omp`, missing binary-path arguments).
+  tests/transport/run.sh` from the worktree root; exits nonzero on any mismatch; with
+  `omp` absent from `PATH`, runs the fake-child suite in skip-live mode after printing
+  the skip line (TX9 not run); exit 2 on a named setup failure (missing binary-path
+  arguments).
 - **Scope fences:** the child's exit status is not observable through the public hook
   surface — clean shutdown is observable as `.eof` within the bound after `closeStdin`
   plus no error; spontaneous frame content is unpinned; the get_state snapshot's
