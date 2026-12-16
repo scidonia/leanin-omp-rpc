@@ -163,6 +163,23 @@ private def completionStr : PromptCompletion → String
   | .result agentInvoked status error =>
       s!"result({agentInvoked},{promptStatusStr status},{promptErrorStr error})"
 
+private def assistantEventStr : AssistantMessageEvent → String
+  | .start _ => "start"
+  | .textStart contentIndex _ => s!"textStart({contentIndex})"
+  | .textDelta contentIndex delta _ => s!"textDelta({contentIndex},{reprStr delta})"
+  | .textEnd contentIndex content _ => s!"textEnd({contentIndex},{reprStr content})"
+  | .thinkingStart contentIndex _ => s!"thinkingStart({contentIndex})"
+  | .thinkingDelta contentIndex delta _ => s!"thinkingDelta({contentIndex},{reprStr delta})"
+  | .thinkingEnd contentIndex content _ => s!"thinkingEnd({contentIndex},{reprStr content})"
+  | .imageEnd contentIndex _ _ => s!"imageEnd({contentIndex})"
+  | .toolCallStart contentIndex _ => s!"toolCallStart({contentIndex})"
+  | .toolCallDelta contentIndex delta _ => s!"toolCallDelta({contentIndex},{reprStr delta})"
+  | .toolCallEnd contentIndex toolCall _ => s!"toolCallEnd({contentIndex},{reprStr toolCall.id})"
+  | .done _ message =>
+      s!"done({encodeFrame (.message_end (.assistant message) none)})"
+  | .error _ error =>
+      s!"error({encodeFrame (.message_end (.assistant error) none)})"
+
 private def eventStr : SessionEvent → String
   | .completed id command response =>
       s!"completed({id},{command},{encodeFrame response})"
@@ -178,6 +195,8 @@ private def eventStr : SessionEvent → String
   | .settled => "settled"
   | .messageDelivered messageId _ => s!"messageDelivered({reprStr messageId})"
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
+  | .messageDelta messageId event =>
+      s!"messageDelta({reprStr messageId},{assistantEventStr event})"
 
 private def eventsStr (events : List SessionEvent) : String :=
   "[" ++ String.intercalate ", " (events.map eventStr) ++ "]"

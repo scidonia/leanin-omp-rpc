@@ -12,12 +12,12 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries six record sections — the pure submission/correlation core (SS1–SS10), the
+carries seven record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
-abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), and the
-machine-form driver boundary (SS11–SS27). The scenarios SS1–SS27 and fixtures
-below are the pinned contract surface; the observed red and green results against each
-base are run records, not recorded here.
+abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
+machine-form driver boundary (SS11–SS27), and streaming delta surfacing (SS28–SS29). The
+scenarios SS1–SS29 and fixtures below are the pinned contract surface; the observed red
+and green results against each base are run records, not recorded here.
 
 ## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
@@ -975,3 +975,103 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Why:** after a settlement is observed, a re-armed stretch ignores the deferred bare
   `session_settled` twin: the new stretch closes only on its own opener's terminal
   outcome, and no settled event is reported for a prompt omp has not started.
+
+## Decision record — streaming delta surfacing (SS28–SS29)
+
+- **Reachability: `new surface` for SS28 and SS29.** Base observation at revision
+  `88c89d96866924b338f66096f579613447c20126`, extracted with
+  `git archive 88c89d96866924b338f66096f579613447c20126 | tar -x -C <fresh temporary
+  directory outside the repository>`: `OmpRpc/Session.lean` carries the
+  `messageDelivered`/`messageMismatch` passes into `SessionEvent`, but has no event
+  carrying an individual streaming delta under any name — `foldOutcome` maps only
+  `.messageDelivered` and `.messageMismatch` from the engine's streaming outcomes, and
+  `Session.pump` admits each line through `Session.step` without any delta event. A
+  detector scanning `OmpRpc/Session.lean` at that revision for `messageDelta` finds no
+  match. Affirmative control for the same detector: it finds the `.messageDelivered`
+  mapping arm (`OmpRpc/Session.lean:610`), the `.messageMismatch` arm (`:612`), and the
+  pinned SS11–SS27 scenarios demonstrate those session boundaries. Compile-safe base
+  probes running the scripted `HookInterface` substrate against that revision observed:
+  pumping the ready handshake, prompt ack, `message_start`, two `text_delta`
+  `message_update` lines, a matching `message_end`, and a settled `prompt_result`
+  yielded per pump: ack `.line [.completed "2" "prompt" <ack>] []`; `message_start`
+  `.line [] []`; each `text_delta` line `.line [] []` (zero fragment-bearing events);
+  matching `message_end` `.line [.messageDelivered (some "msg-1") <end>] []`; and
+  `prompt_result` `.line [.promptCompleted "2" (.result true .completed none), .settled] []`;
+  the queued events were exactly a completed negotiate response, the completed prompt
+  ack, `messageDelivered (some "msg-1")`, `promptCompleted`, and `settled`. Pumping the
+  same lines with a divergent `message_end` differed only at that pump:
+  `.line [.messageDelivered (some "msg-1") <divergent end>, .messageMismatch (some "msg-1") <assembled>] []`,
+  with both events in the queued list and still zero fragment events. No cut is
+  constructed: the contract runs green against the final bytes.
+- **Mock shape:** unchanged from the earlier records — the IO-Ref-backed scripted
+  `HookInterface` substrate with synchronous machine runner, scripted read/write results
+  and a recorded action log. The streaming `message_start`/`message_update`/`message_end`
+  lines are built in Lean as typed `Frame` values and encoded with `encodeFrame` into
+  scripted line bytes; no new fixture files and no real child, network, model, or clock.
+- **Relational assertions:** exact typed event lists per pump — each `.line` carries the
+  full `SessionEvent.messageDelta` value including the exact `AssistantMessageEvent`
+  (with its `partial` snapshot) and `messageId` `some "msg-1"` — beside the complete
+  queued-event list binding delta-before-delivered order, the completed prompt and
+  negotiate frames, and the settled/completed tail unchanged. `mismatchCount` counts
+  `messageMismatch` events so SS28 asserts zero and SS29 asserts one beside the exact
+  list.
+- **Repository paths:** subject `OmpRpc/Session.lean`; check source
+  `tests/session/SessionCheck.lean`; record `tests/session/session-contract.md`; runner
+  `tests/session/run.sh`; scenario sections `### SS28`–`### SS29` in this file. No new
+  fixtures.
+- **Focused command (runs SS1–SS29 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** `SessionEvent.messageDelta` is the only new event surface; the
+  engine's reassembly and mismatch semantics remain pinned by EN17–EN20, and
+  `message_start`/delivered/settled behavior stays unchanged. Scenario ids are `SS`-prefixed.
+
+### SS28 — Pump-time delta surfacing over a matching stream
+
+- **Actor:** A session caller driving `Session.handshake`, `Session.send`, and
+  `Session.pump` from `session_check` over the scripted in-process `HookInterface`
+  substrate.
+- **Boundary:** `Session.pump` on the public `OmpRpc.Session` driver surface; the pumped
+  `.line` events, replies, queued state, and action log are observed.
+- **Given:** After the handshake (spawn, ready, negotiate write, negotiate response),
+  a `.prompt` send (id `2`), then scripted lines: prompt ack `response_prompt_ack_2`;
+  `message_start` (assistant, empty content, `messageId` `msg-1`); two `message_update`
+  lines with `text_delta` events `"hel"` then `"lo world"` at contentIndex `0` and
+  partial snapshots whose text is `"hel"` then `"hello world"`;
+  a matching `message_end` delivering `"hello world"` with `completedAt` `20`; and
+  settled `prompt_result_settled_2`.
+- **When:** `Session.pump` is called once per scripted line in order after the prompt
+  send.
+- **Then:** The ack pump emits `[.completed "2" "prompt" <ack>]`; the `message_start`
+  pump emits `[]`; each `text_delta` pump emits exactly one
+  `.messageDelta (some "msg-1") (.textDelta 0 <fragment> <partial>)` with the exact
+  typed event and no reply; the matching `message_end` pump emits exactly
+  `[.messageDelivered (some "msg-1") <end message>]` with no `.messageMismatch`; the
+  settled `prompt_result` pump emits
+  `[.promptCompleted "2" (.result true .completed none), .settled]`. The queued events
+  are exactly the negotiate completion, prompt ack completion, the two exact
+  `messageDelta` events in fragment order, `messageDelivered`, `promptCompleted`, and
+  `settled`, with `mismatchCount == 0`; the recorded action log binds the writes and
+  reads to their positions.
+- **Why:** Streaming deltas surface through `Session.pump` with their exact typed events
+  and frame `messageId` before the delivered message, while a matching end frame adds no
+  mismatch and the completed/settled events are unchanged.
+
+### SS29 — Pump-time delta surfacing with a divergent end frame
+
+- **Actor / boundary:** as SS28.
+- **Given:** As SS28, except the scripted `message_end` delivers the assistant message
+  with text `"goodbye world"` (and `completedAt` `20`) while the two streamed
+  `text_delta` fragments remain `"hel"` and `"lo world"` (assembling to `"hello world"`).
+- **When:** The same sequence of `Session.pump` calls.
+- **Then:** The two `text_delta` pumps each emit exactly
+  `.messageDelta (some "msg-1") (.textDelta 0 <fragment> <partial>)`; the divergent
+  `message_end` pump emits exactly
+  `[.messageDelivered (some "msg-1") <divergent end message>, .messageMismatch (some "msg-1") <assembled>]`
+  with the assembled assistant message unmasked (`completedAt := none`); the settled
+  `prompt_result` pump emits the unchanged completion and settlement events. The queued
+  events are exactly the negotiate completion, prompt ack, both exact `messageDelta`
+  events, `messageDelivered`, `messageMismatch` with bound operands, `promptCompleted`,
+  and `settled`, with `mismatchCount == 1`; the action log is exact.
+- **Why:** Deltas surface before the delivered/mismatch pair at pump time, and the
+  mismatch observation binds the delivered divergent end frame to the faithful streamed
+  assembly.

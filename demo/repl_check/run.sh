@@ -102,6 +102,71 @@ run_and_check() {
   printf 'PASS %s\n' "$id"
 }
 
+# Each RD scenario records its own argv file and asserts the child saw exactly one invocation.
+run_and_check_status() {
+  local id="$1"
+  local input="$2"
+  local expected="$3"
+  local expected_argv="$4"
+  local expected_status="$5"
+  shift 5
+
+  local out="$tmp/$id.out"
+  local err="$tmp/$id.err"
+  local argv_file="$tmp/$id.argv"
+  local status=0
+  export REPL_FAKE_ARGV="$argv_file"
+  set +e
+  cat "$input" | "$repl_bin" "$@" > "$out" 2> "$err"
+  status=$?
+  set -e
+
+  if [ "$status" -ne "$expected_status" ]; then
+    printf 'FAIL %s exit status %s (expected %s)\n' "$id" "$status" "$expected_status"
+    if [ -s "$out" ]; then
+      printf '  stdout:\n'
+      sed 's/^/    /' "$out"
+    fi
+    if [ -s "$err" ]; then
+      printf '  stderr:\n'
+      sed 's/^/    /' "$err"
+    fi
+    exit 1
+  fi
+
+  if ! cmp -s "$expected" "$out"; then
+    printf 'FAIL %s stdout mismatch\n' "$id"
+    printf '  expected:\n'
+    sed 's/^/    /' "$expected"
+    printf '  actual:\n'
+    sed 's/^/    /' "$out"
+    if [ -s "$err" ]; then
+      printf '  stderr:\n'
+      sed 's/^/    /' "$err"
+    fi
+    exit 1
+  fi
+
+  if [ ! -f "$argv_file" ]; then
+    fail "$id" "no argv record was written"
+  fi
+  local recorded_lines
+  recorded_lines="$(wc -l < "$argv_file" | tr -d ' ')"
+  if [ "$recorded_lines" -ne 1 ]; then
+    printf 'FAIL %s recorded argv has %s line(s), expected 1\n' "$id" "$recorded_lines"
+    exit 1
+  fi
+  local recorded_argv
+  recorded_argv="$(sed -n '1p' "$argv_file")"
+  if [ "$recorded_argv" != "$expected_argv" ]; then
+    printf 'FAIL %s recorded argv mismatch\n' "$id"
+    printf '  expected: %s\n' "$expected_argv"
+    printf '  actual:   %s\n' "$recorded_argv"
+    exit 1
+  fi
+  printf 'PASS %s\n' "$id"
+}
+
 # RA: two questions ended by an empty line; no model argument (negative control).
 printf 'What is 2+2?\nWhat is 3+3?\n\n' > "$tmp/RA.in"
 printf '> A1: hello world\n> A2: hello again\n> ' > "$tmp/RA.expected"
@@ -117,3 +182,18 @@ printf 'What is 2+2?\n\n' > "$tmp/RM.in"
 printf '> A1: hello world\n> ' > "$tmp/RM.expected"
 run_and_check RM "$tmp/RM.in" "$tmp/RM.expected" \
   "--mode rpc --model demo-model" 3 demo-model
+
+# RD1: streamed divergence prints the streamed fragments, then the authoritative end text.
+printf 'stream divergent\n' > "$tmp/RD1.in"
+printf '> A1: hello wor\nA1: hello world\n> ' > "$tmp/RD1.expected"
+run_and_check_status RD1 "$tmp/RD1.in" "$tmp/RD1.expected" "--mode rpc" 0
+
+# RD2: a matching stream prints once without duplicating the delivered line.
+printf 'stream matching\n' > "$tmp/RD2.in"
+printf '> A1: hello world\n> ' > "$tmp/RD2.expected"
+run_and_check_status RD2 "$tmp/RD2.in" "$tmp/RD2.expected" "--mode rpc" 0
+
+# RD3: EOF before message_end still streams the fragments; exit 1, no trailing newline.
+printf 'stream eof\n' > "$tmp/RD3.in"
+printf '> A1: hello wor' > "$tmp/RD3.expected"
+run_and_check_status RD3 "$tmp/RD3.in" "$tmp/RD3.expected" "--mode rpc" 1

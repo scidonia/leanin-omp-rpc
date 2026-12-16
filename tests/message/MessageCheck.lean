@@ -503,17 +503,18 @@ private def validAssistantJson : String :=
   "\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0," ++
   "\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":0}"
 
-private def divergentObservations (outcomes : List EngineOutcome) : List EngineOutcome :=
-  outcomes.filter (fun outcome =>
-    match outcome with
-    | .messageDelivered .. => false
-    | _ => true)
+private def streamDeltaOutcomes (frames : List Frame) : List EngineOutcome :=
+  frames.filterMap fun frame =>
+    match frame with
+    | .message_update _ event messageId => some (.messageDelta messageId event)
+    | _ => none
 
 private def runEngineReduction (failures : Nat) : IO Nat := do
   let lines ← readLines "stream.jsonl"
   let mut failures := failures
   let mut state := EngineState.new
   let mut emitted : List EngineOutcome := []
+  let mut decodedFrames : List Frame := []
   let mut delivered : Option (Option String × AgentMessage) := none
   let mut assemblyAfterEnd : Option AssistantMessage := none
   let mut repliesAllEmpty := true
@@ -524,6 +525,7 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
         failures ← check failures "engine stream frame decodes" false
           s!"refused: {reprStr err}"
     | .ok frame =>
+        decodedFrames := decodedFrames ++ [frame]
         match Engine.step state frame with
         | .error err =>
             failures ← check failures "engine stream step succeeds" false
@@ -547,8 +549,14 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
     (assemblyAfterEnd == none) "assembly still present after message_end"
   failures ← check failures "engine message stream leaves fresh state"
     (state == EngineState.new) "engine state differs from EngineState.new"
-  match delivered, emitted with
-  | some (messageId, message), EngineOutcome.messageDelivered outId outMessage :: [] =>
+  let expectedDeltas := streamDeltaOutcomes decodedFrames
+  let deliveredOutcomes :=
+    emitted.filter (fun outcome =>
+      match outcome with
+      | .messageDelivered .. => true
+      | _ => false)
+  match delivered, deliveredOutcomes with
+  | some (messageId, message), [.messageDelivered outId outMessage] =>
       failures ← check failures "engine emits one messageDelivered outcome"
         (outId == messageId && outMessage == message)
         "outcome differs from message_end frame's messageId or message"
@@ -568,9 +576,9 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
          | _, _ => false)
         "delivered message differs from pure accumulator assembly"
       failures ← check failures
-        "engine conforming stream emits no outcome beyond messageDelivered"
-        (divergentObservations emitted == [])
-        s!"found {(divergentObservations emitted).length} non-delivered outcome(s)"
+        "engine conforming stream emits each typed delta then messageDelivered"
+        (emitted == expectedDeltas ++ [.messageDelivered outId outMessage])
+        s!"got {emitted.length} outcome(s), expected {expectedDeltas.length + 1}"
   | _, _ =>
       failures ← check failures "engine emits one messageDelivered outcome" false
         s!"outcomes count {emitted.length}"
@@ -583,17 +591,17 @@ private def runEngineReduction (failures : Nat) : IO Nat := do
   | .error err =>
       failures ← check failures "orphan message_end emits no outcome" false
         s!"refused: {reprStr err}"
+  let orphanEvent : AssistantMessageEvent := .textDelta 0 "x" expectedStreamFinal
   let orphanUpdate : Frame :=
-    .message_update (.assistant expectedStreamFinal)
-      (.textDelta 0 "x" expectedStreamFinal) none
+    .message_update (.assistant expectedStreamFinal) orphanEvent none
   match Engine.step EngineState.new orphanUpdate with
   | .ok step =>
       let applied := step.state.messageAssembly.assemble? none != none
-      failures ← check failures "orphan message_update applies without outcome"
-        (step.outcomes == [] && step.replies == [] && applied)
-        "orphan message_update did not apply or emitted"
+      failures ← check failures "orphan message_update applies and emits its raw delta"
+        (step.outcomes == [.messageDelta none orphanEvent] && step.replies == [] && applied)
+        "orphan message_update did not apply or emitted other than its delta"
   | .error err =>
-      failures ← check failures "orphan message_update applies without outcome" false
+      failures ← check failures "orphan message_update applies and emits its raw delta" false
         s!"refused: {reprStr err}"
   pure failures
 
@@ -605,6 +613,7 @@ private def runDivergentReassembly (failures : Nat) : IO Nat := do
   let mut consumed := 0
   let mut repliesAllEmpty := true
   let mut assembly := AssistantMessageAccumulator.new
+  let mut deltaOutcomes : List EngineOutcome := []
   let mut endFrame : Option (Option String × AgentMessage) := none
   for line in lines do
     match decodeFrame defaultMaxFrameBytes (String.toUTF8 line) with
@@ -615,6 +624,7 @@ private def runDivergentReassembly (failures : Nat) : IO Nat := do
         match frame with
         | .message_update _ event messageId =>
             assembly := assembly.apply messageId event
+            deltaOutcomes := deltaOutcomes ++ [.messageDelta messageId event]
         | .message_end message messageId =>
             endFrame := some (messageId, message)
         | _ => pure ()
@@ -649,12 +659,13 @@ private def runDivergentReassembly (failures : Nat) : IO Nat := do
             (assembled == expectedStreamFinal)
             s!"assembled {reprStr assembled} != expected {reprStr expectedStreamFinal}"
           let expectedOutcomes : List EngineOutcome :=
-            [.messageDelivered frameMessageId frameMessage,
-              .messageMismatch frameMessageId assembled]
+            deltaOutcomes ++
+              [.messageDelivered frameMessageId frameMessage,
+                .messageMismatch frameMessageId assembled]
           failures ← check failures
-            "engine emits messageDelivered then messageMismatch with frame and assembly operands"
+            "engine emits each typed delta then messageDelivered then messageMismatch with frame and assembly operands"
             (emitted == expectedOutcomes)
-            s!"got {emitted.length} outcome(s), not the exact messageDelivered/messageMismatch pair"
+            s!"got {emitted.length} outcome(s), expected {expectedOutcomes.length}"
   pure failures
 
 private def run : IO UInt32 := do
