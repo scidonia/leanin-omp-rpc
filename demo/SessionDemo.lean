@@ -16,11 +16,6 @@ The demo is not a gate member because running it drives a live model. It lives o
 `tests/` and outside the default build target; only its build is checked.
 -/
 
-/-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. Own mirror of the
-private helper in `OmpRpcTransport.LeanIn.Child`. -/
-private def ioAct {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
-
 /-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
 outer channel. Own mirror of the private helper in `OmpRpcTransport.LeanIn.Child`. -/
 private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
@@ -33,9 +28,6 @@ private def sayIO (line : String) : IO Unit := do
   let stdout ← IO.getStdout
   stdout.putStrLn line
   stdout.flush
-
-private def say (line : String) : LeanIn.Task.EAsync IO.Error Unit :=
-  ioAct (sayIO line)
 
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
@@ -119,22 +111,27 @@ async def drive (ops : HookInterface) : UInt32 raises SessionError := do
 
 /-- Build the hooks over default spawn options (program `omp`, new session, default model),
 run the drive machine on a single-worker executor, and exit 0 on success or nonzero with a
-diagnostic on any typed failure or outer `IO.Error`. -/
+diagnostic on any typed failure or outer `IO.Error`. The child is reaped on every program
+exit through an `Async.finally` finalizer — the same shape as the transport's own
+`runSession` runner — instead of a hand-rolled error-path terminate. -/
 def main (args : List String) : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
   let hooks ← makeHooks push ({ model := args.head? } : SpawnOptions)
-  let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
-    let result ← captureError (drive hooks)
-    match result with
-    | .ok code => pure code
-    | .error err =>
-        let _ ← say s!"error: {repr err}"
-        match ← captureError (hookEAsync hooks.terminateFn) with
-        | .ok () => pure 1
-        | .error reapErr => throw reapErr
+  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
+    captureError (drive hooks)
+  let terminateFinalizer : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => (hookEAsync hooks.terminateFn).step (fun r ctx' =>
+      match r with
+      | .ok () => k () ctx'
+      | .error ioErr => throw ioErr) ctx⟩
+  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
+    LeanIn.Task.Async.«finally» sessionProg terminateFinalizer
   match ← LeanIn.Runtime.run executor prog with
-  | .ok code => pure code
+  | .ok (.ok code) => pure code
+  | .ok (.error err) =>
+      sayIO s!"error: {repr err}"
+      pure 1
   | .error ioErr =>
       IO.eprintln s!"error: {ioErr}"
       pure 1
