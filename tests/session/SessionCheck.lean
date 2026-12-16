@@ -4145,6 +4145,186 @@ private def runSS38 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS38" st.setupError assertions
 
+private def accumulatorEntriesStr
+    (entries : List (Option String × AssistantMessage)) : String :=
+  entries.foldl (fun acc (messageId, message) =>
+    acc ++ s!"({reprStr messageId},{encodeFrame (.message_end (.assistant message) none)}); ")
+    "(empty)"
+
+private def assembledMessageStr : Option AssistantMessage → String
+  | some message => encodeFrame (.message_end (.assistant message) none)
+  | none => "none"
+
+private def runSS39 : IO Nat := do
+  let readyFrame ← loadFrame "ready_v2_capability.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHel := streamMessage "hel" 0 none
+  let buildState (contentIndex : Int) : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart contentIndex partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHel)
+        (.textDelta contentIndex "hel" partialHel) (some "msg-1"))
+    pure deltaStep.state
+  let mentionsContext (message : String) : Bool :=
+    (message.splitOn "session snapshot").length > 1
+  let refusalAssertion (label : String) (json : Lean.Json) : Assertion :=
+    match Session.restore json with
+    | .error err =>
+        checkBool label (mentionsContext err) s!"error={reprStr err}"
+    | .ok state =>
+        checkBool label false s!"restored a state instead of refusing: {stateBrief state}"
+  let userMessage : UserMessage :=
+    { content := .blocks []
+      parentIrc := none
+      synthetic := none
+      steering := none
+      liveSteered := none
+      historyRewriteAt := none
+      attribution := none
+      providerPayload := none
+      timestamp := 0.0 }
+  match buildState 0 with
+  | .error message => report "SS39" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let snapshotEntries :=
+        AssistantMessageAccumulator.snapshot st.engine.messageAssembly
+      let originalAssemble :=
+        AssistantMessageAccumulator.assemble? st.engine.messageAssembly (some "msg-1")
+      let sourceHasDelta :=
+        st.events.any fun event =>
+          match event with
+          | .messageDelta (some "msg-1") _ => true
+          | _ => false
+      let honestAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "honest snapshot restores to ok" false s!"error={reprStr err}" ]
+        | .ok restored =>
+            let restoredEntries :=
+              AssistantMessageAccumulator.snapshot restored.engine.messageAssembly
+            let restoredAssemble :=
+              AssistantMessageAccumulator.assemble? restored.engine.messageAssembly
+                (some "msg-1")
+            let entryAssertions : List Assertion :=
+              match originalAssemble, restoredAssemble with
+              | some m0, some m1 =>
+                  [ checkEq "original snapshot gives the msg-1 entry with assemble? message"
+                      snapshotEntries [(some "msg-1", m0)] accumulatorEntriesStr,
+                    checkEq "restored snapshot gives the msg-1 entry with restore assemble? message"
+                      restoredEntries [(some "msg-1", m1)] accumulatorEntriesStr,
+                    checkEq "restored snapshot entry list equals original snapshot entry list"
+                      restoredEntries snapshotEntries accumulatorEntriesStr,
+                    checkBool "restored assemble? equals original assemble?"
+                      (m1 == m0)
+                      s!"restored={assembledMessageStr (some m1)} original={assembledMessageStr (some m0)}" ]
+              | _, _ =>
+                  [ checkBool "original and restored assemble? both return msg-1" false
+                      s!"original={assembledMessageStr originalAssemble} restored={assembledMessageStr restoredAssemble}" ]
+            entryAssertions ++
+              [ checkEq "restore full-state BEq round-trip" restored projected stateBrief,
+                checkBool "source event queue is non-empty" (!st.events.isEmpty)
+                  (eventsStr st.events),
+                checkBool "source queue carries the message_update delta" sourceHasDelta
+                  (eventsStr st.events),
+                checkEq "restored event queue is empty" restored.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "restored parse errors are empty" restored.parseErrors
+                  ([] : List WireError) (fun e => reprStr e),
+                checkEq "projected event queue is empty" projected.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "projected parse errors are empty" projected.parseErrors
+                  ([] : List WireError) (fun e => reprStr e) ]
+      let missingNextId : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj (o.toList.filter fun (key, _) => key != "nextId")
+        | other => other
+      let nonAssistantSnapshot : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj <|
+              o.toList.map fun (key, value) =>
+                if key == "messageAssemblies" then
+                  match value with
+                  | .arr entries =>
+                      let updated := entries.map fun entry =>
+                        match entry with
+                        | .obj entryObject =>
+                            Lean.Json.mkObj <|
+                              entryObject.toList.map fun (entryKey, entryValue) =>
+                                if entryKey == "message" then
+                                  (entryKey,
+                                    .str (encodeFrame
+                                      (.message_end (.user userMessage) none)))
+                                else
+                                  (entryKey, entryValue)
+                        | other => other
+                      (key, .arr updated)
+                  | other => (key, other)
+                else
+                  (key, value)
+        | other => other
+      let refusalAssertions : List Assertion :=
+        [ refusalAssertion "removed nextId refuses naming the session snapshot context"
+            missingNextId,
+          refusalAssertion
+            "non-assistant embedded frame refuses naming the session snapshot context"
+            nonAssistantSnapshot ]
+      let caveatAssertions : List Assertion :=
+        match buildState 1 with
+        | .error message =>
+            [ checkBool "contentIndex-1 state builds" false message ]
+        | .ok caveatState =>
+            let caveatProjected : SessionDriverState :=
+              { caveatState with events := [], parseErrors := [] }
+            let caveatEntries :=
+              AssistantMessageAccumulator.snapshot caveatState.engine.messageAssembly
+            let caveatOriginalAssemble :=
+              AssistantMessageAccumulator.assemble? caveatState.engine.messageAssembly
+                (some "msg-1")
+            match Session.restore (Session.snapshot caveatState) with
+            | .error err =>
+                [ checkBool "contentIndex-1 snapshot restores to ok" false
+                    s!"error={reprStr err}" ]
+            | .ok caveatRestored =>
+                let caveatRestoredEntries :=
+                  AssistantMessageAccumulator.snapshot caveatRestored.engine.messageAssembly
+                let caveatRestoredAssemble :=
+                  AssistantMessageAccumulator.assemble? caveatRestored.engine.messageAssembly
+                    (some "msg-1")
+                let equalityAssertions : List Assertion :=
+                  match caveatOriginalAssemble, caveatRestoredAssemble with
+                  | some c0, some c1 =>
+                      [ checkEq "contentIndex-1 restored snapshot entry list equals original"
+                          caveatRestoredEntries caveatEntries accumulatorEntriesStr,
+                        checkBool "contentIndex-1 restore is assemble?-equal per entry"
+                          (c1 == c0)
+                          s!"restored={assembledMessageStr (some c1)} original={assembledMessageStr (some c0)}" ]
+                  | _, _ =>
+                      [ checkBool
+                          "contentIndex-1 original and restored assemble? both return msg-1"
+                          false
+                          s!"original={assembledMessageStr caveatOriginalAssemble} restored={assembledMessageStr caveatRestoredAssemble}" ]
+                equalityAssertions ++
+                  [ checkBool
+                      "contentIndex-1 restored state is not BEq-equal to projected original"
+                      (!(caveatRestored == caveatProjected))
+                      s!"restored={stateBrief caveatRestored} projected={stateBrief caveatProjected}" ]
+      report "SS39" none
+        (honestAssertions ++ refusalAssertions ++ caveatAssertions)
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -4186,6 +4366,7 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS36)
   failures := failures + (← runSS37)
   failures := failures + (← runSS38)
+  failures := failures + (← runSS39)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

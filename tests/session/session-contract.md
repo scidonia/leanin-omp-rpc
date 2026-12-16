@@ -12,15 +12,15 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries twelve record sections — the pure submission/correlation core (SS1–SS10), the
+carries thirteen record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
 machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
 completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with the no-data
-ack amendment (SS35), session attach (SS36), the attach typed refusal (SS37), and
-teardown after attach (SS38). The scenarios SS1–SS38 and fixtures below are the pinned
-contract surface; the observed red and green results against each base are run records,
-not recorded here.
+ack amendment (SS35), session attach (SS36), the attach typed refusal (SS37), teardown
+after attach (SS38), and state snapshot and restore (SS39). The scenarios SS1–SS39 and
+fixtures below are the pinned contract surface; the observed red and green results
+against each base are run records, not recorded here.
 
 ## Decision record (shared by SS1–SS10; each scenario's section states its given, when, then, and why)
 
@@ -1425,7 +1425,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
 - **Repository paths:** subject `OmpRpc/Session.lean` (the attach section); check source, record,
   fixtures, runner, and package files as the first record section lists; three fixtures added
   (`response_negotiate_protocol_3.jsonl`, `response_open_session_4.jsonl`,
-  `response_steer_2.jsonl`; 42 total).
+  `response_steer_2.jsonl`; 46 total).
 
 - New fixtures (exact bytes):
   - `response_negotiate_protocol_3.jsonl`:
@@ -1515,7 +1515,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   wrong-sessionId case only.
 - **Repository paths:** subject `OmpRpc/Session.lean` (the attach verification branch, unchanged
   since the attach slice); check source, record, fixtures, runner, and package files as the first
-  record section lists; one fixture added (`response_open_session_4_other.jsonl`; 43 total).
+  record section lists; one fixture added (`response_open_session_4_other.jsonl`; 47 total).
 - **Focused command (runs SS1–SS37 in one suite):** `nix develop "path:$PWD" -c bash
   tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
 
@@ -1617,3 +1617,79 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   inherited stretch keeps teardown refused until the inherited work settles, the settle closes it
   through the existing CV/SS semantics unchanged, and teardown then drains and terminates exactly
   as SS18/SS20 pin — attach adds no new teardown rule.
+
+## Decision record — state snapshot and restore (SS39)
+
+- **Reachability: `new surface`.** Base observation at revision
+  `0aaacf56aac0a035a7549ff6ef8a46941e55998c` (the item base, extracted with
+  `git archive 0aaacf56aac0a035a7549ff6ef8a46941e55998c | tar -x -C <fresh temporary directory
+  outside the repository>`): the rehydration-serialization boundary is absent under any name — a
+  detector scanning that tree for `Session.snapshot`, `Session.restore`,
+  `AssistantMessageAssembly.ofMessage`, `AssistantMessageAccumulator.snapshot`, and
+  `snapshotShapeError` finds no match, and no code at the base serializes or reconstructs a
+  driver state. Equivalent-exposure check, named: `OmpRpc/Wire.lean` at the base carries only the
+  public `encodeFrame`/`decodeFrame` pair and private frame/message codecs — they encode frames
+  and messages, never a `SessionDriverState`; the accumulator's public surface
+  (`apply`/`assemble?`/`forget`/`new`) serializes nothing. Affirmative control for the same
+  detector: it finds `encodeFrame`, `decodeFrame`, `AssistantMessageAccumulator.apply`,
+  `AssistantMessageAccumulator.assemble?`, `AssistantMessageAccumulator.forget`,
+  `AssistantMessageAccumulator.new`, `ChunkAssembler.new`, and the public
+  `ChunkAssembler.maxReassembledBytes` field at that revision — the exact vocabulary the snapshot
+  surface composes. No cut is constructed: the contract runs green against the current tree bytes.
+- **Mock shape (pure data; no hooks):** the mid-flight state is built by driving the real pure
+  core — `Session.step` over the `ready` fixture, `Session.submit` of a `.prompt` (id "2", opening
+  a settlement stretch with openers `["2"]`), then inline-constructed `message_start` and
+  `message_update` frames (the SS28–SS29 streaming convention) advancing an in-flight assembly for
+  `messageId` `"msg-1"`, so the queued event list is non-empty. No real child, network, model, or
+  clock; no `ScriptM` substrate.
+- **Relational assertions (extends the pure-core forms):** the round-trip binds both directions
+  through public values — the conductor's prescribed per-entry form (the restored accumulator's
+  public snapshot equals the original entry list `[(messageId, assembled)]` with
+  `assemble?`-equal messages, messageId and assembled message each bound) AND the full-state BEq
+  round-trip (`restore (snapshot st) == .ok { st with events := [], parseErrors := [] }`, every
+  serialized field carried at once, contiguous `contentIndex` construction); ephemeral emptiness
+  is asserted against a non-empty source queue; a malformed snapshot (missing field; embedded
+  frame decoding to a non-assistant payload) refuses with an error naming the `"session snapshot"`
+  context; and the documented non-contiguous caveat is pinned as observable behavior — a
+  `contentIndex`-1-only assembly restores `assemble?`-equal but not BEq-equal (blocks renumber
+  from zero on the `.done` rebuild).
+- **Snapshot fence (restated):** a snapshot is valid only between complete intakes — the chunk
+  assembler must be idle, because the snapshot records only its public reassembly cap
+  (`ChunkAssembler.pending` is private); restore resets the assembler idle at the recorded cap.
+  `events` and `parseErrors` are ephemeral and restore empty.
+- **Repository paths:** subject `OmpRpc/Message.lean` (the granted pair) and `OmpRpc/Session.lean`
+  (the snapshot/restore section); check source, record, fixtures, runner, and package files as the
+  first record section lists; no fixtures added by SS39 (47 total; the `ready` frame reuses the
+  existing fixture, message frames are inline per SS28–SS29).
+- **Focused command (runs SS1–SS39 in one suite):** `nix develop "path:$PWD" -c bash
+  tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+
+### SS39 — Snapshot serializes a mid-flight state and restore reconstitutes it
+
+- **Actor:** a session caller driving the pure `Session.submit`/`Session.step` core and the pure
+  `Session.snapshot`/`Session.restore` pair from `session_check`; no hooks are involved.
+- **Boundary:** `Session.snapshot` and `Session.restore` on the public surface of `OmpRpc.Session`;
+  the JSON object and the restored state are the external boundary the scenario observes.
+- **Given:** a mid-flight state built by real entry points: `Session.step` over the
+  `ready_v2_capability` fixture (negotiated, `nextId` 2); `Session.submit .prompt { message :=
+  "work", images := none, streamingBehavior := none }` (id "2"; stretch open, openers `["2"]`,
+  `pendingPrompts [("2", .awaitingResult)]`, `pendingCommands [("2", "prompt")]`, `nextId` 3);
+  `Session.step` of an inline `message_start` seeding the assembly for `"msg-1"` and an inline
+  `message_update` (`textStart` contentIndex 0, `textDelta` 0) advancing it — the state's queued
+  events are non-empty. A second construction varies only the assembly's `contentIndex` to 1 for
+  the caveat assertion.
+- **When:** `Session.snapshot` of both states; `Session.restore` of each JSON object, of a
+  field-removed tamper, and of a tampered `messageAssemblies` entry whose embedded frame decodes
+  to a non-assistant payload.
+- **Then:** each restore of an honest snapshot is `.ok restored` where the restored accumulator's
+  public snapshot equals the original's entry list with `assemble?`-equal messages;
+  `restored == { original with events := [], parseErrors := [] }` by BEq for the contiguous
+  construction; the restored event queue and parse errors are empty while the original's are not;
+  both tampered snapshots restore to `.error` with messages carrying the `"session snapshot"`
+  context; the contentIndex-1 construction restores `assemble?`-equal per entry but is not BEq
+  equal to its projected original.
+- **Why:** the rehydratable fields of a mid-flight driver state — pending tables, registry,
+  stretch bookkeeping, teardown flag, engine limits and flags, the in-flight message assemblies —
+  survive a serialize/restore round-trip faithfully enough to BEq, the ephemeral queues reset, a
+  malformed snapshot refuses instead of defaulting, and the one honest divergence (block
+  renumbering for non-contiguous streams) is exactly the documented caveat, not a hidden loss.
