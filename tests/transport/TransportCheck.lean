@@ -12,7 +12,9 @@ armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teard
 write failure through `runSession` with the fake child's `--close-stdin` flag, TX9 spawns the real `omp` binary on PATH
 without a prompt frame (with `--skip-live` as the second argument the check runs
 TX1–TX2 and TX4–TX13 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
-line), and TX4 reads `/proc/self/environ`. -/
+line), and TX4 reads `/proc/self/environ`. SX1 drives the public scripted stream hooks
+`makeStreamHooks` directly over the fixture line bytes and inline transcripts (no child,
+no clock, no network, no model). -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -1016,6 +1018,207 @@ private def runTX9 (ompPath : String) : IO Nat := do
           drainAssertion,
           writesAssertion ]
 
+private def invokeHook {α : Type}
+    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    IO (Except IO.Error α) := do
+  let result ← IO.mkRef (none : Option (Except IO.Error α))
+  register
+    (fun value => result.set (some (.ok value)))
+    (fun error => result.set (some (.error error)))
+  match ← result.get with
+  | some outcome => pure outcome
+  | none =>
+      pure (.error
+        (IO.userError "hook callback returned without resuming its continuation"))
+
+private def checkHookTyped [BEq ε] [BEq α] (label : String)
+    (actual : Except IO.Error (Except ε α)) (expected : Except ε α)
+    (render : Except ε α → String) : Assertion :=
+  match actual with
+  | .ok value =>
+      let equal :=
+        match value, expected with
+        | .ok a, .ok b => a == b
+        | .error a, .error b => a == b
+        | _, _ => false
+      { label := label
+        ok := equal
+        detail := s!"actual={render value} expected={render expected}" }
+  | .error err => checkBool label false s!"outer IO error: {err}"
+
+private def briefReadResultStr (result : Except String SessionRead) : String :=
+  match result with
+  | .error detail => s!"error({reprStr detail})"
+  | .ok .eof => "ok(eof)"
+  | .ok .timedOut => "ok(timedOut)"
+  | .ok (.line bytes) => s!"ok(line(<{bytes.size} bytes>))"
+
+private def checkHookCapFailure (label : String)
+    (actual : Except IO.Error (Except String SessionRead)) : Assertion :=
+  match actual with
+  | .error err =>
+      checkBool label false s!"outer IO error: {err}"
+  | .ok (.error detail) =>
+      let markerOk := containsSubstr detail "exceeded the read cap"
+      let capOk := containsSubstr detail s!"{defaultMaxFrameBytes}"
+      checkBool label (markerOk && capOk)
+        s!"detail={reprStr detail} markerOk={markerOk} capOk={capOk}"
+  | .ok other =>
+      checkBool label false s!"got {briefReadResultStr other}"
+
+private def streamEventsStr (events : List StreamEvent) : String :=
+  reprStr events
+
+private def byteListStr (bytes : List ByteArray) : String :=
+  "[" ++ String.intercalate ", " (bytes.map bytesStr) ++ "]"
+
+private def runSX1 : IO Nat := do
+  let drainLines ← readFixtureLines "fake_drain.jsonl"
+  let tailLines ← readFixtureLines "fake_tail.jsonl"
+  match drainLines, tailLines with
+  | [readyLine, negotiateLine, promptLine],
+    [tailReady, tailNegotiate, tailPrompt] =>
+      let drainTranscript := utf8 (String.intercalate "\n" drainLines ++ "\n")
+      let drain ← makeStreamHooks drainTranscript
+      let spawn ← invokeHook drain.hooks.spawnFn
+      let readReady ← invokeHook (drain.hooks.readLineFn none)
+      let writeTrigger ← invokeHook (drain.hooks.writeFn (utf8 "trigger\n"))
+      let readNegotiate ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let closeStdin ← invokeHook drain.hooks.closeStdinFn
+      let readDrainResult ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let readDrainEof ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let writeLate ← invokeHook (drain.hooks.writeFn (utf8 "late\n"))
+      let terminate ← invokeHook drain.hooks.terminateFn
+      let spawnAfterTerminate ← invokeHook drain.hooks.spawnFn
+      let drainState ← drain.state.get
+      let mainAssertions : List Assertion :=
+        [ checkHookTyped "spawn succeeds" spawn (.ok ()) exceptUnitStr,
+          checkHookTyped "readLine none returns ready line" readReady
+            (.ok (.line (utf8 readyLine))) readResultStr,
+          checkHookTyped "write trigger succeeds" writeTrigger (.ok ()) exceptUnitStr,
+          checkHookTyped "armed readLine returns negotiate line" readNegotiate
+            (.ok (.line (utf8 negotiateLine))) readResultStr,
+          checkIoUnitOk "closeStdin succeeds" closeStdin,
+          checkHookTyped "drain read returns prompt result line" readDrainResult
+            (.ok (.line (utf8 promptLine))) readResultStr,
+          checkHookTyped "drain read reaches eof" readDrainEof (.ok .eof)
+            readResultStr,
+          checkHookTyped "write after close refused as frame sink closed" writeLate
+            (.error "frame sink is closed") exceptUnitStr,
+          checkIoUnitOk "terminate succeeds" terminate,
+          checkHookTyped "spawn after terminate refused as frame source terminated"
+            spawnAfterTerminate (.error "frame source is terminated") exceptUnitStr,
+          checkEq "recorded lifecycle events bind spawn, closeStdin, terminate"
+            drainState.events
+            [StreamEvent.spawn, StreamEvent.closeStdin, StreamEvent.terminate]
+            streamEventsStr,
+          checkEq "writeLog records only accepted writes" drainState.writeLog
+            ([utf8 "trigger\n"] : List ByteArray) byteListStr,
+          checkBool "state reflects closed and terminated source"
+            (drainState.closed && drainState.terminated && !drainState.spawned)
+            s!"closed={drainState.closed} terminated={drainState.terminated} spawned={drainState.spawned}" ]
+
+      let preSpawnTranscript := utf8 "pending\n"
+      let preSpawn ← makeStreamHooks preSpawnTranscript
+      let preWrite ← invokeHook (preSpawn.hooks.writeFn (utf8 "early\n"))
+      let preRead ← invokeHook (preSpawn.hooks.readLineFn none)
+      let preState ← preSpawn.state.get
+      let preSpawnAssertions : List Assertion :=
+        [ checkHookTyped "write before spawn refused as frame source not spawned"
+            preWrite (.error "frame source is not spawned") exceptUnitStr,
+          checkHookTyped "readLine before spawn refused as frame source not spawned"
+            preRead (.error "frame source is not spawned") readResultStr,
+          checkEq "refused pre-spawn write is not recorded" preState.writeLog
+            ([] : List ByteArray) byteListStr,
+          checkEq "refused pre-spawn calls log no lifecycle events" preState.events
+            ([] : List StreamEvent) streamEventsStr,
+          checkBool "pre-spawn transcript unconsumed and source unspawned"
+            (!preState.spawned && preState.pending == preSpawnTranscript)
+            s!"spawned={preState.spawned} pendingSize={preState.pending.size} expectedSize={preSpawnTranscript.size}" ]
+
+      let crTranscript := utf8 "first\r\nsecond\rthird\nfourth\r"
+      let cr ← makeStreamHooks crTranscript
+      let crSpawn ← invokeHook cr.hooks.spawnFn
+      let crFirst ← invokeHook (cr.hooks.readLineFn none)
+      let crSecond ← invokeHook (cr.hooks.readLineFn none)
+      let crThird ← invokeHook (cr.hooks.readLineFn none)
+      let crEof ← invokeHook (cr.hooks.readLineFn none)
+      let crTerminate ← invokeHook cr.hooks.terminateFn
+      let crAssertions : List Assertion :=
+        [ checkHookTyped "CRLF transcript spawn succeeds" crSpawn (.ok ())
+            exceptUnitStr,
+          checkHookTyped "readLine strips CRLF and returns first line" crFirst
+            (.ok (.line (utf8 "first"))) readResultStr,
+          checkHookTyped "readLine preserves bare CR mid-line" crSecond
+            (.ok (.line (utf8 "second\rthird"))) readResultStr,
+          checkHookTyped "readLine preserves trailing bare CR at end of stream"
+            crThird (.ok (.line (utf8 "fourth\r"))) readResultStr,
+          checkHookTyped "readLine after CR transcript reaches eof" crEof
+            (.ok .eof) readResultStr,
+          checkIoUnitOk "CR transcript terminate succeeds" crTerminate ]
+
+      let oversizeTranscript : ByteArray :=
+        ByteArray.mk (Array.replicate 2097152 (97 : UInt8))
+      let capPrecondition : Assertion :=
+        checkBool
+          "cap precondition: oversize transcript exceeds defaultMaxFrameBytes with no newline"
+          (defaultMaxFrameBytes < oversizeTranscript.size &&
+            oversizeTranscript.size == 2097152)
+          s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes={oversizeTranscript.size}"
+      let oversize ← makeStreamHooks oversizeTranscript
+      let capSpawn ← invokeHook oversize.hooks.spawnFn
+      let capRead ← invokeHook (oversize.hooks.readLineFn none)
+      let capReadAgain ← invokeHook (oversize.hooks.readLineFn (some 5000))
+      let capState ← oversize.state.get
+      let capAssertions : List Assertion :=
+        [ capPrecondition,
+          checkHookTyped "oversize transcript spawn succeeds" capSpawn (.ok ())
+            exceptUnitStr,
+          checkHookCapFailure "capped read refused with cap marker and cap value"
+            capRead,
+          checkHookCapFailure
+            "read after cap refusal also refuses without delivering a split line"
+            capReadAgain,
+          checkBool "cap refusal leaves transcript suffix unconsumed"
+            (!capState.eofReached &&
+              capState.pending.size == oversizeTranscript.size)
+            s!"eofReached={capState.eofReached} pendingSize={capState.pending.size} expectedSize={oversizeTranscript.size}" ]
+
+      let tailTranscript := utf8 (String.intercalate "\n" tailLines)
+      let tail ← makeStreamHooks tailTranscript
+      let tailSpawn ← invokeHook tail.hooks.spawnFn
+      let tailReadReady ← invokeHook (tail.hooks.readLineFn none)
+      let tailWriteTrigger ← invokeHook (tail.hooks.writeFn (utf8 "trigger\n"))
+      let tailReadNegotiate ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailClose ← invokeHook tail.hooks.closeStdinFn
+      let tailReadFinal ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailReadEof ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailTerminate ← invokeHook tail.hooks.terminateFn
+      let tailAssertions : List Assertion :=
+        [ checkHookTyped "tail transcript spawn succeeds" tailSpawn (.ok ())
+            exceptUnitStr,
+          checkHookTyped "tail transcript readLine none returns ready line"
+            tailReadReady (.ok (.line (utf8 tailReady))) readResultStr,
+          checkHookTyped "tail transcript write trigger succeeds" tailWriteTrigger
+            (.ok ()) exceptUnitStr,
+          checkHookTyped "tail transcript armed readLine returns negotiate line"
+            tailReadNegotiate (.ok (.line (utf8 tailNegotiate))) readResultStr,
+          checkIoUnitOk "tail transcript closeStdin succeeds" tailClose,
+          checkHookTyped
+            "post-close armed read delivers unterminated tail as one final line (fixture tail bytes)"
+            tailReadFinal (.ok (.line (utf8 tailPrompt))) readResultStr,
+          checkHookTyped "read after final tail line reaches eof" tailReadEof
+            (.ok .eof) readResultStr,
+          checkIoUnitOk "tail transcript terminate succeeds" tailTerminate ]
+
+      report "SX1"
+        (mainAssertions ++ preSpawnAssertions ++ crAssertions ++ capAssertions ++
+          tailAssertions)
+  | _, _ =>
+      report "SX1"
+        [ checkBool "both fixtures have three frame lines" false
+            s!"drain={drainLines.length} tail={tailLines.length}" ]
+
 private def run (fakeChild : Option String) (ompPath : Option String)
     (skipLive : Bool := false) : IO UInt32 := do
   match fakeChild, ompPath, skipLive with
@@ -1038,6 +1241,7 @@ private def run (fakeChild : Option String) (ompPath : Option String)
       failures := failures + (← runTX11 fakeChild)
       failures := failures + (← runTX12 fakeChild)
       failures := failures + (← runTX13 fakeChild)
+      failures := failures + (← runSX1)
       if !skipLive then
         match ompPath with
         | some path => failures := failures + (← runTX9 path)

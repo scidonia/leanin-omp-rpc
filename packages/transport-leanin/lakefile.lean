@@ -2,9 +2,11 @@ import Lake
 open Lake DSL
 
 /-!
-The `omp-transport-leanin` package: the concrete transport over a LeanIn-spawned
-`omp --mode rpc` child for the `omp-rpc` protocol model. The protocol model and the pure
-session core stay runtime-free; this package owns the process, the pipes and the clock.
+The `omp-transport-leanin` package: the LeanIn transport backends for the `omp-rpc`
+protocol model — the concrete transport over a LeanIn-spawned `omp --mode rpc` child and
+the scripted in-memory stream hooks. The protocol model and the pure session core stay
+runtime-free; the child transport owns the process, the pipes and the clock, while the
+stream hooks own only a scripted transcript and their recorded outcomes.
 
 The `transport_leanin` library's root module is `OmpRpcTransport.LeanIn`, with every
 submodule under `OmpRpcTransport/LeanIn/` included by the library's globs.
@@ -12,7 +14,7 @@ submodule under `OmpRpcTransport/LeanIn/` included by the library's globs.
 
 package «omp-transport-leanin» where
   version := v!"0.1.0"
-  description := "The LeanIn transport for the omp session RPC protocol package."
+  description := "The LeanIn transport backends for the omp session RPC protocol package: the child-process transport and the scripted stream hooks."
   keywords := #["omp", "rpc", "sessions", "transport", "leanin"]
   license := "Apache-2.0"
   licenseFiles := #["LICENSE", "NOTICE"]

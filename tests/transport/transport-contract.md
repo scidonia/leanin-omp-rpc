@@ -648,6 +648,123 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
 
+## Scripted stream decision record (SX1)
+
+The SX1 scenario covers `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` and the
+`HookInterface` it returns: a scripted in-memory bidirectional stream with no process,
+executor, clock, network, or model. Fields shared by SX1; the scenario's own section
+states its actor, boundary, given, when, and observable outcome.
+
+### Shared fields (SX1)
+
+- **Reachability: `new surface`.** Base observation at revision `9754c23` (the committed
+  I1 docstring slice): `packages/transport-leanin` contains no stream module and no
+  stream-named entry under any name. `git show
+  9754c23:packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean` fails with
+  `fatal: path 'packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean' exists on
+  disk, but not in '9754c23'` (exit 128); `git ls-tree -r --name-only 9754c23 --
+  packages/transport-leanin` lists only `OmpRpcTransport/LeanIn.lean`,
+  `OmpRpcTransport/LeanIn/Child.lean`, `OmpRpcTransport/LeanIn/Env.lean`,
+  `lake-manifest.json`, `lakefile.lean`, and `lean-toolchain`; `git show
+  9754c23:packages/transport-leanin/OmpRpcTransport/LeanIn.lean` imports only `Env` and
+  `Child` with no stream re-export. The only public `HookInterface` construction entry
+  at that revision is `makeHooks`
+  (`packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean:329`), and the only
+  other implementation anywhere is the private test-local `scriptInterface`
+  (`tests/session/SessionCheck.lean:815`) — the intended external boundary is genuinely
+  absent. Detector-validity control: `git grep -n -E
+  'HookInterface|makeStreamHooks|Stream\.lean' 9754c23 -- packages/` finds the live
+  public `HookInterface`/`makeHooks` surfaces at `Child.lean:17,24,324,329,399,418,429`
+  and `LeanIn.lean:17` while returning no `makeStreamHooks` or `Stream.lean` match, so
+  the detector finds existing routes when present. Equivalent-exposure check: `git grep
+  -n -E 'makeStreamHooks|StreamState|StreamHooks|scriptInterface|writeLog' 9754c23`
+  finds only the private `demo/Repl.lean` `StreamState` and the private test-local
+  `scriptInterface` in `tests/session/SessionCheck.lean:815,884,932` — no public
+  stream-hook construction entry exists under any name. No cut is constructed; no
+  pre-fix red is staged; the contract runs green on the final bytes.
+- **Mock shape:** the scripted transcript itself (in-memory `ByteArray`); no child
+  process, executor, network service, model, or clock. Three-line transcripts reuse the
+  bytes of the existing hand-written fixtures `tests/transport/fixtures/fake_drain.jsonl`
+  (ready/negotiate/prompt sequence) and `tests/transport/fixtures/fake_tail.jsonl`
+  (unterminated tail, built from its lines without the final newline) through the
+  check's existing `readFixtureLines`. The oversize line for the cap assertion is
+  constructed inline in the scenario as a deterministic 2097152-byte `ByteArray` of
+  `a` bytes with no `\n`; no new fixture file is added.
+- **Relational assertions:** exact `BEq` equality on returned `SessionRead`/`Except
+  String` values rendered with the check's existing helpers (`readResultStr`,
+  `exceptUnitStr`), with line bytes bound to the fixture lines' UTF-8 bytes. Refusals
+  bind the refusal detail to its own trigger ("frame source is not spawned" before
+  spawn, "frame sink is closed" after close, "frame source is terminated" after
+  terminate), not to detail-text presence alone. The cap assertion binds the cap marker
+  substring `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, plus
+  the no-split property: a following read also refuses rather than delivering a partial
+  line, and the transcript suffix stays unconsumed. The EOF-tail assertion binds the
+  delivered line's bytes to the fixture's third line. Recorded `StreamState` assertions
+  bind the ordered `events` log to spawn/closeStdin/terminate and `writeLog` to accepted
+  writes only.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean`; check source
+  `tests/transport/TransportCheck.lean` (new scenario function and report id SX1 wired
+  into the existing main; TX1–TX13 untouched); scenario record
+  `tests/transport/transport-contract.md` (this section); runner
+  `tests/transport/run.sh` unchanged (SX1 runs in the same `transport_check` binary
+  through its existing main); fixtures reused unchanged
+  `tests/transport/fixtures/fake_drain.jsonl` and
+  `tests/transport/fixtures/fake_tail.jsonl`.
+- **Focused command (runs TX1–TX13 plus SX1 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/transport/run.sh` from the worktree root; builds the library,
+  `transport_check`, and `fake_child`, runs TX1–TX13 and SX1, and exits nonzero on any
+  mismatch.
+
+### SX1 — scripted stream hooks: lifecycle, typed refusals, cap, EOF tail
+
+- **Actor:** a check caller invoking the public `makeStreamHooks` and driving the
+  returned `HookInterface` callbacks directly (`spawnFn`, `writeFn`, `readLineFn`,
+  `closeStdinFn`, `terminateFn`).
+- **Boundary:** the public stream-hook construction entry
+  `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported through
+  `OmpRpcTransport.LeanIn`) and the `HookInterface` it returns — a scripted
+  bidirectional stream, no process, no executor, no clock.
+- **Given:** for the main sequence, the `fake_drain.jsonl` three-line transcript
+  (ready, negotiate response, prompt_result) newline-terminated and read with
+  `readFixtureLines`; fresh-hooks transcripts for the pre-spawn refusal check
+  (`"pending\n"`), the CR check (`"first\r\nsecond\rthird\nfourth\r"`), the cap check
+  (inline 2097152-byte `a` line with no newline), and the EOF-tail check
+  (`fake_tail.jsonl` lines joined by `\n` with no trailing newline).
+- **When / Then (each a fresh hooks record, callbacks driven directly):**
+  - Main `fake_drain.jsonl` sequence: `spawnFn` → `.ok ()`; `readLineFn none` →
+    `.ok (.line <ready line bytes>)`; `writeFn (utf8 "trigger\n")` → `.ok ()`;
+    armed `readLineFn (some 5000)` → `.ok (.line <negotiate line bytes>)`;
+    `closeStdinFn` → `ok ()`; `readLineFn (some 5000)` →
+    `.ok (.line <prompt_result line bytes>)`; next `readLineFn (some 5000)` →
+    `.ok .eof`; `writeFn (utf8 "late\n")` → `.error "frame sink is closed"`;
+    `terminateFn` → `ok ()`; a subsequent `spawnFn` →
+    `.error "frame source is terminated"`. Recorded state: `events ==
+    [spawn, closeStdin, terminate]`, `writeLog == [utf8 "trigger\n"]` (accepted write
+    only), `closed == true`, `terminated == true`, `spawned == false`.
+  - Fresh pre-spawn hooks: `writeFn` → `.error "frame source is not spawned"` and
+    `readLineFn none` → `.error "frame source is not spawned"`; recorded state keeps
+    `writeLog == []`, `events == []`, `spawned == false`, and the transcript pending
+    bytes unconsumed.
+  - Fresh CR hooks: `spawnFn` → `.ok ()`; reads yield `"first"` (`\r\n` stripped),
+    `"second\rthird"` (bare `\r` preserved mid-line), and `"fourth\r"` (trailing bare
+    `\r` preserved at end of stream), then `.ok .eof`; `terminateFn` → `ok ()`.
+  - Fresh oversize hooks: cap precondition `defaultMaxFrameBytes < 2097152`;
+    `spawnFn` → `.ok ()`; `readLineFn none` refuses with a detail containing the cap
+    marker `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, and a
+    following armed `readLineFn (some 5000)` also refuses (no split line delivered);
+    recorded state keeps `eofReached == false` and the pending suffix unconsumed.
+  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawnFn` → `.ok ()`;
+    `readLineFn none` → ready line; `writeFn (utf8 "trigger\n")` → `.ok ()`; armed
+    `readLineFn (some 5000)` → negotiate line; `closeStdinFn` → `ok ()`; post-close
+    armed `readLineFn (some 5000)` delivers the unterminated tail as one final line
+    whose bytes equal the fixture's third line; next `readLineFn (some 5000)` →
+    `.ok .eof`; `terminateFn` → `ok ()`.
+- **Why:** pins the scripted stream hooks' documented callback contract — lifecycle
+  logs, per-trigger typed refusals, write recording, line consumption with CRLF
+  stripping and suffix retention, the mandatory read cap without split or retry, and
+  the lenient EOF-remainder delivery — without a process or clock.
+
 ## Scoped spawn bracket subsumption
 
 The child lifecycle is owned by leanin's scoped spawn bracket
