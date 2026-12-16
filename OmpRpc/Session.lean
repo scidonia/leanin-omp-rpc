@@ -108,7 +108,13 @@ intakes: a state whose chunk assembler holds a pending sequence cannot be captur
 faithfully (`ChunkAssembler.pending` is private), so restore resets the assembler to
 idle at the recorded reassembly cap. The queued observation events and typed parse
 errors are ephemeral and restore empty; the accumulator is rebuilt from the recorded
-message assemblies through `apply`, preserving entry order.
+message assemblies through `apply` over `.done` events, preserving entry order.
+Rebuilding through `.done` renumbers each restored assembly's content blocks from
+zero, so if the original stream used non-contiguous `contentIndex` values, subsequent
+deltas for that message target the renumbered blocks and the rebuilt assembly diverges;
+`message_end` remains authoritative and the engine's existing `messageMismatch`
+observation reports the divergence. Snapshots are exact for contiguous streams (the
+protocol's real shape, anchored by SS28-SS29).
 
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
@@ -1495,7 +1501,14 @@ private def decodeMessageAssembly (ctx : String) (j : Lean.Json) :
 A snapshot is valid only between complete intakes: the chunk assembler must be idle
 (no pending chunk sequence), because `ChunkAssembler.pending` is private and the
 snapshot records only its public reassembly cap. `events` and `parseErrors` are
-ephemeral and are not serialized. -/
+ephemeral and are not serialized.
+
+A restored snapshot rebuilds each in-flight assembly through a `.done` event, which
+renumbers content blocks from zero: if the original stream used non-contiguous
+`contentIndex` values, subsequent deltas for that message target the renumbered blocks
+and the rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence. Snapshots are exact for
+contiguous streams, the protocol's real shape anchored by SS28-SS29. -/
 def snapshot (state : SessionDriverState) : Lean.Json :=
   Lean.Json.mkObj [
     ("maxFrameBytes", jsonNat state.engine.maxFrameBytes),
@@ -1526,7 +1539,13 @@ decoded messages so entry order is preserved.
 The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
 chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a
 snapshot is valid only between complete intakes, so no partial chunk sequence is
-carried across. A malformed snapshot raises a descriptive `Except String` error. -/
+carried across. Rebuilding each in-flight assembly through `.done` renumbers its
+content blocks from zero: if the original stream used non-contiguous `contentIndex`
+values, subsequent deltas for that message target the renumbered blocks and the
+rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence; snapshots are exact for
+contiguous streams (the protocol's real shape, anchored by SS28-SS29). A malformed
+snapshot raises a descriptive `Except String` error. -/
 def restore (json : Lean.Json) : Except String SessionDriverState := do
   let ctx := "session snapshot"
   let o ← decodeSnapshotObj ctx json
