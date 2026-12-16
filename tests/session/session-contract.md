@@ -1577,7 +1577,7 @@ post-A-rejection stretch-closed conjunct and the final teardown-succeeds asserti
   asserts `submissionAfterTeardown` with the log unchanged by it.
 - **Repository paths:** subject `OmpRpc/Session.lean` (the sequence composes the attach slice and
   the unchanged teardown; no production change); check source, record, fixtures, runner, and
-  package files as the first record section lists; no fixtures added by SS38 (43 total after the
+  package files as the first record section lists; no fixtures added by SS38 (47 total after the
   SS37 fixture).
 - **Focused command (runs SS1–SS38 in one suite):** `nix develop "path:$PWD" -c bash
   tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
