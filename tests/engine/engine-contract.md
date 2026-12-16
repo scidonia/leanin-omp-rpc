@@ -502,9 +502,15 @@ boundary, given, when, and observable outcome.
   runner `tests/engine/run.sh`; scenario sections `### EN17`–`### EN18` in this file.
 - **Focused command (runs all of EN1–EN18 in one suite):** `nix develop "path:$PWD" -c
   tests/engine/run.sh` from the worktree root; exits nonzero on any scenario mismatch.
-- **Scope fences:** the earlier fences are consumed. The end-only `completedAt`
-  exclusion and the unmasked assembly payload are pinned here; no new `EngineOutcome`
-  constructor is added, and the message-area M5/M6 contracts remain unchanged.
+- **Scope fences:** the earlier fences are consumed, and this record's fences are
+  consumed by the E5 record below: E5 adds the `EngineOutcome.messageDelta`
+  constructor and amends this record's EN17/EN18 exact-outcome expectations to carry
+  the four leading delta outcomes, while the delivered, no-mismatch, and unmasked
+  assembly assertions those scenarios pin are unchanged in substance. The end-only
+  `completedAt` exclusion and the unmasked assembly payload remain pinned here. The
+  message-area M5/M6 contracts keep their delivered/no-mismatch/assembly substance;
+  their message-update expectations gain the delta outcomes per the re-pin-where-new
+  grant (roadmap revision 8, conductor grant).
 
 ### EN17 — Faithful stream with end-only completedAt delivers without a mismatch
 
@@ -521,7 +527,11 @@ boundary, given, when, and observable outcome.
   `completedAt` `20`.
 - **When:** The six frames are decoded through `decodeFrame` and stepped in order from
   `EngineState.new`, threading the state from each step into the next.
-- **Then:** Every step succeeds with no reply; the collected outcomes are exactly
+- **Then:** Every step succeeds with no reply; the collected outcomes are exactly the
+  four raw deltas of the fixture — `.messageDelta (some "msg-1") <text_start event>`,
+  `.messageDelta (some "msg-1") (.textDelta 0 "hello" <partial>)`,
+  `.messageDelta (some "msg-1") (.textDelta 0 " world" <partial>)`, and
+  `.messageDelta (some "msg-1") <text_end event>` — followed by
   `[.messageDelivered (some "msg-1") <end-frame message>]` — no `.messageMismatch`
   anywhere; the delivered message equals the expected typed assistant message including
   `completedAt := some 20` (full operand equality); the pure
@@ -546,7 +556,9 @@ boundary, given, when, and observable outcome.
 - **When:** Each fixture's six frames are decoded through `decodeFrame` and stepped in
   order from a fresh `EngineState.new`, threading the state from each step into the next.
 - **Then:** For each sub-case every step succeeds with no reply, and the collected
-  outcomes are exactly
+  outcomes are exactly the fixture's four raw deltas — `.messageDelta (some "msg-1")`
+  for `text_start`, the `"hello"` and `" world"` `text_delta` events, and `text_end` —
+  followed by
   `[.messageDelivered (some "msg-1") <end-frame message>, .messageMismatch (some "msg-1") <assembled>]`
   in that order, binding the end frame's own message and the faithful assembly; the
   mismatch outcome's `assembled` equals the pure `AssistantMessageAccumulator` assembly
@@ -556,3 +568,111 @@ boundary, given, when, and observable outcome.
 - **Why:** The exclusion is bounded to the audited end-only stamp; divergence in content
   or in a non-end-only metadata field is still observed, so a blanket or content-only
   comparison cannot pass silently.
+
+## E5 decision record — raw streaming deltas
+
+Fields shared by scenarios EN19–EN20 and the EN18 amendment; each scenario's own section
+states its actor, boundary, given, when, and observable outcome.
+
+- **Reachability: `new surface` for EN19 and EN20; EN18 amendment `new surface` (added
+  expectation only).** Base observation at revision
+  `88c89d96866924b338f66096f579613447c20126`, extracted with
+  `git archive 88c89d96866924b338f66096f579613447c20126 | tar -x -C <fresh temporary
+  directory outside the repository>`: `OmpRpc/Engine.lean` carries the
+  `message_start`/`message_update`/`message_end` reduction and
+  `EngineOutcome.messageDelivered`/`.messageMismatch`, but has no outcome carrying an
+  individual streaming delta under any name — the `message_update` arm applies the
+  assistant event to `EngineState.messageAssembly` and returns `outcomes := []`. A
+  detector scanning `OmpRpc/Engine.lean` at that revision for `messageDelta` finds no
+  match. Affirmative control for the same detector: it finds the `message_update`
+  handler (`OmpRpc/Engine.lean:390`), `EngineOutcome.messageDelivered` (`:157`), and
+  `EngineOutcome.messageMismatch` (`:163`), and the pinned EN17–EN18 and M5–M6 scenarios
+  demonstrate that streaming boundary — EN17–EN18 as amended by this record and M5/M6
+  with their re-pinned message-update expectations per the consumed E4 fences above.
+  Compile-safe base probes against that revision
+  observed, in the terms of the scenario outcomes: EN19 stepping the six frames of
+  `message_stream_completed.jsonl` yields exactly
+  `[.messageDelivered (some "msg-1") <end message>]` with zero replies and a fresh
+  final state — one delivered outcome, zero fragment-bearing outcomes, and the observed
+  `messageDelivered` proves the detector works; EN18(a) and EN18(b) stepping their six
+  frames yield exactly
+  `[.messageDelivered (some "msg-1") <end frame message>, .messageMismatch (some "msg-1") <assembled>]`
+  — the pair is observed and zero fragment events precede it; EN20's orphan
+  `message_update` with `.textDelta` and `messageId := none` yields `outcomes == []`
+  with the assembly applied and no reply, and the MessageCheck orphan check — at that
+  revision labeled "orphan message_update applies without outcome", re-pinned under
+  the roadmap-revision-8 conductor grant to "orphan message_update applies and emits
+  its raw delta" — pins that absence.
+  No cut is constructed: the
+  contract runs green against the final bytes. EN17's faithful-stream exact-outcome
+  expectation is amended alongside EN18 to include the same four leading
+  `messageDelta` outcomes now that each `message_update` emits one; its delivered
+  message, no-mismatch, and assembly assertions are unchanged.
+- **Mock shape:** none. Every scenario drives pure library functions (`EngineState.new`,
+  `Engine.step`) over frames decoded from existing hand-written sanitized JSONL
+  fixtures through the public `decodeFrame`, or `message_update` frames built in Lean
+  from typed values. No scenario reaches a network, model, clock, or other external
+  system; the only filesystem input is the suite's own fixtures.
+- **Repository paths:** subject `OmpRpc/Engine.lean`; check source
+  `tests/engine/EngineCheck.lean`; existing fixtures
+  `tests/engine/fixtures/message_stream_completed.jsonl`,
+  `tests/engine/fixtures/message_stream_divergent_content.jsonl`, and
+  `tests/engine/fixtures/message_stream_divergent_usage.jsonl`; runner
+  `tests/engine/run.sh`; scenario sections `### EN19`–`### EN20` and the EN18 amendment
+  in this file.
+- **Focused command (runs EN1–EN20 in one suite):** `nix develop "path:$PWD" -c
+  tests/engine/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** no new engine outcome is added beyond
+  `EngineOutcome.messageDelta`; message reassembly, mismatch detection, and the
+  `message_end` delivery path keep their pinned EN17–EN18 behavior. Scenario ids are
+  `EN`-prefixed.
+
+### EN18 amendment — Divergent streams emit the raw deltas before the delivered/mismatch pair
+
+- **Added expectation for EN18(a) and EN18(b):** For each divergent fixture the
+  collected outcomes are exactly
+  `[.messageDelta (some "msg-1") <text_start>, .messageDelta (some "msg-1") (.textDelta 0 "hello" <partial>), .messageDelta (some "msg-1") (.textDelta 0 " world" <partial>), .messageDelta (some "msg-1") <text_end>, .messageDelivered (some "msg-1") <end-frame message>, .messageMismatch (some "msg-1") <assembled>]`
+  in that order, with full typed values for every event and the existing delivered and
+  mismatch operand bindings retained. Base observation: as recorded above, each
+  divergent fixture yields exactly the delivered/mismatch pair at `88c89d9` with zero
+  fragment events.
+
+### EN19 — Raw delta sequence over a faithful text stream
+
+- **Actor:** A protocol client consuming a scripted faithful assistant-message stream
+  through the pure engine.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; the six frames of existing fixture
+  `message_stream_completed.jsonl` sharing `messageId` `msg-1`: `message_start`;
+  `text_start` at contentIndex `0`; two `text_delta` frames carrying `"hello"` and
+  `" world"`; `text_end` at contentIndex `0` with content `"hello world"`; and a matching
+  `message_end` delivering the same assistant message plus `completedAt` `20`.
+- **When:** The six decoded frames are fed to `Engine.step` in order, threading the state
+  from each step into the next.
+- **Then:** Every step succeeds with no reply; the collected outcomes are exactly
+  `[.messageDelta (some "msg-1") <text_start event>, .messageDelta (some "msg-1") (.textDelta 0 "hello" <partial>), .messageDelta (some "msg-1") (.textDelta 0 " world" <partial>), .messageDelta (some "msg-1") <text_end event>, .messageDelivered (some "msg-1") <end message>]`
+  in that order, binding each full typed event and the frame's `messageId`; the fixture's
+  update events are asserted to equal the typed expected event sequence; the final state
+  equals `EngineState.new`.
+- **Why:** Each assistant `message_update` surfaces its exact typed event as one
+  `messageDelta` outcome bound to the frame's `messageId`, followed by the delivered
+  message at `message_end`; `message_start` stays outcomeless.
+
+### EN20 — Orphan thinking and tool-call deltas pass through
+
+- **Actor:** A protocol client feeding orphan `message_update` frames carrying thinking
+  and tool-call deltas to the pure engine.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** Two `message_update` frames built in Lean from typed values, each with
+  `messageId := none`: one carrying
+  `.thinkingDelta 0 "think" <partial>` with a partial thinking content block, and one
+  carrying `.toolCallDelta 0 "{\"command\":\"ls\"}" <partial>` with a partial tool-call
+  content block.
+- **When:** Each frame is fed to `Engine.step` from a fresh `EngineState.new`.
+- **Then:** Each step emits exactly one outcome
+  `[.messageDelta none <exact event>]` with no reply, and the state's
+  `messageAssembly` equals the pure
+  `AssistantMessageAccumulator.new.apply none <event>` and holds an assembled message
+  for `none`.
+- **Why:** Orphan deltas without a prior `message_start` still surface their exact typed
+  event with `messageId := none` while applying to the accumulator exactly as before.

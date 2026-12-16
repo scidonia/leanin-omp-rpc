@@ -92,6 +92,23 @@ private def completionStr : PromptCompletion → String
         | .error => "error"
       s!"result({agentInvoked},{statusLabel})"
 
+private def assistantEventStr : AssistantMessageEvent → String
+  | .start _ => "start"
+  | .textStart contentIndex _ => s!"textStart({contentIndex})"
+  | .textDelta contentIndex delta _ => s!"textDelta({contentIndex},{reprStr delta})"
+  | .textEnd contentIndex content _ => s!"textEnd({contentIndex},{reprStr content})"
+  | .thinkingStart contentIndex _ => s!"thinkingStart({contentIndex})"
+  | .thinkingDelta contentIndex delta _ => s!"thinkingDelta({contentIndex},{reprStr delta})"
+  | .thinkingEnd contentIndex content _ => s!"thinkingEnd({contentIndex},{reprStr content})"
+  | .imageEnd contentIndex _ _ => s!"imageEnd({contentIndex})"
+  | .toolCallStart contentIndex _ => s!"toolCallStart({contentIndex})"
+  | .toolCallDelta contentIndex delta _ => s!"toolCallDelta({contentIndex},{reprStr delta})"
+  | .toolCallEnd contentIndex toolCall _ => s!"toolCallEnd({contentIndex},{reprStr toolCall.id})"
+  | .done _ message =>
+      s!"done({encodeFrame (.message_end (.assistant message) none)})"
+  | .error _ error =>
+      s!"error({encodeFrame (.message_end (.assistant error) none)})"
+
 private def eventStr : SessionEvent → String
   | .completed id command response =>
       s!"completed({id},{command},{encodeFrame response})"
@@ -107,6 +124,8 @@ private def eventStr : SessionEvent → String
   | .settled => "settled"
   | .messageDelivered messageId _ => s!"messageDelivered({reprStr messageId})"
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
+  | .messageDelta messageId event =>
+      s!"messageDelta({reprStr messageId},{assistantEventStr event})"
 
 private def eventsStr (events : List SessionEvent) : String :=
   events.foldl (fun acc event => acc ++ eventStr event ++ "; ") "(empty)"
@@ -973,6 +992,58 @@ private def pumpResultStr
 
 private def messageParams (message : String) : PromptParams :=
   { message := message, images := none, streamingBehavior := none }
+
+private def streamUsage (output : Int) : Usage :=
+  { input := 0
+    output := output
+    cacheRead := 0
+    cacheWrite := 0
+    totalTokens := 0
+    contextTokens := none
+    premiumRequests := none
+    reasoningTokens := none
+    orchestration := none
+    cttl := none
+    server := none
+    credits := none
+    aiu := none
+    aiuMissing := none
+    tokensMissing := none
+    cost :=
+      { input := 0.0
+        output := 0.0
+        cacheRead := 0.0
+        cacheWrite := 0.0
+        total := 0.0 } }
+
+private def streamMessage (text : String) (usageOutput : Int)
+    (completedAt : Option Float) : AssistantMessage :=
+  { content := [.text { text := text, textSignature := some "sig-text" }]
+    api := "anthropic-messages"
+    provider := "p1"
+    model := "m1"
+    responseId := none
+    upstreamProvider := none
+    upstreamModel := none
+    usage := streamUsage usageOutput
+    stopReason := .stop
+    errorMessage := none
+    errorStatus := none
+    errorId := none
+    providerPayload := none
+    timestamp := 10.0
+    duration := some 5.0
+    ttft := some 1.0
+    completedAt := completedAt }
+
+private def lineBytes (frame : Frame) : ByteArray :=
+  String.toUTF8 (encodeFrame frame)
+
+private def mismatchCount (events : List SessionEvent) : Nat :=
+  (events.filter fun event =>
+    match event with
+    | .messageMismatch .. => true
+    | _ => false).length
 
 private def isMalformedJson : WireError → Bool
   | .malformedJson detail => detail != ""
@@ -2702,6 +2773,230 @@ private def runSS27 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS27" st.setupError assertions
 
+private def runSS28 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let promptP := messageParams "stream"
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialHel := streamMessage "hel" 0 none
+  let partialAll := streamMessage "hello world" 0 none
+  let startFrame : Frame :=
+    .message_start (.assistant startMessage) (some "msg-1")
+  let eventHel : AssistantMessageEvent := .textDelta 0 "hel" partialHel
+  let eventLoWorld : AssistantMessageEvent := .textDelta 0 "lo world" partialAll
+  let updateHel : Frame :=
+    .message_update (.assistant partialHel) eventHel (some "msg-1")
+  let updateLoWorld : Frame :=
+    .message_update (.assistant partialAll) eventLoWorld (some "msg-1")
+  let endMessage := streamMessage "hello world" 0 (some 20.0)
+  let endFrame : Frame := .message_end (.assistant endMessage) (some "msg-1")
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAckBytes)),
+      .read (.ok (.line (lineBytes startFrame))),
+      .read (.ok (.line (lineBytes updateHel))),
+      .read (.ok (.line (lineBytes updateLoWorld))),
+      .read (.ok (.line (lineBytes endFrame))),
+      .read (.ok (.line promptResultBytes)) ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds"
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
+          fun (outAck, s2) =>
+          withOk "pump message_start succeeds" (pumpM s2)
+            fun (outStart, s3) =>
+            withOk "pump first text_delta update succeeds" (pumpM s3)
+              fun (outHel, s4) =>
+              withOk "pump second text_delta update succeeds" (pumpM s4)
+                fun (outLoWorld, s5) =>
+                withOk "pump matching message_end succeeds" (pumpM s5)
+                  fun (outEnd, s6) =>
+                  withOk "pump settled prompt_result succeeds" (pumpM s6)
+                    fun (outResult, s7) => do
+                    let current ← get
+                    pure
+                      [ checkEq "prompt ack completes the prompt command"
+                          outAck (.line [.completed "2" "prompt" promptAck] [])
+                          pumpStr,
+                        checkEq "message_start pump stays outcomeless"
+                          outStart (.line [] []) pumpStr,
+                        checkEq "first text_delta pump emits exact typed delta"
+                          outHel
+                          (.line [.messageDelta (some "msg-1") eventHel] [])
+                          pumpStr,
+                        checkEq "second text_delta pump emits exact typed delta"
+                          outLoWorld
+                          (.line [.messageDelta (some "msg-1") eventLoWorld] [])
+                          pumpStr,
+                        checkEq "matching message_end emits delivered without mismatch"
+                          outEnd
+                          (.line
+                            [.messageDelivered (some "msg-1") (.assistant endMessage)]
+                            [])
+                          pumpStr,
+                        checkEq "settled prompt_result emits completion then settlement"
+                          outResult
+                          (.line
+                            [.promptCompleted "2" (.result true .completed none),
+                             .settled]
+                            [])
+                          pumpStr,
+                        checkEq "queued events keep delta-before-delivered order"
+                          s7.events
+                          [ .completed "1" "negotiate_protocol" negotiateResp,
+                            .completed "2" "prompt" promptAck,
+                            .messageDelta (some "msg-1") eventHel,
+                            .messageDelta (some "msg-1") eventLoWorld,
+                            .messageDelivered (some "msg-1") (.assistant endMessage),
+                            .promptCompleted "2" (.result true .completed none),
+                            .settled ]
+                          eventsStr,
+                        checkEq "matching stream emits no messageMismatch"
+                          (mismatchCount s7.events) 0 toString,
+                        checkEq "queued event count is exact"
+                          (s7.events.length) 7 toString,
+                        checkEq "action log"
+                          current.log
+                          [ .spawn,
+                            .readLine none,
+                            .write (writeBytes (.negotiate_protocol (some "1")
+                              { protocolVersion := 2 })),
+                            .readLine none,
+                            .write (writeBytes promptFrame),
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none ]
+                          actionsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS28" st.setupError assertions
+
+private def runSS29 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAckBytes ← readBytes "response_prompt_ack_2.jsonl"
+  let promptAck ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let promptP := messageParams "stream divergent"
+  let promptFrame : Frame := .prompt (some "2") promptP
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialHel := streamMessage "hel" 0 none
+  let partialAll := streamMessage "hello world" 0 none
+  let startFrame : Frame :=
+    .message_start (.assistant startMessage) (some "msg-1")
+  let eventHel : AssistantMessageEvent := .textDelta 0 "hel" partialHel
+  let eventLoWorld : AssistantMessageEvent := .textDelta 0 "lo world" partialAll
+  let updateHel : Frame :=
+    .message_update (.assistant partialHel) eventHel (some "msg-1")
+  let updateLoWorld : Frame :=
+    .message_update (.assistant partialAll) eventLoWorld (some "msg-1")
+  let divergentEnd := streamMessage "goodbye world" 0 (some 20.0)
+  let endFrame : Frame :=
+    .message_end (.assistant divergentEnd) (some "msg-1")
+  let assembled := streamMessage "hello world" 0 none
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAckBytes)),
+      .read (.ok (.line (lineBytes startFrame))),
+      .read (.ok (.line (lineBytes updateHel))),
+      .read (.ok (.line (lineBytes updateLoWorld))),
+      .read (.ok (.line (lineBytes endFrame))),
+      .read (.ok (.line promptResultBytes)) ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds"
+        (sendM s0 (.prompt promptP)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1)
+          fun (outAck, s2) =>
+          withOk "pump message_start succeeds" (pumpM s2)
+            fun (outStart, s3) =>
+            withOk "pump first text_delta update succeeds" (pumpM s3)
+              fun (outHel, s4) =>
+              withOk "pump second text_delta update succeeds" (pumpM s4)
+                fun (outLoWorld, s5) =>
+                withOk "pump divergent message_end succeeds" (pumpM s5)
+                  fun (outEnd, s6) =>
+                  withOk "pump settled prompt_result succeeds" (pumpM s6)
+                    fun (outResult, s7) => do
+                    let current ← get
+                    pure
+                      [ checkEq "prompt ack completes the prompt command"
+                          outAck (.line [.completed "2" "prompt" promptAck] [])
+                          pumpStr,
+                        checkEq "message_start pump stays outcomeless"
+                          outStart (.line [] []) pumpStr,
+                        checkEq "first text_delta pump emits exact typed delta"
+                          outHel
+                          (.line [.messageDelta (some "msg-1") eventHel] [])
+                          pumpStr,
+                        checkEq "second text_delta pump emits exact typed delta"
+                          outLoWorld
+                          (.line [.messageDelta (some "msg-1") eventLoWorld] [])
+                          pumpStr,
+                        checkEq "divergent message_end emits delivered then mismatch"
+                          outEnd
+                          (.line
+                            [.messageDelivered (some "msg-1") (.assistant divergentEnd),
+                             .messageMismatch (some "msg-1") assembled]
+                            [])
+                          pumpStr,
+                        checkEq "settled prompt_result emits completion then settlement"
+                          outResult
+                          (.line
+                            [.promptCompleted "2" (.result true .completed none),
+                             .settled]
+                            [])
+                          pumpStr,
+                        checkEq "queued events keep deltas, delivered, mismatch order"
+                          s7.events
+                          [ .completed "1" "negotiate_protocol" negotiateResp,
+                            .completed "2" "prompt" promptAck,
+                            .messageDelta (some "msg-1") eventHel,
+                            .messageDelta (some "msg-1") eventLoWorld,
+                            .messageDelivered (some "msg-1") (.assistant divergentEnd),
+                            .messageMismatch (some "msg-1") assembled,
+                            .promptCompleted "2" (.result true .completed none),
+                            .settled ]
+                          eventsStr,
+                        checkEq "divergent stream emits exactly one messageMismatch"
+                          (mismatchCount s7.events) 1 toString,
+                        checkEq "action log"
+                          current.log
+                          [ .spawn,
+                            .readLine none,
+                            .write (writeBytes (.negotiate_protocol (some "1")
+                              { protocolVersion := 2 })),
+                            .readLine none,
+                            .write (writeBytes promptFrame),
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none,
+                            .readLine none ]
+                          actionsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS29" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -2732,6 +3027,8 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS25)
   failures := failures + (← runSS26)
   failures := failures + (← runSS27)
+  failures := failures + (← runSS28)
+  failures := failures + (← runSS29)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

@@ -22,8 +22,10 @@ The optional first argument is the model pattern passed as `SpawnOptions.model`.
 exceeds the read cap or is not valid UTF-8 is a typed read failure with a diagnostic on
 stderr and exit 1. An empty line ends the question loop; a whitespace-only line is a
 question. On end of input a nonempty remainder is asked as the final question before the
-loop ends. Answers go out through the adopted self-stdio stdout connection, one flushed
-whole-send per line; stdout carries the answer transcript and the `> ` prompts.
+loop ends. Assistant text streams out through the adopted self-stdio stdout connection as
+each `text_delta` fragment arrives, and the delivered end frame closes the line (or adds a
+corrective line when the streamed text diverged); stdout carries the answer transcript and
+the `> ` prompts.
 
 The demo is not a gate member because running it drives a live model. Its build is checked
 as a default target of the demo package; its execution is not. Its prompt-and-transcript
@@ -64,21 +66,78 @@ private def assistantText (message : AssistantMessage) : String :=
     | .text content => some content.text
     | _ => none)
 
-/-- Write each delivered assistant message's text to the adopted stdout as its own flushed
-line. -/
+/-- Streamed assistant text accumulated per message id within the current question. -/
+private structure StreamState where
+  /-- Accumulated `text_delta` text for each message id that has streamed. -/
+  streamed : List (Option String × String) := []
+
+/-- Append a text delta for a message id, returning whether it was the first fragment. -/
+private def StreamState.addDelta (state : StreamState) (messageId : Option String)
+    (delta : String) : StreamState × Bool :=
+  match state.streamed.find? (fun entry => entry.1 == messageId) with
+  | some _ =>
+      let updated := state.streamed.map fun entry =>
+        if entry.1 == messageId then (entry.1, entry.2 ++ delta) else entry
+      ({ streamed := updated }, false)
+  | none =>
+      ({ streamed := (messageId, delta) :: state.streamed }, true)
+
+/-- Remove a message id's streamed text, returning what had accumulated for it. -/
+private def StreamState.take (state : StreamState) (messageId : Option String) :
+    Option String × StreamState :=
+  match state.streamed.find? (fun entry => entry.1 == messageId) with
+  | some entry =>
+      let remaining := state.streamed.filter (fun other => other.1 != messageId)
+      (some entry.2, { streamed := remaining })
+  | none => (none, state)
+
+/-- Render one session event to stdout and advance the per-question stream state. -/
+private def reportEvent (conn : LeanIn.Runtime.Conn) (index : Nat)
+    (stream : StreamState) (event : SessionEvent) :
+    LeanIn.Task.EAsync IO.Error StreamState := do
+  match event with
+  | .messageDelta messageId (.textDelta _ delta _) =>
+      let (next, first) := stream.addDelta messageId delta
+      if first then
+        let _ ← writeOn conn s!"A{index}: {delta}"
+        pure next
+      else
+        let _ ← writeOn conn delta
+        pure next
+  | .messageDelivered messageId (.assistant message) =>
+      let text := assistantText message
+      let (streamedText, next) := stream.take messageId
+      if text.isEmpty then
+        pure next
+      else
+        match streamedText with
+        | none =>
+            let _ ← sayOn conn s!"A{index}: {text}"
+            pure next
+        | some streamed =>
+            if streamed == text then
+              let _ ← writeOn conn "\n"
+              pure next
+            else if !streamed.isEmpty then
+              let _ ← writeOn conn "\n"
+              let _ ← sayOn conn s!"A{index}: {text}"
+              pure next
+            else
+              let _ ← writeOn conn s!"\nA{index}: {text}\n"
+              pure next
+  | .messageDelivered messageId _ =>
+      pure (stream.take messageId).2
+  | _ => pure stream
+
+/-- Render a line's session events to stdout in order, threading stream state. -/
 private def reportDelivered (conn : LeanIn.Runtime.Conn) (index : Nat)
-    (events : List SessionEvent) : LeanIn.Task.EAsync IO.Error Unit := do
-  for event in events do
-    match event with
-    | .messageDelivered _ (.assistant message) =>
-        let text := assistantText message
-        if !text.isEmpty then
-          let _ ← sayOn conn s!"A{index}: {text}"
-          pure ()
-        else
-          pure ()
-    | _ => pure ()
-  pure ()
+    (stream : StreamState) (events : List SessionEvent) :
+    LeanIn.Task.EAsync IO.Error StreamState := do
+  match events with
+  | [] => pure stream
+  | event :: rest =>
+      let next ← reportEvent conn index stream event
+      reportDelivered conn index next rest
 
 private def settledIn (events : List SessionEvent) : Bool :=
   events.any fun event =>
@@ -91,7 +150,7 @@ the adopted stdout connection as they are delivered. A decode failure is recover
 intake continues. -/
 async def settleLoop (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit) (outConn : LeanIn.Runtime.Conn)
-    (index : Nat) (state : SessionDriverState) :
+    (index : Nat) (stream : StreamState) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   let pumped : SessionPump × SessionDriverState :=
     await (Session.pump.run ops state)
@@ -102,16 +161,18 @@ async def settleLoop (ops : HookInterface)
       let state := pumped.2
       recurse
   | .line events _ =>
-      let sent : Except IO.Error Unit :=
-        await (LeanIn.Async.awaitOp push (reportDelivered outConn index events))
+      let sent : Except IO.Error StreamState :=
+        await (LeanIn.Async.awaitOp push
+          (reportDelivered outConn index stream events))
       match sent with
       | .error ioErr =>
           throw (.hookFailed s!"stdout delivery failed: {ioErr}")
-      | .ok () =>
+      | .ok updated =>
           if settledIn events then
             return pumped.2
           else
             let state := pumped.2
+            let stream := updated
             recurse
 
 /-- Submit one question non-blockingly and pump until it settles. -/
@@ -123,7 +184,7 @@ async def ask (ops : HookInterface)
     await (Session.send.run ops state
       (.prompt { message := question, images := none, streamingBehavior := none }))
   let settled : SessionDriverState :=
-    await (settleLoop.run ops push outConn index next)
+    await (settleLoop.run ops push outConn index { streamed := [] } next)
   return settled
 
 /-- Read question lines from stdin until an empty line or end of input, asking each in
@@ -182,7 +243,7 @@ async def settleGuard (ops : HookInterface)
     SessionDriverState raises SessionError := do
   if state.stretchOpen then
     let settled : SessionDriverState :=
-      await (settleLoop.run ops push outConn index state)
+      await (settleLoop.run ops push outConn index { streamed := [] } state)
     return settled
   else
     return state

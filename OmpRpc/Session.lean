@@ -24,7 +24,8 @@ response path; the driver maps each response onto its submission record in the
 driver-side registry and emits exactly one completion or typed failure event per id.
 A duplicate terminator for an id already finished surfaces as a stale-completion event,
 never a second completion. Uncorrelated frames pass through as an observation. Engine
-yield, settled, and message-streaming outcomes pass through as typed queued events.
+yield, settled, and message-streaming outcomes — including each raw `messageDelta`
+event — pass through as typed queued events.
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
@@ -164,6 +165,8 @@ inductive SessionEvent where
   /-- A streamed message's end frame differed from its in-flight assembly beyond the
   end-only completion metadata. -/
   | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
+  /-- A streamed message update's raw typed event keyed by optional `messageId`. -/
+  | messageDelta (messageId : Option String) (event : AssistantMessageEvent)
   deriving BEq, Inhabited
 
 /-- A typed refusal from the session driver surface. -/
@@ -611,6 +614,8 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
       (state, [.messageDelivered messageId message])
   | .messageMismatch messageId assembled =>
       (state, [.messageMismatch messageId assembled])
+  | .messageDelta messageId event =>
+      (state, [.messageDelta messageId event])
 
 /-- Feed one decoded incoming frame through the engine and append the resulting typed
 events to the state's observation queue, returning this step's events, engine replies,
