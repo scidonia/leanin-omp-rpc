@@ -97,6 +97,7 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P23 | Typed envelope observer for tier-3 events | P21 |
 | P24 | Driver wait combinators | P22 |
 | P25 | Transport shim contract (bidirectional stream) | P24 |
+| P26 | Pluggable spawn plans (sandbox wrappers) | P25 |
 
 The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer was the
 highest-value gap — every non-prompt command's response arrived as a raw `Frame` inside
@@ -125,6 +126,19 @@ gate. A NATS-style shim is then a small application-side implementation of five 
 and the readLine cap/EOF semantics that P16 pinned become the contract any stream shim
 must satisfy. A concrete NATS implementation is deliberately out of scope: this library
 offers the abstraction; the shim is the consumer's.
+
+P26 makes the *spawn side* pluggable to match P25's transport abstraction. Today a
+sandbox wrapper can only be reached by pointing `SpawnOptions.program` at a binary that
+understands omp's flags; a wrapper with genuinely different calling semantics (a sandbox
+launcher with its own flag vocabulary, a container exec, a remote-exec over a wire) has
+no path. The item splits the seam at `RenderedSpawn`: `SessionRunConfig` gains a
+`spawn : SpawnPlan` field with `.omp options` (today's behavior, the default) and
+`.custom argv env` (pre-rendered, passed through verbatim — the library never
+interprets it, argv includes the program, no separate program field); `openChild` takes
+the plan instead of rendering internally. The RPC-mode flag refusals stay available as a
+utility a wrapper author may call, not an automatic gate on `.custom`. Composition
+rules: `.custom` composes with P25's stream shim (a remote sandbox wrapper is just
+another frame source) and with P22's attach path; the attach spawn takes the plan too.
 
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -951,6 +965,23 @@ no further than the values it builds arguments from.
         "the readLine cap/EOF contract from P16 stated as the shim contract and pinned by a stream scenario exercising cap refusal and EOF mid-transcript"
       ],
       "commit": "docs: state the transport shim contract over HookInterface"
+    },
+    {
+      "id": "P26",
+      "title": "Pluggable spawn plans (sandbox wrappers)",
+      "outcome": "A caller spawns omp through a wrapper with arbitrary calling semantics: `SessionRunConfig` carries `spawn : SpawnPlan` — `.omp options` renders as today (the default, byte-identical behavior) and `.custom argv env` passes a pre-rendered command verbatim (argv includes the program; the library never interprets it; no separate program field) — and `openChild` takes the plan instead of rendering internally. The RPC-mode flag-refusal checks remain available as a utility a wrapper author may apply. The `.omp` path is pinned byte-identical to today by the existing spawn golden tests; the `.custom` path is pinned by fake-child scenarios with a wrapper-shaped argv (a scripted fake wrapper standing in for a sandbox launcher), including env-merge behavior and the wrapper's own spawn-failure surfacing as the typed `SessionError.hookFailed`-family failure.",
+      "dependsOn": ["P25"],
+      "ownedPaths": ["OmpRpc/Spawn.lean", "OmpRpc/Session.lean", "packages/transport-leanin", "tests/spawn", "tests/session", "tests/transport"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p26-spawnplans",
+      "evidence": [
+        "spawn golden tests green unmodified on the .omp path (byte-identical render)",
+        "fake-child scenarios driving a .custom plan through a scripted wrapper argv, pinning env merge and typed spawn-failure surfacing",
+        "an attach (P22) scenario taking a .custom plan, pinning the composition",
+        "the RPC-mode refusal utility pinned: applied to a .custom argv containing an @file argument, it refuses"
+      ],
+      "commit": "feat: add pluggable spawn plans for sandbox wrappers"
     },
     {
       "id": "P9",
