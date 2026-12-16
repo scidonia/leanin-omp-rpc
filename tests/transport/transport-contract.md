@@ -7,13 +7,17 @@ child-environment assembly) — TX1–TX2 are pure assertions over inline Lean b
 and TX4 reads the real parent environment; TX5–TX8 and TX10–TX13 drive
 `OmpRpcTransport.LeanIn.Child` (`makeHooks`, `runSession`) against the `fake_child`
 executable and its four hand-written fixtures under `tests/transport/fixtures/`; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
-with no fixtures and no model call. TX3 is retired with the hand-rolled JSONL
+with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
+(`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
+SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
+the stream hooks with the hand-written fixture transcripts (and an inline oversize
+transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX13 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, and fake child, resolves `omp`, and exits nonzero on any mismatch or named
 setup failure; when `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
-mode — TX1–TX2 and TX4–TX13 on the fake child, TX9 not run (the skip is stated, never
+mode — TX1–TX2, TX4–TX13, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
@@ -27,7 +31,14 @@ delivers its value (or outer `IO.Error`) to the callbacks' continuations; the sp
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
 `Session.teardown.run`; `runSession` keeps its outer structure and typed result
 `Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
-the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The historical
+the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The package's
+other `HookInterface` construction entry is
+`makeStreamHooks (transcript : ByteArray) : IO StreamHooks` from
+`OmpRpcTransport.LeanIn.Stream`: it builds the same callback record over a scripted
+in-memory bidirectional stream, delivering continuations synchronously from plain `IO`
+with no executor, live clock, or process, under the same documented `readLine` cap and
+EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive `driveSession` and
+`Session.handshake`/`Session.send` over it. The historical
 base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
 sections below.
 
@@ -647,6 +658,269 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `tests/transport/fixtures/fake_tail.jsonl`.
 - **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
+
+## Scripted stream decision record (SX1)
+
+The SX1 scenario covers `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` and the
+`HookInterface` it returns: a scripted in-memory bidirectional stream with no process,
+executor, clock, network, or model. Fields shared by SX1; the scenario's own section
+states its actor, boundary, given, when, and observable outcome.
+
+### Shared fields (SX1)
+
+- **Reachability: `new surface`.** Base observation at revision `9754c23` (the committed
+  I1 docstring slice): `packages/transport-leanin` contains no stream module and no
+  stream-named entry under any name. `git show
+  9754c23:packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean` fails with
+  `fatal: path 'packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean' exists on
+  disk, but not in '9754c23'` (exit 128); `git ls-tree -r --name-only 9754c23 --
+  packages/transport-leanin` lists only `OmpRpcTransport/LeanIn.lean`,
+  `OmpRpcTransport/LeanIn/Child.lean`, `OmpRpcTransport/LeanIn/Env.lean`,
+  `lake-manifest.json`, `lakefile.lean`, and `lean-toolchain`; `git show
+  9754c23:packages/transport-leanin/OmpRpcTransport/LeanIn.lean` imports only `Env` and
+  `Child` with no stream re-export. The only public `HookInterface` construction entry
+  at that revision is `makeHooks`
+  (`packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean:329`), and the only
+  other implementation anywhere is the private test-local `scriptInterface`
+  (`tests/session/SessionCheck.lean:815`) — the intended external boundary is genuinely
+  absent. Detector-validity control: `git grep -n -E
+  'HookInterface|makeStreamHooks|Stream\.lean' 9754c23 -- packages/` finds the live
+  public `HookInterface`/`makeHooks` surfaces at `Child.lean:17,24,324,329,399,418,429`
+  and `LeanIn.lean:17` while returning no `makeStreamHooks` or `Stream.lean` match, so
+  the detector finds existing routes when present. Equivalent-exposure check: `git grep
+  -n -E 'makeStreamHooks|StreamState|StreamHooks|scriptInterface|writeLog' 9754c23`
+  finds only the private `demo/Repl.lean` `StreamState` and the private test-local
+  `scriptInterface` in `tests/session/SessionCheck.lean:815,884,932` — no public
+  stream-hook construction entry exists under any name. No cut is constructed; no
+  pre-fix red is staged; the contract runs green on the final bytes.
+- **Mock shape:** the scripted transcript itself (in-memory `ByteArray`); no child
+  process, executor, network service, model, or clock. Three-line transcripts reuse the
+  bytes of the existing hand-written fixtures `tests/transport/fixtures/fake_drain.jsonl`
+  (ready/negotiate/prompt sequence) and `tests/transport/fixtures/fake_tail.jsonl`
+  (unterminated tail, built from its lines without the final newline) through the
+  check's existing `readFixtureLines`. The oversize line for the cap assertion is
+  constructed inline in the scenario as a deterministic 2097152-byte `ByteArray` of
+  `a` bytes with no `\n`; no new fixture file is added.
+- **Relational assertions:** exact `BEq` equality on returned `SessionRead`/`Except
+  String` values rendered with the check's existing helpers (`readResultStr`,
+  `exceptUnitStr`), with line bytes bound to the fixture lines' UTF-8 bytes. Refusals
+  bind the refusal detail to its own trigger ("frame source is not spawned" before
+  spawn, "frame sink is closed" after close, "frame source is terminated" after
+  terminate), not to detail-text presence alone. The cap assertion binds the cap marker
+  substring `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, plus
+  the no-split property: a following read also refuses rather than delivering a partial
+  line, and the transcript suffix stays unconsumed. The EOF-tail assertion binds the
+  delivered line's bytes to the fixture's third line. Recorded `StreamState` assertions
+  bind the ordered `events` log to spawn/closeStdin/terminate and `writeLog` to accepted
+  writes only.
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean`; check source
+  `tests/transport/TransportCheck.lean` (new scenario function and report id SX1 wired
+  into the existing main; TX1–TX13 untouched); scenario record
+  `tests/transport/transport-contract.md` (this section); runner
+  `tests/transport/run.sh` unchanged (SX1 runs in the same `transport_check` binary
+  through its existing main); fixtures reused unchanged
+  `tests/transport/fixtures/fake_drain.jsonl` and
+  `tests/transport/fixtures/fake_tail.jsonl`.
+- **Focused command (runs TX1–TX13 plus SX1 in one suite):** `nix develop "path:$PWD" -c
+  bash tests/transport/run.sh` from the worktree root; builds the library,
+  `transport_check`, and `fake_child`, runs TX1–TX13 and SX1, and exits nonzero on any
+  mismatch.
+
+### SX1 — scripted stream hooks: lifecycle, typed refusals, cap, EOF tail
+
+- **Actor:** a check caller invoking the public `makeStreamHooks` and driving the
+  returned `HookInterface` callbacks directly (`spawnFn`, `writeFn`, `readLineFn`,
+  `closeStdinFn`, `terminateFn`).
+- **Boundary:** the public stream-hook construction entry
+  `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported through
+  `OmpRpcTransport.LeanIn`) and the `HookInterface` it returns — a scripted
+  bidirectional stream, no process, no executor, no clock.
+- **Given:** for the main sequence, the `fake_drain.jsonl` three-line transcript
+  (ready, negotiate response, prompt_result) newline-terminated and read with
+  `readFixtureLines`; fresh-hooks transcripts for the pre-spawn refusal check
+  (`"pending\n"`), the CR check (`"first\r\nsecond\rthird\nfourth\r"`), the cap check
+  (inline 2097152-byte `a` line with no newline), and the EOF-tail check
+  (`fake_tail.jsonl` lines joined by `\n` with no trailing newline).
+- **When / Then (each a fresh hooks record, callbacks driven directly):**
+  - Main `fake_drain.jsonl` sequence: `spawnFn` → `.ok ()`; `readLineFn none` →
+    `.ok (.line <ready line bytes>)`; `writeFn (utf8 "trigger\n")` → `.ok ()`;
+    armed `readLineFn (some 5000)` → `.ok (.line <negotiate line bytes>)`;
+    `closeStdinFn` → `ok ()`; `readLineFn (some 5000)` →
+    `.ok (.line <prompt_result line bytes>)`; next `readLineFn (some 5000)` →
+    `.ok .eof`; `writeFn (utf8 "late\n")` → `.error "frame sink is closed"`;
+    `terminateFn` → `ok ()`; a subsequent `spawnFn` →
+    `.error "frame source is terminated"`. Recorded state: `events ==
+    [spawn, closeStdin, terminate]`, `writeLog == [utf8 "trigger\n"]` (accepted write
+    only), `closed == true`, `terminated == true`, `spawned == false`.
+  - Fresh pre-spawn hooks: `writeFn` → `.error "frame source is not spawned"` and
+    `readLineFn none` → `.error "frame source is not spawned"`; recorded state keeps
+    `writeLog == []`, `events == []`, `spawned == false`, and the transcript pending
+    bytes unconsumed.
+  - Fresh CR hooks: `spawnFn` → `.ok ()`; reads yield `"first"` (`\r\n` stripped),
+    `"second\rthird"` (bare `\r` preserved mid-line), and `"fourth\r"` (trailing bare
+    `\r` preserved at end of stream), then `.ok .eof`; `terminateFn` → `ok ()`.
+  - Fresh oversize hooks: cap precondition `defaultMaxFrameBytes < 2097152`;
+    `spawnFn` → `.ok ()`; `readLineFn none` refuses with a detail containing the cap
+    marker `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, and a
+    following armed `readLineFn (some 5000)` also refuses (no split line delivered);
+    recorded state keeps `eofReached == false` and the pending suffix unconsumed.
+  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawnFn` → `.ok ()`;
+    `readLineFn none` → ready line; `writeFn (utf8 "trigger\n")` → `.ok ()`; armed
+    `readLineFn (some 5000)` → negotiate line; `closeStdinFn` → `ok ()`; post-close
+    armed `readLineFn (some 5000)` delivers the unterminated tail as one final line
+    whose bytes equal the fixture's third line; next `readLineFn (some 5000)` →
+    `.ok .eof`; `terminateFn` → `ok ()`.
+- **Why:** pins the scripted stream hooks' documented callback contract — lifecycle
+  logs, per-trigger typed refusals, write recording, line consumption with CRLF
+  stripping and suffix retention, the mandatory read cap without split or retry, and
+  the lenient EOF-remainder delivery — without a process or clock.
+
+## Stream corpus decision record (SX2–SX4)
+
+The SX2–SX4 scenarios cover the same fake-child scenario corpus as TX5, TX11, and
+TX12, driven over the package's stream `HookInterface` (`makeStreamHooks`) through the
+session machines (`driveSession` and step-by-step `Session.handshake`/`Session.send`)
+— no process spawned, no executor, clock, network, or model. Fields shared by
+SX2–SX4; each scenario's own section states its actor, boundary, given, when, and
+observable outcome.
+
+### Shared fields (SX2–SX4)
+
+- **Reachability: `new surface` for each of SX2–SX4.** Base observation at revision
+  `86bd7e5ee8dc26f9742e3a366cd91b89ddf5f566` (the committed I2 slice): the check suite
+  contains no route driving the fake-child scenario corpus over the stream hooks.
+  `git show 86bd7e5:tests/transport/TransportCheck.lean | grep -c
+  "runSX2\|runSX3\|runSX4"` prints `0` (exit 1); the current file prints `6` (exit 0).
+  `git show 86bd7e5:tests/transport/TransportCheck.lean | grep -n -E
+  'driveSession|Session\.handshake|Session\.send|runStreamSession'` returns no
+  matches (exit 1); at that revision the only `makeStreamHooks` callers are SX1's
+  direct-callback checks (lines 1082, 1122, 1140, 1168, 1188). Detector-validity
+  control: the same corpus-route search at `86bd7e5` finds the child corpus route
+  present and wired into `run` — `runTX5` (line 280, dispatched line 1236), `runTX11`
+  (line 536, dispatched line 1241), `runTX12` (line 564, dispatched line 1242),
+  `runTX13` (line 634, dispatched line 1243), and `runSX1` (line 1075, dispatched line
+  1244) — so the detector finds existing routes when present. Equivalent-exposure
+  check: `git grep -n -E 'makeStreamHooks|StreamHooks|scriptInterface|driveSession'
+  86bd7e5 -- tests/ packages/` finds `tests/session/SessionCheck.lean`'s private
+  `scriptInterface` (line 815; used at lines 884 and 932) driving the session machines
+  over a private check-side scripted interface with session-area fixtures (fixture read
+  at line 16) — different subject and fixtures, not the package's stream implementation
+  and not the transport's fake-child corpus. No cut is constructed; no pre-fix red is
+  staged; each contract runs green on the final bytes.
+- **Mock shape:** the scripted transcripts only — fixture bytes reused through the
+  check's existing `readFixtureLines` (`fake_lifecycle.jsonl`: ready, negotiate
+  response id `"1"`, settled prompt_result id `"2"`, joined with `\n` and
+  newline-terminated), and the SX4 oversize line constructed inline as a deterministic
+  2097152-byte `ByteArray` of `a` (`97`) bytes with no newline. No child process,
+  executor, network, model, or clock.
+- **Relational assertions:** exact `BEq` equality on returned event lists (`eventsStr`),
+  `writeLog`/byte lists (`byteListStr`), event logs (`streamEventsStr`), and recorded-state
+  lists, rendered with the check's existing helpers. SX2's machine outcome is matched
+  constructor-level (`.ok (.ok finalState)`) and its event list compared with exact
+  equality against the decoded-fixture expectation. SX3 and SX4 pattern-match the typed
+  error constructors (`writeFailed`, `readFailed` versus `shutdownDeadlineExpired`) and
+  assert the selected detail properties — a nonempty `writeFailed` detail; the `exceeded
+  the read cap` marker with a nonempty remainder — plus the recorded-state equalities
+  (`writeLog` before/after, `events`, `closed`/`spawned`, unconsumed suffix size).
+  `resultStr` and `readResultStr` appear only in fallback diagnostics, never as equality
+  assertions. SX2's expected negotiate `Frame` is bound by decoding the fixture's second
+  line with `decodeFrame
+  defaultMaxFrameBytes`; SX3's expected `writeLog` binding is the exact encoded
+  `negotiate_protocol` frame line built from the production encoder (`encodeFrame
+  (.negotiate_protocol (some "1") { protocolVersion := 2 }) ++ "\n"`), asserted both
+  before and after the refused send; SX4 binds the cap marker substring `exceeded the
+  read cap` with a nonempty remainder, the non-`shutdownDeadlineExpired`
+  discrimination, the cap precondition `defaultMaxFrameBytes < 2097152` with transcript
+  size `2097152`, and the unconsumed suffix (`!eofReached && pending.size ==
+  oversizeTranscript.size`).
+- **Repository paths:** subject
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean` (committed at
+  `86bd7e5`); check source `tests/transport/TransportCheck.lean` (SX2–SX4 scenario
+  functions and report ids wired into the existing main; TX1–TX13 and SX1 untouched);
+  scenario record `tests/transport/transport-contract.md` (this section); runner
+  `tests/transport/run.sh` unchanged (SX2–SX4 run in the same `transport_check`
+  binary); fixture reused unchanged
+  `tests/transport/fixtures/fake_lifecycle.jsonl`.
+- **Focused commands (runs TX1–TX13 plus SX1–SX4 in one suite):** `nix develop
+  "path:$PWD" -c bash tests/transport/run.sh` from the worktree root; builds the
+  library, `transport_check`, and `fake_child`, runs TX1–TX13 and SX1–SX4, and exits
+  nonzero on any mismatch. The capability gate is `nix develop "path:$PWD" -c
+  tests/gate/run.sh` from the worktree root.
+
+### SX2 — full lifecycle over a scripted stream transcript
+
+- **Actor:** a check caller invoking `runStreamSession` (driving `driveSession`) from
+  `transport_check` over the public stream hooks.
+- **Boundary:** the session lifecycle machine `driveSession` over the public
+  `HookInterface` returned by `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported
+  through `OmpRpcTransport.LeanIn`) — a scripted in-memory stream, no process spawned;
+  the machine outcome resolved through its completion (`Except IO.Error (Except
+  SessionError SessionDriverState)`) is the observable.
+- **Given:** `fake_lifecycle.jsonl` three-line transcript (ready, negotiate response id
+  `"1"`, settled prompt_result id `"2"`) joined with `\n` and newline-terminated;
+  `sessionConfig 10000` (prompt message `"hello"`, `shutdownDeadlineMs := 10000`); the
+  expected negotiate `Frame` decoded from the fixture's second line with
+  `decodeFrame defaultMaxFrameBytes`.
+- **When:** `driveSession.run stream.hooks config completion`, driven synchronously
+  through `runMachineIO` (`runStreamSession`).
+- **Then:** `.ok (.ok finalState)` where `finalState.events` is exactly
+  `[.completed "1" "negotiate_protocol" <decoded negotiate response>,
+  .promptCompleted "2" (.result true .completed none), .settled]`,
+  `finalState.parseErrors == []`, and `finalState.engine.settled == true`.
+- **Why:** TX5-equivalent over the stream hooks — pins that the scripted stream
+  `HookInterface` carries the engine's full handshake, prompt, and settlement lifecycle
+  through `driveSession` without a child process.
+
+### SX3 — typed write failure on send after explicit close
+
+- **Actor:** a check caller driving `Session.handshake` then `Session.send`
+  step-by-step over the stream hooks returned by `makeStreamHooks`, invoking
+  `closeStdinFn` through the check's hook-invocation helper.
+- **Boundary:** the public stream `HookInterface` from `makeStreamHooks` driven through
+  the session machines `Session.handshake.run` and `Session.send.run`; the machine
+  outcome, `closeStdinFn`'s `Except IO.Error Unit` result, and the recorded `StreamHooks`
+  state (`writeLog`, `events`, `closed`, `spawned`) are the observables.
+- **Given:** the newline-terminated `fake_lifecycle.jsonl` three-line transcript; the
+  expected handshake write
+  `encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 }) ++ "\n"`
+  derived from the production encoder; prompt message `"hello"`.
+- **When / Then (in order):**
+  1. `Session.handshake.run stream.hooks` resolves `.ok handshakeState`;
+  2. explicit `closeStdinFn` → `.ok ()`;
+  3. recorded state immediately after close: `writeLog` is exactly `[negotiateWrite]`
+     — the handshake's negotiate write and nothing else;
+  4. `Session.send.run stream.hooks handshakeState (.prompt (promptParams "hello"))` →
+     `.error (.writeFailed detail)` with nonempty `detail`;
+  5. recorded state after the refused send: `writeLog` is still exactly
+     `[negotiateWrite]` (no prompt write accepted), `events ==
+     [StreamEvent.spawn, StreamEvent.closeStdin]`, and `closed && spawned`.
+- **Why:** TX11-equivalent over the stream hooks — pins that an explicit stdin close
+  turns a subsequent prompt send into the typed `writeFailed` carrying a nonempty
+  detail, records no accepted prompt write, and leaves the lifecycle log holding
+  exactly spawn then closeStdin.
+
+### SX4 — oversize stream line surfaces as typed readFailed
+
+- **Actor:** a check caller invoking `runStreamSession` (driving `driveSession`) from
+  `transport_check` over the public stream hooks.
+- **Boundary:** `driveSession` over `makeStreamHooks`'s `HookInterface` over an inline
+  oversize transcript; the machine outcome and the recorded `StreamState` are the
+  observables.
+- **Given:** inline transcript `ByteArray.mk (Array.replicate 2097152 (97 :
+  UInt8))` — 2097152 `a` bytes with no newline; cap precondition
+  `defaultMaxFrameBytes < oversizeTranscript.size && oversizeTranscript.size ==
+  2097152`; `sessionConfig 10000`.
+- **When:** `driveSession.run stream.hooks config completion`, driven synchronously
+  through `runMachineIO` (`runStreamSession`).
+- **Then:** `.ok (.error (.readFailed detail))` where `detail` carries the cap marker
+  `exceeded the read cap` with a nonempty remainder after the marker; the result is not
+  `.error .shutdownDeadlineExpired`; recorded state has `eofReached == false` and
+  `pending.size == 2097152` — the full oversize suffix stays unconsumed.
+- **Why:** TX12-equivalent over the stream hooks — pins that a stream line exceeding
+  the read cap surfaces through the session machine as typed `readFailed` with the cap
+  marker rather than `shutdownDeadlineExpired` or a recoverable parse error, and leaves
+  the suffix intact.
 
 ## Scoped spawn bracket subsumption
 

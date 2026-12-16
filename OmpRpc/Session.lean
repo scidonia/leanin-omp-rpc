@@ -81,14 +81,15 @@ opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 exactly-once correlation, and a cancelled `bash` submission completes once without
 disturbing the session.
 
-Over the injected `HookInterface` callbacks the machine driver spawns the child and
-walks the ready/negotiate handshake once (`Session.handshake`), submits caller commands
-non-blockingly (`Session.send`), and admits one incoming line per caller-driven
-`Session.pump` call. Every incoming line is decoded under the state's advertised frame
-limit and stepped through `Session.step`; engine replies are written immediately as one
-encoded JSONL line including its trailing newline, recoverable decode failures
-accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
-raised `SessionError`.
+Over the injected `HookInterface` callbacks the machine driver spawns a frame source
+and walks the ready/negotiate handshake once (`Session.handshake`), writes bytes for
+caller commands non-blockingly (`Session.send`), and admits one incoming line per
+caller-driven `Session.pump` call. Every incoming line is read through the hook's
+mandatory line cap, decoded under the state's advertised frame limit, and stepped
+through `Session.step`; engine replies are written immediately as one encoded JSONL line
+including its trailing newline, recoverable decode failures accumulate in
+`SessionDriverState.parseErrors`, and engine refusals surface typed as a raised
+`SessionError`.
 
 The wait combinators `Session.awaitEvent`, `Session.awaitCompletion`, and
 `Session.awaitPromptSettlement` select over the same queued event stream and pump
@@ -102,17 +103,17 @@ buffered settlement cannot satisfy it, and refuses a rejected target prompt type
 torn-down state with no queued match raises a typed refusal without another hook read,
 and end of stream ends a wait with a typed refusal rather than re-reading.
 
-`Session.attach` binds a rehydrated driver state to a freshly spawned child: it spawns
-the child, clears the rehydrated engine's `negotiated` flag so the child's `ready`
-frame re-runs the ready/negotiate handshake against the existing pending tables, then
-submits `open_session` for the requested session id and verifies the completion's
-decoded `OpenSessionResult.sessionId` matches it. Every other rehydrated field passes
-through unchanged, so in-flight commands and prompts resume by correlation without
-re-submission. A child that does not report the requested session id is refused typed
-as `SessionError.attachSessionUnknown`. A state already torn down is refused typed as
-`SessionError.submissionAfterTeardown` before any hook runs, including the spawn: the
-guard is attach's precondition on the rehydrated state, while the constructor is the
-submission path's own refusal.
+`Session.attach` binds a rehydrated driver state to a freshly spawned frame source: it
+spawns the frame source, clears the rehydrated engine's `negotiated` flag so the frame
+source's `ready` frame re-runs the ready/negotiate handshake against the existing
+pending tables, then submits `open_session` for the requested session id and verifies
+the completion's decoded `OpenSessionResult.sessionId` matches it. Every other
+rehydrated field passes through unchanged, so in-flight commands and prompts resume by
+correlation without re-submission. A frame source that does not report the requested
+session id is refused typed as `SessionError.attachSessionUnknown`. A state already
+torn down is refused typed as `SessionError.submissionAfterTeardown` before any hook
+runs, including the spawn: the guard is attach's precondition on the rehydrated state,
+while the constructor is the submission path's own refusal.
 
 `Session.snapshot` serializes the rehydratable fields of a `SessionDriverState` to JSON
 and `Session.restore` rebuilds the state from that JSON: the engine's frame limit, next
@@ -135,11 +136,11 @@ protocol's real shape, anchored by SS28-SS29).
 
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
-completed, with no hook call. After the final settle it closes stdin, drains the
-remaining lines to EOF under the caller's armed read budget, terminates the child
-exactly once (also after a fatal drain outcome), and marks the state torn down so every
-further submission is refused typed. The library ships no connector, no workflow, and no
-driving policy.
+completed, with no hook call. After the final settle it closes the write side, drains
+the remaining lines to EOF under the caller's armed read budget, tears down the frame
+source exactly once (also after a fatal drain outcome), and marks the state torn down
+so every further submission is refused typed. The library ships no connector, no
+workflow, and no driving policy.
 
 `SessionDriverState` is the driver's running state; `SessionState` (in `OmpRpc.Value`) is
 the protocol's `get_state` snapshot.
@@ -148,19 +149,58 @@ The driver layer compiles to `async def` machines over the injected hook interfa
 a typed raise channel whose raise type is `SessionError`.
 -/
 
-/-- One result of a hook read: a complete JSONL line's bytes without its trailing
-newline, end of stream, or an expired armed deadline. -/
+/-- One result of a hook read: one capped line's bytes without its trailing newline, end
+of stream, or an expired armed deadline. -/
 inductive SessionRead where
-  /-- One line's bytes, trailing newline excluded. -/
+  /-- One line's bytes with its trailing newline stripped: a terminating `\n` and at
+  most one `\r` immediately before it are removed, while a bare `\r` stays line
+  content. -/
   | line (bytes : ByteArray)
-  /-- The stream reached end of file. -/
+  /-- The stream reached end of file, with any nonempty remainder already delivered as
+  a final line. -/
   | eof
-  /-- An armed read's deadline expired before a line arrived. -/
+  /-- An armed read's deadline expired before a line arrived; the deadline wraps the
+  whole single read. -/
   | timedOut
   deriving BEq, Inhabited
 
 /-- The machine route's injected hook callbacks, each an IO-grounded CPS operation over a
-value continuation and an outer IO failure continuation. -/
+value continuation and an outer IO failure continuation. A `HookInterface`
+implementation supplies the transport shim contract — whatever carries the frames —
+through five operations:
+
+- `spawnFn` spawns a frame source (or binds an already-created one) and reports
+  `Except String Unit`; a refusal detail surfaces as `SessionError.spawnFailed`.
+- `writeFn` writes the given bytes verbatim to the frame sink, including a frame's
+  trailing newline, and reports `Except String Unit`; a refusal detail surfaces as
+  `SessionError.writeFailed`.
+- `readLineFn` reads one capped line under the optional armed budget and reports
+  `Except String SessionRead`; a read-failure detail surfaces as
+  `SessionError.readFailed`.
+- `closeStdinFn` closes the write side so no further bytes are written.
+- `terminateFn` tears down the frame source.
+
+Every implementation must satisfy the `readLineFn` contract:
+
+- Mandatory cap: every implementation reads under the mandatory cap `defaultMaxFrameBytes`,
+  the wire protocol's default maximum frame size; a line that reaches the cap without a
+  newline is refused as a typed read failure and never retried.
+- Suffix retention: the implementation owns suffix retention across reads, so bytes
+  delivered past a line terminator belong to the next read without a separate line
+  buffer or pending list.
+- Trailing newline: the returned line's bytes exclude its trailing newline; a `\r\n`
+  terminator has both bytes stripped while a bare `\r` is preserved as line content.
+- End of stream (lenient policy): at end of stream a nonempty remainder is delivered as
+  one final line, byte-for-byte, and subsequent reads report `eof`; an empty remainder
+  reports `eof` directly.
+- Armed budget: an armed read's budget wraps the whole single read — not each refill —
+  in one deadline, and expiry before a line arrives yields `SessionRead.timedOut`; an
+  unarmed read has no deadline.
+- Typed failures: a read failure is the `Except` error's detail string, never a
+  `SessionRead` value.
+
+The callbacks are called sequentially by the driver; no concurrent per-direction
+operation is required or observable. -/
 structure HookInterface where
   spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
   writeFn :
@@ -253,7 +293,7 @@ inductive SessionError where
   | submissionAfterTeardown
   /-- A teardown attempt arrived after teardown already completed. -/
   | teardownAfterTeardown
-  /-- The spawn hook failed to start the child. -/
+  /-- The spawn hook failed to spawn the frame source. -/
   | spawnFailed (detail : String)
   /-- The write hook failed to write a frame. -/
   | writeFailed (detail : String)
@@ -263,7 +303,7 @@ inductive SessionError where
   | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
-  /-- The freshly spawned child's `open_session` completion did not report the
+  /-- The freshly spawned frame source's `open_session` completion did not report the
   requested session id: the bind failed, was refused, or decoded to a different
   session id. -/
   | attachSessionUnknown (sessionId : String)
@@ -1165,9 +1205,9 @@ async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
                 let state := stepped.state
                 recurse
 
-/-- Start the child and walk the ready/negotiate handshake once over the injected
-hooks. A spawn failure raises `SessionError.spawnFailed` without running any other
-hook; hook failures raise `writeFailed`/`readFailed`; engine refusals raise
+/-- Spawn the frame source and walk the ready/negotiate handshake once over the
+injected hooks. A spawn failure raises `SessionError.spawnFailed` without running any
+other hook; hook failures raise `writeFailed`/`readFailed`; engine refusals raise
 `engineFailed`. Recoverable decode failures accumulate in `parseErrors` while the
 handshake continues. -/
 async def handshake (ops : HookInterface) : SessionDriverState raises SessionError := do
@@ -1376,20 +1416,20 @@ async def drainToEof (ops : HookInterface) (budget : Nat)
               let state := stepped.state
               recurse
 
-/-- Tear down the child once the final settlement stretch has closed.
+/-- Tear down the frame source once the final settlement stretch has closed.
 
 Precondition-guarded: a state already torn down raises
 `SessionError.teardownAfterTeardown`, and a state with an open settlement stretch
 raises `SessionError.teardownWithOpenStretch`; both refusals run no hook and return no
 next state, leaving the caller's state unchanged.
 
-On the normal path, close stdin, drain the remaining lines to EOF with each read armed
-with `budget` (decoded under the advertised frame limit, stepped through
+On the normal path, close the write side, drain the remaining lines to EOF with each
+read armed with `budget` (decoded under the advertised frame limit, stepped through
 `Session.step`, engine replies written immediately, recoverable decode failures
-accumulated, in-flight submissions completed as their lines arrive), then terminate the
-child exactly once and mark the returned state torn down so further submission is
-refused typed. A fatal drain outcome raises typed and still terminates the child
-exactly once; `tornDown` is set only on the success path. -/
+accumulated, in-flight submissions completed as their lines arrive), then tear down the
+frame source exactly once and mark the returned state torn down so further submission
+is refused typed. A fatal drain outcome raises typed and still tears down the frame
+source exactly once; `tornDown` is set only on the success path. -/
 async def teardown (ops : HookInterface) (budget : Nat)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   if state.tornDown then
@@ -1430,10 +1470,10 @@ private def bindVerified (bindId sessionId : String) (events : List SessionEvent
           | none => false
     | _ => false
 
-/-- Read unarmed lines one at a time until the freshly spawned child's `ready` frame
-renegotiates the protocol on the rehydrated state, decoding, stepping, and writing
-engine replies like intake. Recoverable decode failures accumulate in `parseErrors`;
-read failures, EOF, and engine refusals raise typed. -/
+/-- Read unarmed lines one at a time until the freshly spawned frame source's `ready`
+frame renegotiates the protocol on the rehydrated state, decoding, stepping, and
+writing engine replies like intake. Recoverable decode failures accumulate in
+`parseErrors`; read failures, EOF, and engine refusals raise typed. -/
 async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if state.engine.negotiated then
@@ -1490,16 +1530,18 @@ async def attachBindLoop (ops : HookInterface) (bindId : String)
                 let state := stepped.state
                 recurse
 
-/-- Attach a rehydrated driver state to a freshly spawned child bound to `sessionId`.
+/-- Attach a rehydrated driver state to a freshly spawned frame source bound to
+`sessionId`.
 
 A state already torn down raises `SessionError.submissionAfterTeardown` before any
 hook runs, including the spawn: the guard is attach's precondition on the rehydrated
 state, while the constructor is the submission path's own refusal.
 
-Otherwise the child is spawned first; a spawn failure raises `SessionError.spawnFailed`
-without running any other hook. The rehydrated state's engine copy has its `negotiated` flag
-cleared so the child's `ready` frame re-runs the ready/negotiate handshake against the
-existing pending tables, while every other rehydrated field (`submissions`,
+Otherwise the frame source is spawned first; a spawn failure raises
+`SessionError.spawnFailed` without running any other hook. The rehydrated state's
+engine copy has its `negotiated` flag cleared so the frame source's `ready` frame
+re-runs the ready/negotiate handshake against the existing pending tables, while every
+other rehydrated field (`submissions`,
 `pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
 `messageAssembly`, `nextId`, `settled`, `tornDown`) passes through untouched. The
 machine reads unarmed lines and writes each engine reply immediately until the engine
