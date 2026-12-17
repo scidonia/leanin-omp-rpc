@@ -6,6 +6,7 @@ lake build transport_check
 lake build fake_child
 lake build fake_wrapper
 lake build transport_trace
+lake build transport_race_trace
 (cd ../../.lake/packages/leanin && lake build tracePair)
 fake_child="$PWD/.lake/build/bin/fake_child"
 fake_wrapper="$PWD/.lake/build/bin/fake_wrapper"
@@ -84,6 +85,10 @@ run_pair_check "finalizer shape compiled record" records/finalizer-shape.trace \
 run_pair_check "finalizer shape cps record" records/finalizer-shape.trace \
 	"trace-pair|verdict=match|scenario=p31-finalizer-shape|base=$base" \
 	../../.lake/packages/leanin/.lake/build/bin/tracePair shape --shape finalizer --side cps
+base="18772ee9a189f7ac2947d955759571a2beda7852"
+run_pair_check "openChild race base record" records/openchild-race-base-cps.trace \
+	"trace-pair|verdict=match|scenario=p32-openchild-race-base-cps|base=$base" \
+	.lake/build/bin/transport_race_trace .lake/build/bin/fake_child
 
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the
