@@ -39,7 +39,7 @@ private def ioAct {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
 /-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
-outer channel. Own mirror of the private helper in `OmpRpcTransport.LeanIn.Child`. -/
+outer channel. Own mirror — the transport's helper is private, so the demo keeps its own. -/
 private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩

@@ -19,8 +19,12 @@ the stream hooks with the hand-written fixture transcripts (and an inline oversi
 transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
-executable, fake child, and fake wrapper, resolves `omp`, and exits nonzero on any
-mismatch or named setup failure; when `omp` is absent from `PATH` it prints
+executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, the
+seven-scenario `transport_race_trace` driver, and leanin's `tracePair` harness, runs the
+affirmative-controlled CPS-finalizer census and the committed-record `tracePair` pairings
+(see "runSession compiled-finalizer record" and "openChild delivery-versus-bracket race
+record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+`omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
@@ -336,8 +340,11 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 `runSession` in `OmpRpcTransport.LeanIn.Child` is rewritten on the renamed driver's
 primitives: `Session.handshake` → `Session.send` of `SessionRequest.prompt` →
-`Session.pump` to prompt settlement → `Session.teardown`, with the existing
-`Async.finally` terminate finalizer preserved. The re-expressed TX5, TX7, and TX11
+`Session.pump` to prompt settlement → `Session.teardown`. The P15 rewrite preserved
+the then-current CPS terminate finalizer; the compiled-finalizer flip replaced that
+wrapper with a `finally do` finalizer inside `runSession`'s compiled session program
+without changing behavior (see "runSession compiled-finalizer record" below). The
+re-expressed TX5, TX7, and TX11
 observables are the driver-shaped boundary
 `Except SessionError SessionDriverState`, absent at the pre-rewrite revision
 `4afd1e0ca860a1fc490210cea9590a05bf575f1b` under any name: the search for
@@ -528,7 +535,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   deterministically refuse the release inside `runSession` and surface as a thrown
   exception instead of the typed result; the driver catches `IO` exceptions and records
   any as a failing assertion.
-- **Why:** pins the `SessionError.writeFailed` mapping at the `runSession` level together with the reap performed by `runSession`'s `Async.finally` terminate finalizer on every exit path of the session program, including the driver's typed-error path; the outer error-channel reap branch is fenced — not deterministically injectable through the public surface — and pinned by the documented module contract with review verification.
+- **Why:** pins the `SessionError.writeFailed` mapping at the `runSession` level together with the reap performed by `runSession`'s compiled `finally do` terminate finalizer on every exit path of the session program, including the driver's typed-error path; the outer error-channel reap branch is fenced — not deterministically injectable through the public surface — and pinned by the documented module contract with review verification.
 - **Reachability: `new surface`.** Base observation at `71e0760a`:
   The absent boundary is the deterministic drive route to a mid-session write failure through the public `runSession` surface — the typed-error reap behavior the scenario observes existed at base via `failAfterSpawn` and is simultaneously guarded by this scenario; what the base lacked was any deterministic way to reach that behavior through the public surface, as the fence leg records.
   1. the transport area's own fence at that revision states no deterministic mid-session write
@@ -1198,13 +1205,14 @@ The child lifecycle is owned by leanin's scoped spawn bracket
   bracket settlement with its detail mapping (`processSpawnErrorDetail`), including
   releasing the parked losing delivery branch; the finish signal that lets the bracket
   body complete and the await of the bracket's settlement before `terminate` returns;
-  teardown-failure surfacing on the outer channel (propagated through `runSession`'s
-  epilogue ahead of the original `IO.Error`); and the `Option Conn` invariant and
+  teardown-failure surfacing on the outer channel (propagated through the session
+  program's `finally do` finalizer ahead of the original `IO.Error`); and the
+  `Option Conn` invariant and
   handling — no fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and
   stderr ends are always `some` managed pipes, and a `none` inherited-descriptor end is
   refused by `write` and `readLine` with a typed detail and ignored by `closeStdin`.
 
-Bracket-task lifetime. The bracket runs as a detached spawned computation: LeanIn's Async.spawn gives it an independent cancellation token, and cancelling a parent never stops a spawned child — the detached carrier is inherent to the pinned hook surface, which interleaves the bracket across two separate hook calls (spawn, terminate). runSession guards the session program with Async.finally whose finalizer is terminate: on every exit path of the session program — normal completion, typed error, outer IO.Error, and task cancellation, whose settlement protocol runs the finalizer before the cancelled task's cell settles — the finish semaphore is released and the bracket settlement awaited, so LeanIn's bracket performs the kill-and-await; the finalizer only signals it and repeats idempotently on the paths that already terminated. The remaining shapes outside the guarantee are the ones LeanIn itself documents as outside it for a directly-run bracket too: Runtime.Scope.cancelNow and a VM abort dispatch no finalizer anywhere, and a raw IO-lift step-throw in the session program is outside the EAsync discipline — there the executor's loop-release guard refusing release while a live owned child remains is the loud backstop. Direct hook drivers keep the documented caller obligation: terminate runs after every post-spawn exit.
+Bracket-task lifetime. The bracket runs as a detached spawned computation: LeanIn's Async.spawn gives it an independent cancellation token, and cancelling a parent never stops a spawned child — the detached carrier is inherent to the pinned hook surface, which interleaves the bracket across two separate hook calls (spawn, terminate). runSession declares terminate as the top-level `finally do` finalizer of its compiled async session program, whose counted-cleanup entry runs the finalizer on every exit path — normal completion, typed error, outer IO.Error, and task cancellation — before the completion settles: the finish semaphore is released and the bracket settlement awaited, so LeanIn's bracket performs the kill-and-await; the finalizer only signals it and repeats idempotently on the paths that already terminated. Cancellation's finalizer-before-settlement ordering rests on the upstream compiled-finalizer contract (the trace scenarios pin the deterministic exit paths); no cancellation trace is recorded here. The remaining shapes outside the guarantee are the ones LeanIn itself documents as outside it for a directly-run bracket too: Runtime.Scope.cancelNow and a VM abort dispatch no finalizer anywhere, and a raw IO-lift step-throw in the session program is outside the EAsync discipline — there the executor's loop-release guard refusing release while a live owned child remains is the loud backstop. Direct hook drivers keep the documented caller obligation: terminate runs after every post-spawn exit.
 
 ## Read-path contract against leanin's recvUntil semantics (RU1–RU6)
 
@@ -1260,3 +1268,91 @@ Scope fence: the retired hand-rolled path refused an empty stdout chunk before e
 stream with the detail `stdout read returned an empty chunk before end of stream`; that
 route no longer exists — the buffered reader owns chunk reads and treats its carrier's
 end of stream as `.eof` — and no TX pins the removed route.
+
+## runSession compiled-finalizer record
+
+The session program in `OmpRpcTransport.LeanIn.Child` is a compiled `async def` machine
+whose first top-level item is the single `finally do` terminate finalizer. The finalizer
+awaits `terminate` through `hookEAsync` and throws on an `IO.Error` reap failure, so a
+teardown failure wins over the body result and is rethrown at the `IO` boundary; a
+successful termination preserves the body result. The earlier CPS finalizer wrapper has
+been deleted, while `makeHooks` callbacks and `terminateChild` remain CPS; `openChild`'s
+delivery-versus-bracket race is a compiled `async def` machine using the first-wins
+`RawCell` wrapper pair (see "openChild delivery-versus-bracket race record" below).
+
+The pre-flip CPS `runSession` trace record
+`tests/transport/records/run-session-cps.trace` was captured against base revision
+`3fd25fa4c1cc2dfd5125f35ad6132bd0b4a90fb6` before the flip and replays byte-exact against
+the compiled machine form through `tests/transport/run.sh` using leanin's `tracePair`
+harness: the declared arm columns are equal (per-scenario `arms=1`, `total` `arms=6`),
+the record pairs with zero `trace-diverge` lines, exit 0, and empty stderr. The six
+deterministic scenarios cover normal lifecycle settlement, typed write failure, typed
+read-cap failure, shutdown deadline expiry, spawn render refusal, and spawn failure with
+clean loop release.
+
+`tests/transport/records/finalizer-shape.trace` pairs leanin's
+`tracePair shape --shape finalizer` compiled and CPS sides byte-exact with `arms=4`.
+The `tests/transport/run.sh` census carries a same-detector affirmative control: it
+scans `packages/transport-leanin` and `tests/transport` (excluding `.lake`, `records/`,
+and the runner itself, which carries the affirmative-control literal), reports zero
+remaining references to the deleted CPS finalizer wrapper, and finds the compiled
+`finally do` in `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`.
+
+The public `runSession` signature, typed `SessionError` outcomes, and termination
+surfacing (a finalizer `IO.Error` failure wins over the body result and is rethrown at
+the `IO` boundary) are unchanged. The outer error-channel reap-failure branch remains
+fenced: it is not deterministically injectable through the public surface and is pinned
+by the module contract in `OmpRpcTransport.LeanIn.Child` together with review
+verification. Task-cancellation finalizer ordering rests on the upstream
+compiled-finalizer contract and is not pinned by a cancellation trace here.
+
+Focused command: `nix develop "path:$PWD" -c tests/transport/run.sh` from the worktree
+root.
+
+## openChild delivery-versus-bracket race record
+
+`openChild` in `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean` races child
+delivery against bracket settlement as a compiled `async def` machine using leanin's
+first-wins `RawCell` wrapper idiom: the `waitDelivery` and `waitBracket` wrapper machines
+each await one side (`Semaphore.acquire delivery` and `LeanIn.Task.Async.await
+bracketTask`) and funnel its result into one common `DeliveryRace` type (`.delivered` or
+`.settled`), racing one shared `LeanIn.Runtime.RawCell` created with an ascribed
+`RawCell.new` binding and joined with an ascribed `RawCell.await` binding. The launch
+detail mapping (`processSpawnErrorDetail` for `.spawnFailed`/`.refused`, `"child spawn
+bracket settled before delivery"`, and `s!"child spawn bracket failed before delivery:
+{ioErr}"`), the single delivery release on bracket settle so the parked delivery branch
+completes, and the ESRCH-tolerant settlement owned by `withSpawn` and
+`terminateChild`/`runSession` are unchanged.
+
+The pre-flip CPS trace record `tests/transport/records/openchild-race-base-cps.trace` was
+captured against base revision `18772ee9a189f7ac2947d955759571a2beda7852` before
+`openChild` changed and replays byte-exact against the machine form through
+`tests/transport/run.sh` using leanin's `tracePair pair` harness with `LD_LIBRARY_PATH`
+scoped to the leanin build library: the verdict is
+`trace-pair|verdict=match|scenario=p32-openchild-race-base-cps|base=18772ee9a189f7ac2947d955759571a2beda7852`,
+exit 0, zero `trace-diverge` lines, all declared arm columns equal, and empty stderr. The
+same record paired against the base CPS driver as the self-control reports the same match.
+The seven deterministic scenarios in the record cover `delivery-lifecycle`,
+`delivery-drain-eof`, `spawn-failure`, `custom-spawn-failure`, `render-refusal`,
+`empty-argv`, and `terminate-before-spawn` over the built `fake_child` and its
+hand-written fixtures; the record header carries `exit=0` and `bytes-err=0`, uses relative
+arguments only, and carries no machine paths, pids, timings, or raw operating-system error
+text.
+
+Decision: the race is shipped in the compiled machine form. The machine form elaborates
+under the current `async def` grammar and classifier; the base CPS record replays
+byte-exact against it; and the focused transport suite (`nix develop "path:$PWD" -c
+tests/transport/run.sh`, exit 0) and the full gate (`nix develop "path:$PWD" -c
+tests/gate/run.sh`, exit 0 on the machine-form tree) are green with no semantic difference
+from the CPS race observed. `TransportCheck.lean` is unchanged; TX6, TX14–TX17, and the
+spawn-failure mappings remain green, and the base-record pair check in
+`tests/transport/run.sh` pins the machine form against the base CPS record.
+
+Two race branches are fenced — not deterministically injectable through the public
+surface — and pinned by the module contract together with review verification: the
+`.ok (.ok ())` "child spawn bracket settled before delivery" branch requires `terminate`
+to release the finish semaphore before the delivery branch observes the permit
+concurrently with bracket resolution, and the outer `.error ioErr` bracket-failure branch
+likewise cannot be forced through the public boundary. Both mappings and the
+release-on-settle behavior are preserved and source-inspected in the machine form; no cut
+is constructed.

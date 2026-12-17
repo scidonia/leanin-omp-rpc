@@ -166,6 +166,30 @@ pay, the demos moved onto the adopted self-stdio contract, the P17 visibility
 workaround deleted. What P29 owns comes from the spike; what it does not own is
 asked for first.
 
+The 0.3.2 line flips the keep-list that leanin 0.21.0 unblocked. P30 is the pin
+bump — verified compatibility first: every surface this repository consumes exists
+unchanged at 0.21.0 (`SelfStdio` untouched; `Process.withSpawn` behavior-identical,
+its `reap` now the compiled `reapMachine` dispatched through `Async.finallyWith`;
+`timerRaw`/`selectRaw` relocated to `Runtime/VM.lean` but present; the loop-release
+guard unchanged), the additions are additive and out of our path (native
+lane-handoff cores, pinned-connection fixes, the benchmark map), and the one item
+that matters is leanin#205's compiled `finally`: a top-level `finally do` item in an
+`async def` compiles to a kept machine family with the precedence our reaping rule
+requires — finalizer failure wins over both the body value and a body typed failure.
+P31 is the flip this unblocks: `runSession` becomes machine form declaring
+`finally do terminate`, the CPS `Async.«finally»` shell is deleted, and the evidence
+is leanin's trace-pairing harness — a record of the current CPS form replayed
+byte-exact against the machine form, whose harness grew finalizer-shape pairing
+alongside the flip. The repository issue tracking this flip (sc-omp-rpc-lean#4,
+linking leanin#205) is updated at P31's landing. P32 attempts the second flip:
+`openChild`'s delivery-versus-bracket race rewritten as a machine with the
+documented first-wins `RawCell` idiom; the planner decides keep-versus-flip on the
+tracePair evidence rather than assuming — the launch-failure and ESRCH detail
+mappings are subtle, and the keep decision is respectable if the CPS form pairs
+cleaner. What remains after both is the `makeHooks` seam itself: hooks are CPS
+`EAsync` values by interface contract, so that flip is a typing decision, recorded
+as the 0.3.3 candidate rather than smuggled into this line.
+
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
 list sets the order. The first free pair is P2 and P3 — the spawn-options model reaches
@@ -1212,6 +1236,86 @@ no further than the values it builds arguments from.
         "the full gate green and both demo live runs green on the cutover tree"
       ],
       "commit": "refactor: compile transport and demos to machine form"
+    },
+    {
+      "id": "P30",
+      "title": "leanin 0.21.0 pin bump",
+      "outcome": "Every leanin package checkout in the repository materializes v0.21.0, verified by git HEAD against the tag rather than manifest declaration, with the full gate including the live handshake and the 100-cycle teardown stress green and both demo live runs green on the bumped pin.",
+      "dependsOn": [
+        "P29"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "demo/lake-manifest.json",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "tests/transport/lake-manifest.json",
+        "tests/transport/lakefile.lean",
+        "tests/message/lake-manifest.json",
+        "tests/message/lakefile.lean",
+        "tests/session/lake-manifest.json",
+        "tests/session/lakefile.lean",
+        "tests/engine/lake-manifest.json",
+        "tests/engine/lakefile.lean",
+        "tests/chunk/lake-manifest.json",
+        "tests/chunk/lakefile.lean",
+        "tests/wire/lake-manifest.json",
+        "tests/wire/lakefile.lean",
+        "tests/spawn/lake-manifest.json",
+        "tests/spawn/lakefile.lean"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p30-leanin021",
+      "evidence": [
+        "every package checkout's materialized .lake/packages/leanin HEAD equals the v0.21.0 tag commit, verified by git",
+        "the full gate green including the live TX9 handshake and the 100-cycle TX10 stress on the bumped pin",
+        "both demo live runs green on the bumped pin"
+      ],
+      "commit": "build: bump leanin to v0.21.0"
+    },
+    {
+      "id": "P31",
+      "title": "Compiled-finalizer flip for runSession",
+      "outcome": "runSession is a machine-form async def declaring a top-level `finally do` terminate, the CPS Async.«finally» shell is deleted, the transport suite and full gate stay green, and the flip is pinned by a tracePair record of the pre-flip CPS form replayed byte-exact against the machine form with finalizer-shape pairing.",
+      "dependsOn": [
+        "P30"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "tests/transport"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p31-finally-flip",
+      "evidence": [
+        "tracePair: a record of the pre-flip CPS runSession form replays byte-exact against the machine form, arms equal, zero divergence, finalizer-shape pairing included",
+        "tests/transport/run.sh green with the CPS shell deleted and no Async.«finally» reference remaining",
+        "sc-omp-rpc-lean#4 updated at landing citing leanin#205 as landed, with the keep-list re-census recorded"
+      ],
+      "commit": "refactor: declare runSession termination as a compiled finally"
+    },
+    {
+      "id": "P32",
+      "title": "openChild race as a machine",
+      "outcome": "openChild's delivery-versus-bracket race is rewritten as a machine with the documented first-wins RawCell idiom, or the CPS form is kept with a recorded tracePair-based reason — decided by the planner on the evidence, with the transport suite and full gate green either way.",
+      "dependsOn": [
+        "P31"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "tests/transport"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p32-openchild-race",
+      "evidence": [
+        "the planner's keep-versus-flip decision recorded with the tracePair pairing evidence both ways",
+        "tests/transport/run.sh green: launch-failure detail mapping and ESRCH-tolerant settlement pinned unchanged either way",
+        "the full gate green on the decided form"
+      ],
+      "commit": "refactor: race child delivery as a machine entry"
     },
     {
       "id": "P9",
