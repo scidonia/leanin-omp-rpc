@@ -21,7 +21,7 @@ The demo is not a gate member because running it drives a live model. It lives o
 -/
 
 /-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
-outer channel. Own mirror of the private helper in `OmpRpcTransport.LeanIn.Child`. -/
+outer channel. Own mirror — the transport's helper is private, so the demo keeps its own. -/
 private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
@@ -142,8 +142,8 @@ private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseI
 /-- Build the hooks over default spawn options (program `omp`, new session, default model),
 run the drive machine under a carrier loop on a single-worker executor, and exit 0 on
 success or nonzero with a diagnostic on any typed failure or outer `IO.Error`. The child
-is reaped on every program exit through an `Async.finally` finalizer — the same shape as
-the transport's own `runSession` runner. -/
+is reaped on every program exit through an `Async.finally` finalizer — the transport's own
+`runSession` declares the same termination as a compiled `finally do` finalizer instead. -/
 def main (args : List String) : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
