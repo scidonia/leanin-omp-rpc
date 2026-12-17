@@ -487,6 +487,44 @@ no further than the values it builds arguments from.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#steering",
+      "reason": "P27 deviations: Runtime.withTimeout moved to Runtime.Time.withTimeout at 0.20.0 (transport compile fix, Child.lean:306), and the six inherited tests/* manifests materialized v0.18.0 (Lake does not auto-rewrite) — pin surface is 14 files",
+      "changes": [
+        {
+          "item": "P27",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "tests/session/lakefile.lean",
+            "tests/session/lake-manifest.json",
+            "demo/lake-manifest.json"
+          ],
+          "to": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+            "tests/session/lakefile.lean",
+            "tests/session/lake-manifest.json",
+            "demo/lake-manifest.json",
+            "tests/chunk/lake-manifest.json",
+            "tests/engine/lake-manifest.json",
+            "tests/message/lake-manifest.json",
+            "tests/spawn/lake-manifest.json",
+            "tests/wire/lake-manifest.json",
+            "tests/transport/lake-manifest.json"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1087,9 +1125,16 @@ no further than the values it builds arguments from.
         "lake-manifest.json",
         "packages/transport-leanin/lakefile.lean",
         "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
         "tests/session/lakefile.lean",
         "tests/session/lake-manifest.json",
-        "demo/lake-manifest.json"
+        "demo/lake-manifest.json",
+        "tests/chunk/lake-manifest.json",
+        "tests/engine/lake-manifest.json",
+        "tests/message/lake-manifest.json",
+        "tests/spawn/lake-manifest.json",
+        "tests/wire/lake-manifest.json",
+        "tests/transport/lake-manifest.json"
       ],
       "profile": "Focused",
       "workflow": "build-first",
