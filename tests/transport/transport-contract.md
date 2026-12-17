@@ -221,7 +221,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   not deterministically forcible through the real pipe adapter — TX5's line-triggered
   child transitively proves whole-frame delivery (a truncated write deadlocks the
   exchange and fails the scenario); the zero-accept and over-report refusal branches of
-  the write loop are unpinned, and making the stream injectable would be a separate
+  the `writeAll` machine are unpinned, and making the stream injectable would be a separate
   scope decision. The `SessionError.writeFailed` mapping through the driver's
   hook-driven primitives is pinned at the `runSession` level by TX11, which drives a
   deterministic mid-session write failure through the public surface; TX8 keeps pinning
