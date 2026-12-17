@@ -33,7 +33,7 @@ pure session engine), and `OmpRpc.Session` (the async long-lived session driver,
 predicate-await combinators — `awaitEvent`, `awaitCompletion`, `awaitPromptSettlement` —
 over its event queue). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
-pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.18.0`.
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.20.0`.
 
 ## Build
 
