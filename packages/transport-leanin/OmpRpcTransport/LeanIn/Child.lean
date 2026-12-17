@@ -303,7 +303,7 @@ private def withTimeoutExcept {α : Type} (clock : LeanIn.Runtime.Clock) (ms : N
     (a : LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync IO.Error (Option α) :=
   ⟨fun k ctx =>
-    (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat ms) a).step
+    (LeanIn.Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat ms) a).step
       (fun r ctx' =>
         match r with
         | some (.ok v) => k (.ok (some v)) ctx'
