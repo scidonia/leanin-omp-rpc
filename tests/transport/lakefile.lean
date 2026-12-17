@@ -32,3 +32,6 @@ lean_exe fake_wrapper where
 
 lean_exe transport_trace where
   root := `TraceDriver
+
+lean_exe transport_race_trace where
+  root := `RaceTraceDriver
