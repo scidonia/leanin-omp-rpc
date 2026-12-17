@@ -19,8 +19,11 @@ the stream hooks with the hand-written fixture transcripts (and an inline oversi
 transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
-executable, fake child, and fake wrapper, resolves `omp`, and exits nonzero on any
-mismatch or named setup failure; when `omp` is absent from `PATH` it prints
+executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, and
+leanin's `tracePair` harness, runs the affirmative-controlled CPS-finalizer census and
+the committed-record `tracePair` pairings (see "runSession compiled-finalizer record"
+below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+`omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
@@ -1201,8 +1204,9 @@ The child lifecycle is owned by leanin's scoped spawn bracket
   bracket settlement with its detail mapping (`processSpawnErrorDetail`), including
   releasing the parked losing delivery branch; the finish signal that lets the bracket
   body complete and the await of the bracket's settlement before `terminate` returns;
-  teardown-failure surfacing on the outer channel (propagated through `runSession`'s
-  epilogue ahead of the original `IO.Error`); and the `Option Conn` invariant and
+  teardown-failure surfacing on the outer channel (propagated through the session
+  program's `finally do` finalizer ahead of the original `IO.Error`); and the
+  `Option Conn` invariant and
   handling — no fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and
   stderr ends are always `some` managed pipes, and a `none` inherited-descriptor end is
   refused by `write` and `readLine` with a typed detail and ignored by `closeStdin`.
@@ -1287,9 +1291,10 @@ clean loop release.
 `tests/transport/records/finalizer-shape.trace` pairs leanin's
 `tracePair shape --shape finalizer` compiled and CPS sides byte-exact with `arms=4`.
 The `tests/transport/run.sh` census carries a same-detector affirmative control: it
-reports zero remaining references to the deleted CPS finalizer wrapper across
-`packages/transport-leanin` and `tests/transport` and finds the compiled `finally do` in
-`packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`.
+scans `packages/transport-leanin` and `tests/transport` (excluding `.lake`, `records/`,
+and the runner itself, which carries the affirmative-control literal), reports zero
+remaining references to the deleted CPS finalizer wrapper, and finds the compiled
+`finally do` in `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`.
 
 The public `runSession` signature, typed `SessionError` outcomes, and termination
 surfacing (a finalizer `IO.Error` failure wins over the body result and is rethrown at
