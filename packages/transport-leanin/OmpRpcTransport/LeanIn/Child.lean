@@ -84,10 +84,13 @@ hands over the process and delivering one `\n`-delimited line per `BufReader.rea
 under the mandatory cap `readLineCap` (1 MiB, mirroring the wire protocol's default maximum
 frame size, `defaultMaxFrameBytes`); the reader owns suffix retention, so no separate line
 buffer or pending list is kept. A line that reaches the cap without a newline is refused as a
-typed read failure rather than retried. The write path is a partial-accept advance-and-retry
-loop over `ConnectedStream.write` on the child's stdin (the `writeAll` pattern). Neither path
-couples to the other's buffering. The write hook hands one full encoded frame's bytes,
-including its trailing newline, to the stream verbatim.
+typed read failure rather than retried. The write path is a compiled `writeAll` state machine
+over `ConnectedStream.write` on the child's stdin: it completes when the remaining buffer is
+empty, and each step writes the unconsumed suffix, advances by the accepted count, decrements
+its fuel bound, and re-enters; a zero accept, an over-reported accept, exhausted fuel, or a
+write error becomes the hook's detail string. Neither path couples to the other's buffering.
+The write hook hands one full encoded frame's bytes, including its trailing newline, to the
+stream verbatim.
 
 ## Armed drain reads
 
@@ -96,11 +99,13 @@ An unarmed `readLine none` runs one `BufReader.readLine` call over stdout under
 cap without a newline is a read-failure detail, and at end of stream a nonempty remainder is
 delivered as one final line with `eofReached` recorded, before the next read reports `eof`
 (the lenient policy). An armed `readLine (some budget)` wraps the **whole** single read — the
-`BufReader.readLine` call under `readLineCap` — in one `LeanIn.Runtime.withTimeout` on the
-live clock with that budget, so the deadline covers the entire read rather than restarting
-per refill. The race outcomes map as `none` → `SessionRead.timedOut`, and a completed result
-→ that result (`line`, `eof`, or a read failure detail). An error during the read is returned
-as the detail string carried by `SessionError.readFailed`. `Session.teardown` is the only
+`readLineOnce` machine's `BufReader.readLine` call under `readLineCap` — in one
+`LeanIn.Runtime.timeoutRaw` race on the live clock with that budget, so the deadline covers
+the entire read rather than restarting per refill. The race outcomes map as `none` →
+`SessionRead.timedOut`, a completed result → that result (`line`, `eof`, or a read failure
+detail), and a machine raise propagates on the hook's `IO.Error` failure channel (unchanged
+from base), while a read failure during the read is the detail string carried by
+`SessionError.readFailed`. `Session.teardown` is the only
 caller that arms its drain reads, using `SessionRunConfig.shutdownDeadlineMs`; a `timedOut`
 there surfaces as `SessionError.shutdownDeadlineExpired`.
 
@@ -249,66 +254,94 @@ private def openChild (plan : SpawnPlan) (state : IO.Ref ChildState) :
 /-- Write the whole buffer to `conn` through the connected-stream adapter, advancing by the
 count each completed write accepted. A zero accept, an over-reported accept, exhausting the
 fuel bound, or a terminal write error becomes the hook's detail string. -/
-private partial def writeAll (stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn)
-    (conn : LeanIn.Runtime.Conn) (bytes : ByteArray) (off : Nat) :
-    Nat → LeanIn.Task.EAsync IO.Error (Except String Unit)
-  | 0 =>
-      pure (.error
-        s!"write did not complete after {off} of {bytes.size} bytes")
-  | fuel + 1 =>
-      if off >= bytes.size then
-        pure (.ok ())
-      else do
-        let chunk := bytes.extract off bytes.size
-        let accepted ← captureError (stream.write conn chunk)
-        match accepted with
-        | .error ioErr => pure (.error s!"write failed at offset {off}: {ioErr}")
-        | .ok accepted =>
-            if accepted == 0 then
-              pure (.error s!"write accepted zero bytes at offset {off}")
-            else if accepted > bytes.size - off then
-              pure (.error
-                s!"write reported {accepted} accepted bytes for remaining {bytes.size - off}")
+private async def writeAll
+    (stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn)
+    (conn : LeanIn.Runtime.Conn) (bytes : ByteArray)
+    (off : Nat) (fuel : Nat) (push : LeanIn.Task.Item → BaseIO Unit) :
+    Except String Unit := do
+  if fuel == 0 then
+    return .error s!"write did not complete after {off} of {bytes.size} bytes"
+  else
+    if off >= bytes.size then
+      return .ok ()
+    else
+      let chunk := bytes.extract off bytes.size
+      let outcome : Except IO.Error Nat :=
+        await (LeanIn.Async.awaitOp push (stream.write conn chunk))
+      match outcome with
+      | .error ioErr => return .error s!"write failed at offset {off}: {ioErr}"
+      | .ok accepted =>
+          if accepted == 0 then
+            return .error s!"write accepted zero bytes at offset {off}"
+          else
+            if accepted > bytes.size - off then
+              return .error
+                s!"write reported {accepted} accepted bytes for remaining {bytes.size - off}"
             else
-              writeAll stream conn bytes (off + accepted) fuel
+              let off := off + accepted
+              let fuel := fuel - 1
+              recurse
 
 /-- Read one stdout line through the buffered reader under `readLineCap`: a found line is
 delivered without its trailing newline, a capped line is a typed read failure without retry,
 and a stream end delivers a nonempty remainder as one final line before later reads report
 `eof`. A stream read error is a detail string. -/
-private def readLineOnce (state : IO.Ref ChildState)
-    (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :
-    LeanIn.Task.EAsync IO.Error (Except String SessionRead) := do
-  let st ← ioAct state.get
-  if st.eofReached then
-    pure (.ok .eof)
-  else do
-    let result ← captureError (LeanIn.Net.BufReader.readLine reader readLineCap)
-    match result with
-    | .error ioErr => pure (.error s!"stdout read failed: {ioErr}")
-    | .ok .capped =>
-        pure (.error s!"stdout line exceeded the read cap of {readLineCap} bytes")
-    | .ok (.found bytes) => pure (.ok (.line bytes))
-    | .ok (.eof bytes) =>
-        ioAct (state.set { st with eofReached := true })
-        if bytes.isEmpty then
-          pure (.ok .eof)
-        else
-          pure (.ok (.line bytes))
+private async def readLineOnce
+    (state : IO.Ref ChildState)
+    (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn)
+    (push : LeanIn.Task.Item → BaseIO Unit) :
+    Except String SessionRead := do
+  let current : Except IO.Error Bool :=
+    await (LeanIn.Async.awaitOp push
+      (ioAct (do let st ← state.get; pure st.eofReached)))
+  match current with
+  | .error ioErr => throw ioErr
+  | .ok reached =>
+      if reached then
+        return .ok .eof
+      else
+        let result : Except IO.Error LeanIn.Net.RecvUntilResult :=
+          await (LeanIn.Async.awaitOp push
+            (LeanIn.Net.BufReader.readLine reader readLineCap))
+        match result with
+        | .error ioErr => return .error s!"stdout read failed: {ioErr}"
+        | .ok .capped =>
+            return .error
+              s!"stdout line exceeded the read cap of {readLineCap} bytes"
+        | .ok (.found bytes) => return .ok (.line bytes)
+        | .ok (.eof bytes) =>
+            let payload : ByteArray := bytes
+            let marked : Except IO.Error Unit :=
+              await (LeanIn.Async.awaitOp push
+                (ioAct (do
+                  let st ← state.get
+                  state.set { st with eofReached := true })))
+            match marked with
+            | .error ioErr => throw ioErr
+            | .ok () =>
+                if payload.isEmpty then
+                  return .ok .eof
+                else
+                  return .ok (.line payload)
 
-/-- Race an `IO.Error`-channel computation against a live-clock deadline given in
-milliseconds, returning `none` when the deadline wins and the computation's value otherwise.
-An outer `IO.Error` from either arm propagates on the `IO.Error` channel. -/
-private def withTimeoutExcept {α : Type} (clock : LeanIn.Runtime.Clock) (ms : Nat)
-    (a : LeanIn.Task.EAsync IO.Error α) :
-    LeanIn.Task.EAsync IO.Error (Option α) :=
-  ⟨fun k ctx =>
-    (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat ms) a).step
-      (fun r ctx' =>
-        match r with
-        | some (.ok v) => k (.ok (some v)) ctx'
-        | some (.error ioErr) => k (.error ioErr) ctx'
-        | none => k (.ok none) ctx') ctx⟩
+/-- Race one stdout line read against a live-clock deadline given in milliseconds: the
+deadline covers the whole single read, a deadline win is `SessionRead.timedOut`, a completed
+read delivers its value, and a machine raise propagates on the hook's `IO.Error` failure
+channel. -/
+private async def readLineArmed
+    (state : IO.Ref ChildState)
+    (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn)
+    (clock : LeanIn.Runtime.Clock) (ms : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) :
+    Except String SessionRead := do
+  let raced : Option (Except IO.Error (Except String SessionRead)) :=
+    await (LeanIn.Runtime.timeoutRaw push clock
+      (Std.Time.Millisecond.Offset.ofNat ms)
+      (readLineOnce.run state reader push))
+  match raced with
+  | none => return .ok .timedOut
+  | some (.ok result) => return result
+  | some (.error ioErr) => throw ioErr
 
 /-- Terminate the child through its scoped-spawn bracket: clear the child handle, release the
 finish semaphore so the bracket body returns, and await the bracket settlement (which kills
@@ -341,6 +374,14 @@ private def runHookAction {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     | .ok value => resume value
     | .error ioErr => fail ioErr)
 
+/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
+private def hookEAsync {α : Type}
+    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => register
+    (fun v => k (.ok v) ctx)
+    (fun e => k (.error e) ctx)⟩
+
 /-- Build the `HookInterface` over a child launched from `plan`. Each hook callback schedules
 its existing `EAsync` action through `push` and delivers the action's value or outer
 `IO.Error`; the callbacks own the mutable child state and are meant to be driven by one
@@ -362,7 +403,10 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
           | none => pure (.error "child is not spawned")
           | some process =>
               match LeanIn.Net.Process.stdin process with
-              | some conn => writeAll stream conn bytes 0 1024
+              | some conn =>
+                  hookEAsync (fun done failed =>
+                    writeAll.spawnAwait push stream conn bytes 0 1024 push
+                      { done := done, fail := failed })
               | none =>
                   pure (.error
                     "child stdin is not available (inherited descriptor without a managed pipe end)"))
@@ -382,11 +426,14 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
                   | none => pure (.error "child stdout reader is not available")
                   | some reader =>
                       match budget with
-                      | none => readLineOnce state reader
+                      | none =>
+                          hookEAsync (fun done failed =>
+                            readLineOnce.spawnAwait push state reader push
+                              { done := done, fail := failed })
                       | some ms =>
-                          match ← withTimeoutExcept clock ms (readLineOnce state reader) with
-                          | none => pure (.ok .timedOut)
-                          | some result => pure result)
+                          hookEAsync (fun done failed =>
+                            readLineArmed.spawnAwait push state reader clock ms push
+                              { done := done, fail := failed }))
           resume fail
     , closeStdinFn := fun resume fail =>
         runHookAction push (do
@@ -419,7 +466,7 @@ structure SessionRunConfig where
 raises `SessionError.readFailed`, a recoverable decode failure is already recorded by the
 driver and intake continues, and a stepped line leaves the loop to the next pump until the
 stretch closes. -/
-async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
+private async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if !state.stretchOpen then
     return state
@@ -438,7 +485,7 @@ async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
 /-- Walk one session lifecycle over the injected hooks: the ready/negotiate handshake, the
 configured prompt submission, intake until the prompt's settlement stretch closes, and
 teardown under `config.shutdownDeadlineMs`. -/
-async def driveSession (ops : HookInterface) (config : SessionRunConfig) :
+private async def driveSession (ops : HookInterface) (config : SessionRunConfig) :
     SessionDriverState raises SessionError := do
   let state : SessionDriverState := await (Session.handshake.run ops)
   let submitted : SessionDriverState :=
@@ -448,14 +495,6 @@ async def driveSession (ops : HookInterface) (config : SessionRunConfig) :
   let torn : SessionDriverState :=
     await (Session.teardown.run ops config.shutdownDeadlineMs settled)
   return torn
-
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
 
 /-- Run one prompt session against a child spawned from `config.spawn`: build the hooks,
 create the single-worker LeanIn executor, and drive the session lifecycle to completion with

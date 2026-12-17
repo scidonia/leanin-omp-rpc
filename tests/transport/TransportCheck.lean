@@ -1652,10 +1652,41 @@ private def runMachineIO {R : Type}
   catch e =>
     pure (.error e)
 
+/-- Test-local pump machine over the public `Session.pump` machine, stopping once the
+prompt's settlement stretch closes. -/
+private async def streamPumpUntilSettled (ops : HookInterface)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if !state.stretchOpen then
+    return state
+  else
+    let pumped : SessionPump × SessionDriverState :=
+      await (Session.pump.run ops state)
+    match pumped.1 with
+    | .eof => throw (.readFailed "end of stream before settlement")
+    | .parseError _ =>
+        let state := pumped.2
+        recurse
+    | .line _ _ =>
+        let state := pumped.2
+        recurse
+
+/-- Test-local session lifecycle machine over the public Session machines: handshake,
+prompt submission, intake until the prompt settles, and teardown. -/
+private async def streamLifecycle (ops : HookInterface) (config : SessionRunConfig) :
+    SessionDriverState raises SessionError := do
+  let state : SessionDriverState := await (Session.handshake.run ops)
+  let submitted : SessionDriverState :=
+    await (Session.send.run ops state (.prompt config.prompt))
+  let settled : SessionDriverState :=
+    await (streamPumpUntilSettled.run ops submitted)
+  let torn : SessionDriverState :=
+    await (Session.teardown.run ops config.shutdownDeadlineMs settled)
+  return torn
+
 /-- Drive the session lifecycle machine over a hook record with synchronous delivery. -/
 private def runStreamSession (hooks : HookInterface) (config : SessionRunConfig) :
     IO (Except IO.Error (Except SessionError SessionDriverState)) :=
-  runMachineIO (fun completion => driveSession.run hooks config completion)
+  runMachineIO (fun completion => streamLifecycle.run hooks config completion)
 
 private def runSX2 : IO Nat := do
   let lines ← readFixtureLines "fake_lifecycle.jsonl"
@@ -1673,12 +1704,12 @@ private def runSX2 : IO Nat := do
       let assertions : List Assertion :=
         match outcome with
         | .error err =>
-            [ checkBool "driveSession returned ok finalState" false
+            [ checkBool "stream lifecycle machine returned ok finalState" false
                 s!"outer IO error: {err}" ]
         | .ok result =>
             match result with
             | .error err =>
-                [ checkBool "driveSession returned ok finalState" false
+                [ checkBool "stream lifecycle machine returned ok finalState" false
                     s!"got error({reprStr err})" ]
             | .ok finalState =>
                 [ checkEq "events bind decoded negotiate response and completion"
@@ -1765,7 +1796,7 @@ private def runSX4 : IO Nat := do
     match outcome with
     | .error err =>
         [ capPrecondition,
-          checkBool "driveSession returns typed readFailed with cap marker" false
+          checkBool "stream lifecycle machine returns typed readFailed with cap marker" false
             s!"outer IO error: {err}",
           checkBool "result is not shutdownDeadlineExpired" false
             s!"outer IO error: {err}" ]
@@ -1778,10 +1809,10 @@ private def runSX4 : IO Nat := do
                 match detail.splitOn marker with
                 | _ :: remainder :: _ => remainder != ""
                 | _ => false
-              checkBool "driveSession returns typed readFailed with cap marker" markerOk
+              checkBool "stream lifecycle machine returns typed readFailed with cap marker" markerOk
                 s!"detail={reprStr detail}"
           | other =>
-              checkBool "driveSession returns typed readFailed with cap marker" false
+              checkBool "stream lifecycle machine returns typed readFailed with cap marker" false
                 s!"got {resultStr other}",
           checkBool "result is not shutdownDeadlineExpired"
             (match result with

@@ -1162,7 +1162,7 @@ private def unarmedTimeoutDetail : String :=
 /-- Write encoded frames one at a time, one complete JSONL line including its trailing
 newline per hook write, stopping at the first failure by raising
 `SessionError.writeFailed`. -/
-async def writeFrames (ops : HookInterface) (frames : List Frame) :
+private async def writeFrames (ops : HookInterface) (frames : List Frame) :
     Unit raises SessionError := do
   match frames with
   | [] => return ()
@@ -1179,7 +1179,7 @@ async def writeFrames (ops : HookInterface) (frames : List Frame) :
 /-- Walk the ready/negotiate handshake one unarmed read at a time until the engine has
 negotiated and the negotiate reply is correlated (no pending command left); each engine
 reply is written immediately. -/
-async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
+private async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if state.engine.negotiated && state.engine.pendingCommands.isEmpty then
     return state
@@ -1394,7 +1394,7 @@ async def awaitPromptSettlement (ops : HookInterface) (state : SessionDriverStat
 `timedOut` raises `SessionError.shutdownDeadlineExpired`, and lines are decoded,
 stepped, and answered like intake (recoverable decode failures accumulate; engine
 questions raise typed). -/
-async def drainToEof (ops : HookInterface) (budget : Nat)
+private async def drainToEof (ops : HookInterface) (budget : Nat)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   let r : Except String SessionRead :=
     await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine (some budget)))
@@ -1474,7 +1474,7 @@ private def bindVerified (bindId sessionId : String) (events : List SessionEvent
 frame renegotiates the protocol on the rehydrated state, decoding, stepping, and
 writing engine replies like intake. Recoverable decode failures accumulate in
 `parseErrors`; read failures, EOF, and engine refusals raise typed. -/
-async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
+private async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if state.engine.negotiated then
     return state
@@ -1504,7 +1504,7 @@ async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState)
 finished in the driver-side completion registry, decoding, stepping, and writing engine
 replies like intake. Recoverable decode failures accumulate in `parseErrors`; read
 failures, EOF, and engine refusals raise typed. -/
-async def attachBindLoop (ops : HookInterface) (bindId : String)
+private async def attachBindLoop (ops : HookInterface) (bindId : String)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   if submissionFinished bindId state then
     return state

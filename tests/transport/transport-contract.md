@@ -32,10 +32,13 @@ The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` cal
 resolves `.omp options` through `OmpRpc.Spawn.render`, passes `.custom argv env` verbatim,
 and schedules each hook's existing `EAsync IO.Error` action through the supplied executor
 inject and delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
-`withTimeout`, `BufReader` read path, and `ChildState` are unchanged. `pumpUntilSettled` and
-`driveSession` are compiled `async def ... raises SessionError` machines over that interface
+`BufReader` read path, and `ChildState` are unchanged, and armed reads use one
+`LeanIn.Runtime.timeoutRaw` race over the `readLineOnce` machine (the hand-written
+`withTimeoutExcept` continuation is deleted). The private machines `pumpUntilSettled` and
+`driveSession` are compiled `async def ... raises SessionError` over that interface
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
-`Session.teardown.run`; `runSession` keeps its outer structure and typed result
+`Session.teardown.run`; `driveSession` is private, with its end-to-end behavior covered
+through `runSession` by TX14/TX16. `runSession` keeps its outer structure and typed result
 `Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
 the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The package's
 other `HookInterface` construction entry is
@@ -43,8 +46,10 @@ other `HookInterface` construction entry is
 `OmpRpcTransport.LeanIn.Stream`: it builds the same callback record over a scripted
 in-memory bidirectional stream, delivering continuations synchronously from plain `IO`
 with no executor, live clock, or process, under the same documented `readLine` cap and
-EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive `driveSession` and
-`Session.handshake`/`Session.send` over it. The historical
+EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive a test-local
+lifecycle machine built on the public `Session.handshake`/`Session.send`/`Session.pump`/
+`Session.teardown` machines over it (SX3 drives `Session.handshake`/`Session.send`
+step-by-step). The historical
 base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
 sections below.
 
@@ -216,7 +221,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   not deterministically forcible through the real pipe adapter — TX5's line-triggered
   child transitively proves whole-frame delivery (a truncated write deadlocks the
   exchange and fails the scenario); the zero-accept and over-report refusal branches of
-  the write loop are unpinned, and making the stream injectable would be a separate
+  the `writeAll` machine are unpinned, and making the stream injectable would be a separate
   scope decision. The `SessionError.writeFailed` mapping through the driver's
   hook-driven primitives is pinned at the `runSession` level by TX11, which drives a
   deterministic mid-session write failure through the public surface; TX8 keeps pinning
@@ -1024,11 +1029,12 @@ states its actor, boundary, given, when, and observable outcome.
 ## Stream corpus decision record (SX2–SX4)
 
 The SX2–SX4 scenarios cover the same fake-child scenario corpus as TX5, TX11, and
-TX12, driven over the package's stream `HookInterface` (`makeStreamHooks`) through the
-session machines (`driveSession` and step-by-step `Session.handshake`/`Session.send`)
-— no process spawned, no executor, clock, network, or model. Fields shared by
-SX2–SX4; each scenario's own section states its actor, boundary, given, when, and
-observable outcome.
+TX12, driven over the package's stream `HookInterface` (`makeStreamHooks`) through a
+test-local lifecycle machine over the public session machines (`Session.handshake`,
+`Session.send`, `Session.pump`, `Session.teardown`, with SX3 driving
+`Session.handshake`/`Session.send` step-by-step) — no process spawned, no executor,
+clock, network, or model. Fields shared by SX2–SX4; each scenario's own section states
+its actor, boundary, given, when, and observable outcome.
 
 ### Shared fields (SX2–SX4)
 
@@ -1095,11 +1101,14 @@ observable outcome.
 
 ### SX2 — full lifecycle over a scripted stream transcript
 
-- **Actor:** a check caller invoking `runStreamSession` (driving `driveSession`) from
-  `transport_check` over the public stream hooks.
-- **Boundary:** the session lifecycle machine `driveSession` over the public
+- **Actor:** a check caller invoking `runStreamSession` (driving the test-local
+  lifecycle machine over the public Session machines) from `transport_check` over the
+  public stream hooks.
+- **Boundary:** the test-local lifecycle machine over the public
   `HookInterface` returned by `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported
-  through `OmpRpcTransport.LeanIn`) — a scripted in-memory stream, no process spawned;
+  through `OmpRpcTransport.LeanIn`), driving the public Session machines
+  `Session.handshake`, `Session.send`, `Session.pump`, and `Session.teardown` in
+  `driveSession`'s step order — a scripted in-memory stream, no process spawned;
   the machine outcome resolved through its completion (`Except IO.Error (Except
   SessionError SessionDriverState)`) is the observable.
 - **Given:** `fake_lifecycle.jsonl` three-line transcript (ready, negotiate response id
@@ -1107,7 +1116,7 @@ observable outcome.
   `sessionConfig 10000` (prompt message `"hello"`, `shutdownDeadlineMs := 10000`); the
   expected negotiate `Frame` decoded from the fixture's second line with
   `decodeFrame defaultMaxFrameBytes`.
-- **When:** `driveSession.run stream.hooks config completion`, driven synchronously
+- **When:** `streamLifecycle.run stream.hooks config completion`, driven synchronously
   through `runMachineIO` (`runStreamSession`).
 - **Then:** `.ok (.ok finalState)` where `finalState.events` is exactly
   `[.completed "1" "negotiate_protocol" <decoded negotiate response>,
@@ -1115,7 +1124,7 @@ observable outcome.
   `finalState.parseErrors == []`, and `finalState.engine.settled == true`.
 - **Why:** TX5-equivalent over the stream hooks — pins that the scripted stream
   `HookInterface` carries the engine's full handshake, prompt, and settlement lifecycle
-  through `driveSession` without a child process.
+  through the lifecycle machine over the public Session machines without a child process.
 
 ### SX3 — typed write failure on send after explicit close
 
@@ -1147,23 +1156,26 @@ observable outcome.
 
 ### SX4 — oversize stream line surfaces as typed readFailed
 
-- **Actor:** a check caller invoking `runStreamSession` (driving `driveSession`) from
-  `transport_check` over the public stream hooks.
-- **Boundary:** `driveSession` over `makeStreamHooks`'s `HookInterface` over an inline
-  oversize transcript; the machine outcome and the recorded `StreamState` are the
-  observables.
+- **Actor:** a check caller invoking `runStreamSession` (driving the test-local
+  lifecycle machine over the public Session machines) from `transport_check` over the
+  public stream hooks.
+- **Boundary:** the test-local lifecycle machine over `makeStreamHooks`'s
+  `HookInterface` over an inline oversize transcript, driving the public Session
+  machines `Session.handshake`, `Session.send`, `Session.pump`, and `Session.teardown`
+  in `driveSession`'s step order; the machine outcome and the recorded `StreamState`
+  are the observables.
 - **Given:** inline transcript `ByteArray.mk (Array.replicate 2097152 (97 :
   UInt8))` — 2097152 `a` bytes with no newline; cap precondition
   `defaultMaxFrameBytes < oversizeTranscript.size && oversizeTranscript.size ==
   2097152`; `sessionConfig 10000`.
-- **When:** `driveSession.run stream.hooks config completion`, driven synchronously
+- **When:** `streamLifecycle.run stream.hooks config completion`, driven synchronously
   through `runMachineIO` (`runStreamSession`).
 - **Then:** `.ok (.error (.readFailed detail))` where `detail` carries the cap marker
   `exceeded the read cap` with a nonempty remainder after the marker; the result is not
   `.error .shutdownDeadlineExpired`; recorded state has `eofReached == false` and
   `pending.size == 2097152` — the full oversize suffix stays unconsumed.
 - **Why:** TX12-equivalent over the stream hooks — pins that a stream line exceeding
-  the read cap surfaces through the session machine as typed `readFailed` with the cap
+  the read cap surfaces through the public `Session.pump` machine as typed `readFailed` with the cap
   marker rather than `shutdownDeadlineExpired` or a recoverable parse error, and leaves
   the suffix intact.
 
@@ -1204,9 +1216,9 @@ child's stdout, with `readLineCap := defaultMaxFrameBytes` (1048576,
 `OmpRpc/Wire.lean:29`), and the reader owns suffix retention (RU3).
 
 (a) **Budget-to-cap mapping.** The hook's armed budget (`readLine (some ms)`) remains a
-whole-read deadline: one `LeanIn.Runtime.withTimeout` wraps the single
-`BufReader.readLine r readLineCap` call, exactly as the prior read path wrapped its line
-assembly, so a deadline covers the whole read rather than restarting per refill (TX7 pins
+whole-read deadline: one `LeanIn.Runtime.timeoutRaw` race wraps the readLineOnce machine's
+single `BufReader.readLine r readLineCap` call, exactly as the prior read path wrapped its
+line assembly, so a deadline covers the whole read rather than restarting per refill (TX7 pins
 one deadline against a provably silent stream; TX8 pins an armed read returning a line
 before its deadline). `recvUntil`'s mandatory `maxLen` cap is fed `readLineCap`, the
 transport's per-line byte budget mirroring the wire's `defaultMaxFrameBytes` (1048576).

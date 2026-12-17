@@ -5,6 +5,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Net.Pipe
+import LeanIn.Net.SelfStdio
 import LeanIn.Async
 
 /-!
@@ -25,23 +26,6 @@ private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
-/-- Write text as a flushed whole-send to the adopted stdout connection. -/
-private def writeOn (conn : LeanIn.Runtime.Conn) (text : String) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn :=
-    LeanIn.Net.Pipe.connectedStream
-  let bytes : ByteArray := text.toUTF8
-  let accepted ← stream.write conn bytes
-  if accepted != bytes.size then
-    throw (IO.userError s!"stdout write accepted {accepted} of {bytes.size} bytes")
-  let _ ← stream.flush conn
-  pure ()
-
-/-- Write one line as a flushed whole-send to the adopted stdout connection. -/
-private def sayOn (conn : LeanIn.Runtime.Conn) (line : String) :
-    LeanIn.Task.EAsync IO.Error Unit :=
-  writeOn conn (line ++ "\n")
-
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
   String.join (message.content.filterMap fun
@@ -57,7 +41,8 @@ private def reportDelivered (conn : LeanIn.Runtime.Conn) (index : Nat)
     | .messageDelivered _ (.assistant message) =>
         let text := assistantText message
         if !text.isEmpty then
-          let _ ← sayOn conn s!"A{index}: {text}"
+          let _ ← LeanIn.Net.SelfStdio.sendLine LeanIn.Net.Pipe.connectedStream conn
+            s!"A{index}: {text}"
           pure ()
     | _ => pure ()
 
@@ -70,7 +55,7 @@ private def settledIn (events : List SessionEvent) : Bool :=
 /-- Pump the session until the settlement event arrives, writing assistant answers through
 the adopted stdout connection as they are delivered. A decode failure is recoverable and
 intake continues. -/
-async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
+private async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
     (outConn : LeanIn.Runtime.Conn) (index : Nat) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   let pumped : SessionPump × SessionDriverState :=
@@ -96,11 +81,13 @@ async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO U
 
 /-- Write one question through the adopted stdout connection, submit it non-blockingly, and
 pump until it settles. -/
-async def ask (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
+private async def ask (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
     (outConn : LeanIn.Runtime.Conn) (index : Nat) (question : String)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   let asked : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp push (sayOn outConn s!"Q{index}: {question}"))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Net.SelfStdio.sendLine LeanIn.Net.Pipe.connectedStream outConn
+        s!"Q{index}: {question}"))
   match asked with
   | .error ioErr =>
       throw (.hookFailed s!"stdout question write failed: {ioErr}")
@@ -132,7 +119,7 @@ private def hookEAsync {α : Type}
 /-- One child, one session: adopt this process's own stdout under the carrier machinery,
 handshake, three prompts in sequence (the third only answerable because the session
 carried the first two), clean drain and teardown. -/
-async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
+private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
     UInt32 raises SessionError := do
   let outResult : Except IO.Error LeanIn.Runtime.Conn :=
     await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)
