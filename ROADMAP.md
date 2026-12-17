@@ -1247,12 +1247,11 @@ no further than the values it builds arguments from.
       "ownedPaths": [
         "packages/transport-leanin/lake-manifest.json",
         "packages/transport-leanin/lakefile.lean",
+        "demo/lake-manifest.json",
         "lakefile.lean",
         "lake-manifest.json",
         "tests/transport/lake-manifest.json",
         "tests/transport/lakefile.lean",
-        "tests/converse/lake-manifest.json",
-        "tests/converse/lakefile.lean",
         "tests/message/lake-manifest.json",
         "tests/message/lakefile.lean",
         "tests/session/lake-manifest.json",
