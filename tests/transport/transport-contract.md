@@ -19,10 +19,11 @@ the stream hooks with the hand-written fixture transcripts (and an inline oversi
 transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
-executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, and
-leanin's `tracePair` harness, runs the affirmative-controlled CPS-finalizer census and
-the committed-record `tracePair` pairings (see "runSession compiled-finalizer record"
-below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, the
+seven-scenario `transport_race_trace` driver, and leanin's `tracePair` harness, runs the
+affirmative-controlled CPS-finalizer census and the committed-record `tracePair` pairings
+(see "runSession compiled-finalizer record" and "openChild delivery-versus-bracket race
+record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
 `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
