@@ -17,9 +17,11 @@ top-level module namespace `OmpRpcTransport` so that its build tree does not sha
 Implemented modules: `OmpRpcTransport.LeanIn.Env` for parent-environment enumeration,
 delta merging, and child environment assembly (Linux only for 0.1.0);
 `OmpRpcTransport.LeanIn.Child` for the real `HookInterface` callbacks over a LeanIn
-child process (`makeHooks`) and the top-level session runner
-(`runSession : SpawnOptions → SessionRunConfig → IO (Except SessionError SessionDriverState)`),
-which drives `Session.handshake`, `Session.send`, `Session.pump`, and `Session.teardown` in
+child process (`makeHooks (push) (plan : SpawnPlan)`) and the top-level session runner
+(`runSession (config : SessionRunConfig) : IO (Except SessionError SessionDriverState)`),
+which spawns the child from `config.spawn` (a `SpawnPlan`: `.omp` renders its `SpawnOptions`
+with `OmpRpc.Spawn.render`, `.custom` passes its argv and env delta verbatim) and drives
+`Session.handshake`, `Session.send`, `Session.pump`, and `Session.teardown` in
 one LeanIn `EAsync IO.Error` program on a single-worker executor; and
 `OmpRpcTransport.LeanIn.Stream` for `makeStreamHooks`, the `HookInterface` over a scripted
 in-memory bidirectional stream (no process, executor, or live clock) with a recorded write

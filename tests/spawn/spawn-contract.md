@@ -1,9 +1,11 @@
-# Spawn renderer checks
+# Spawn plan checks
 
-The behavior checks under `tests/spawn/` drive the public `render` entry point of
-`OmpRpc.Spawn`. They are deterministic, read no files, and call no network, model, clock,
-or external process; every input is a constructed `SpawnOptions` value. `tests/spawn/run.sh`
-builds the library and check executable and exits nonzero on any mismatch.
+The behavior checks under `tests/spawn/` drive the public entry points of `OmpRpc.Spawn`:
+`render` and the RPC-mode refusal utility `refuseRpcFlags`. They are deterministic, read
+no files, and call no network, model, clock, or external process; every input is a
+constructed `SpawnOptions` value or a token list. `tests/spawn/run.sh` builds the library
+and both check executables (`spawn_check` and `spawn_plan_check`) and exits nonzero on any
+mismatch.
 
 ### G1 — Full-option golden
 
@@ -164,3 +166,22 @@ builds the library and check executable and exits nonzero on any mismatch.
   "rpc", "--profile", "work"]` and `env` equal to `[]`.
 - **Why:** Profile names must satisfy `omp`'s accepted lowercase shape; invalid and empty
   names are refused while a valid lowercase profile renders.
+
+### SP1 — Wrapper argv RPC-mode refusal utility
+
+- **Actor:** A wrapper author preparing a `.custom` argument vector for `omp --mode rpc`,
+  invoking the public `OmpRpc.Spawn.refuseRpcFlags` utility from the `spawn_plan_check`
+  executable.
+- **Boundary:** `refuseRpcFlags : List String → Except SpawnError Unit` applied to a
+  wrapper-shaped argument vector.
+- **Given:** Three wrapper-shaped argument vectors: `["omp", "--mode", "rpc", "--no-ui",
+  "@blocked"]`, the control `["omp", "--mode", "rpc", "--no-ui", "extra-positional"]`, and
+  the control `["omp", "--mode", "rpc", "--resume", "abc123"]`.
+- **When:** Each argument vector is passed to `refuseRpcFlags`.
+- **Then:** The first returns exactly `.error (SpawnError.atFileArgument "@blocked")`, with
+  constructor and refused token bound; the second and third return `.ok ()`. The `--mode`
+  token is renderer-owned and does not trigger `duplicateFlag` in this utility, and a typed
+  `--resume` target is accepted because only a bare `--resume` is an RPC-mode refusal.
+- **Why:** A wrapper can apply the RPC-mode refusals to the tokens it passes through to
+  `omp`, refusing `@file` arguments while accepting renderer-owned flags, unknown
+  non-refused tokens, and a typed `--resume` target.

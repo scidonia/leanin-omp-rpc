@@ -1,10 +1,13 @@
 /-!
-# Spawn options
+# Spawn options and plans
 
 A pure model of the arguments and environment a host passes when spawning `omp` in
 `--mode rpc`. `render` turns a `SpawnOptions` value into a `RenderedSpawn`: the complete
 argument vector with the program name first, and an environment overlay the caller merges
-over the inherited parent environment.
+over the inherited parent environment. `SpawnPlan` wraps that render as the default
+`.omp` plan and adds `.custom argv env`, a pre-rendered command and environment delta
+passed through verbatim; `refuseRpcFlags` applies the RPC-mode token refusals to a
+wrapper-shaped argument vector without the renderer-owned `duplicateFlag` check.
 
 The renderer performs no I/O: it reads no environment, touches no filesystem, and imports
 no other module of this package.
@@ -114,7 +117,7 @@ structure SpawnOptions where
   extraArgs : List String := []
   deriving BEq, DecidableEq, Inhabited
 
-/-- A typed refusal from `render`. -/
+/-- A typed refusal from `render` or `refuseRpcFlags`. -/
 inductive SpawnError where
   /-- An extra argument starts with `@`, which RPC mode rejects. -/
   | atFileArgument (arg : String)
@@ -141,6 +144,21 @@ structure RenderedSpawn where
   /-- The environment overlay delta, in caller order. -/
   env : List (String × String)
   deriving BEq, DecidableEq, Inhabited
+
+/-- How a child process is spawned. -/
+inductive SpawnPlan where
+  /-- Render `options` with `render`; the default plan. -/
+  | omp (options : SpawnOptions)
+  /-- Pass a pre-rendered command verbatim: `argv` is the complete argument vector with
+  the program first, and `env` is an environment overlay delta the caller merges over
+  the inherited environment, with the same shape and merge semantics as `SpawnOptions.env`.
+  The library never interprets `argv`; there is no separate program field. -/
+  | custom (argv : List String) (env : List (String × String))
+  deriving BEq, DecidableEq
+
+/-- The default plan is `.omp` with all-default `SpawnOptions`. -/
+instance : Inhabited SpawnPlan where
+  default := .omp ({} : SpawnOptions)
 
 private def isLowerHex (c : Char) : Bool :=
   ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
@@ -194,7 +212,7 @@ private def modelledFlags : List String :=
 private def isModelledFlag (tok : String) : Bool :=
   modelledFlags.contains tok
 
-private def checkExtraArg (tok : String) (rest : List String) : Option SpawnError :=
+private def rpcRefusal (tok : String) (rest : List String) : Option SpawnError :=
   if tok.startsWith "@" then
     some (.atFileArgument tok)
   else if tok == "--goal" || tok == "--restore" || tok == "--output-schema" ||
@@ -204,12 +222,14 @@ private def checkExtraArg (tok : String) (rest : List String) : Option SpawnErro
   else if tok == "--resume" then
     match rest with
     | [] => some .bareResume
-    | next :: _ =>
-        if next.startsWith "-" then some .bareResume else some (.duplicateFlag tok)
-  else if isModelledFlag tok then
-    some (.duplicateFlag tok)
+    | next :: _ => if next.startsWith "-" then some .bareResume else none
   else
     none
+
+private def checkExtraArg (tok : String) (rest : List String) : Option SpawnError :=
+  match rpcRefusal tok rest with
+  | some err => some err
+  | none => if isModelledFlag tok then some (.duplicateFlag tok) else none
 
 private def checkExtraArgs : List String → Except SpawnError Unit
   | [] => pure ()
@@ -217,6 +237,13 @@ private def checkExtraArgs : List String → Except SpawnError Unit
       match checkExtraArg tok rest with
       | some err => throw err
       | none => checkExtraArgs rest
+
+private def checkRpcFlags : List String → Except SpawnError Unit
+  | [] => pure ()
+  | tok :: rest =>
+      match rpcRefusal tok rest with
+      | some err => throw err
+      | none => checkRpcFlags rest
 
 private def optionalFlag (flag : String) : Option String → List String
   | none => []
@@ -276,3 +303,11 @@ def render (opts : SpawnOptions) : Except SpawnError RenderedSpawn := do
   | _, _ => pure ()
   checkExtraArgs opts.extraArgs
   pure { argv := buildArgv opts, env := opts.env }
+
+/-- Check a token list against the RPC-mode refusals: any token starting with `@`
+(`atFileArgument`), the rejected flags (`rejectedFlag`), and bare `--resume`
+(`bareResume`), in that order per token and left to right, with the first failure
+winning. A wrapper author applies this to the tokens the wrapper will pass through to
+`omp` in RPC mode. -/
+def refuseRpcFlags (argv : List String) : Except SpawnError Unit :=
+  checkRpcFlags argv
