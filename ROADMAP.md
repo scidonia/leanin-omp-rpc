@@ -461,6 +461,32 @@ no further than the values it builds arguments from.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#steering",
+      "reason": "P27 scope: three direct leanin requires (root, transport, tests/session); two-manifest owned set was insufficient to pin v0.20.0",
+      "changes": [
+        {
+          "item": "P27",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/lake-manifest.json",
+            "demo/lake-manifest.json"
+          ],
+          "to": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "tests/session/lakefile.lean",
+            "tests/session/lake-manifest.json",
+            "demo/lake-manifest.json"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1057,7 +1083,12 @@ no further than the values it builds arguments from.
         "P26"
       ],
       "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
         "packages/transport-leanin/lake-manifest.json",
+        "tests/session/lakefile.lean",
+        "tests/session/lake-manifest.json",
         "demo/lake-manifest.json"
       ],
       "profile": "Focused",
@@ -1077,12 +1108,11 @@ no further than the values it builds arguments from.
       "dependsOn": [
         "P27"
       ],
-      "ownedPaths": [],
-      "profile": "Focused",
-      "workflow": "build-first",
       "ownedPaths": [
         "ROADMAP.md"
       ],
+      "profile": "Focused",
+      "workflow": "build-first",
       "branch": "wi/p28-trace-spike",
       "evidence": [
         "tracePair records and replays one TX scenario with zero divergence",
@@ -1098,12 +1128,11 @@ no further than the values it builds arguments from.
       "dependsOn": [
         "P28"
       ],
-      "ownedPaths": [],
-      "profile": "Standard",
-      "workflow": "build-first",
       "ownedPaths": [
         "packages/transport-leanin/"
       ],
+      "profile": "Standard",
+      "workflow": "build-first",
       "branch": "wi/p29-machine-cutover",
       "evidence": [
         "the spike's recommended rewrites are compiled machines with byte-identical trace replay",
