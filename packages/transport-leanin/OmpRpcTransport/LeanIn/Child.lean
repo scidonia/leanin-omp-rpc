@@ -41,10 +41,12 @@ machines over those callbacks inside one LeanIn program.
   `Session.handshake`, sends the configured prompt through `Session.send`, pumps lines until
   the prompt's settlement stretch closes, and tears down with `Session.teardown` under
   `config.shutdownDeadlineMs`. Typed results (the final `SessionDriverState` or a
-  `SessionError`) and hook detail strings travel as values; an exceptional `IO.Error` on the
-  program's outer channel terminates the child through `terminate` inside the same program
-  before the loop releases, surfaces the reap failure if reaping fails, and otherwise
-  rethrows the original error.
+  `SessionError`) and hook detail strings travel as values. The session program is a compiled
+  `async def` machine whose first top-level item is a `finally do` terminate finalizer, so on
+  every exit path the child is reaped through `terminate` inside the same program before the
+  loop releases; a reap failure surfaces as the finalizer's typed `IO.Error` failure, wins
+  over the body result, and is rethrown at the `IO` boundary, while a successful termination
+  preserves the body result.
 
 ## Child open
 
@@ -128,20 +130,16 @@ remains caller-owned is render and environment assembly, the launch-failure race
 detail mapping, the finish signal and settlement await, teardown-failure surfacing, and the
 `Option Conn` invariant above.
 
-`runSession` runs `terminate` when the session program fails on its outer `IO.Error` channel,
-before the LeanIn loop releases, surfacing the reap failure if reaping fails and otherwise
-rethrowing the original error.
+`runSession` declares `terminate` as the session program's top-level `finally do` finalizer,
+so `terminate` runs on every exit path of the compiled async machine before the LeanIn loop
+releases; a reap failure surfaces on the program's outer `IO.Error` channel, wins over the
+body result, and is rethrown at the `IO` boundary, while a successful termination preserves
+the body result.
 -/
 
 /-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. -/
 private def ioAct {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
-
-/-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
-outer channel. -/
-private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync IO.Error (Except ε α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 /-- Map a spawn-render refusal to the detail string `SessionError.spawnFailed` carries. -/
 private def renderErrorDetail : SpawnError → String
@@ -496,30 +494,38 @@ private async def driveSession (ops : HookInterface) (config : SessionRunConfig)
     await (Session.teardown.run ops config.shutdownDeadlineMs settled)
   return torn
 
+/-- The session program as a compiled `async def` machine: its first top-level item is the
+single `finally do` terminate finalizer, which awaits `terminate` through `hookEAsync` and
+surfaces an `IO.Error` reap failure by throwing; the body awaits the `driveSession` machine
+and returns its typed result as `Except SessionError SessionDriverState`. -/
+private async def sessionProgram (ops : HookInterface)
+    (push : LeanIn.Task.Item → BaseIO Unit) (config : SessionRunConfig) :
+    Except SessionError SessionDriverState := do
+  finally do
+    let outcome : Except IO.Error Unit :=
+      await (LeanIn.Async.awaitOp push (hookEAsync ops.terminateFn))
+    match outcome with
+    | .ok () => return ()
+    | .error ioErr => throw ioErr
+  let result : Except SessionError SessionDriverState :=
+    await (LeanIn.Async.awaitOp push (driveSession ops config))
+  return result
+
 /-- Run one prompt session against a child spawned from `config.spawn`: build the hooks,
 create the single-worker LeanIn executor, and drive the session lifecycle to completion with
 `LeanIn.Runtime.run`. The program's typed result is returned as
 `Except SessionError SessionDriverState`: the drive machine's typed raises deliver through
 that value (a raw hook `IO.Error` maps into `SessionError.hookFailed` exactly once via
 `IntoRaise`), and the child is reaped with `terminate` on every program exit through the
-`finally` finalizer before the loop releases. The program's outer `IO.Error` channel now
-carries only a reap failure from the finalizer; that failure is surfaced instead of the
-result and rethrown at the `IO` boundary. -/
+session program's top-level `finally do` terminate finalizer (compiled to its own machine
+family with counted cleanup) before the loop releases. The program's outer `IO.Error`
+channel carries only a reap failure from the finalizer; that failure is surfaced instead of
+the result and rethrown at the `IO` boundary. -/
 def runSession (config : SessionRunConfig) :
     IO (Except SessionError SessionDriverState) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
   let hooks ← makeHooks push config.spawn
-  let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) := do
-    let result ← captureError (driveSession hooks config)
-    pure result
-  let terminateFinalizer : LeanIn.Task.Async Unit :=
-    ⟨fun k ctx => (hookEAsync hooks.terminateFn).step (fun r ctx' =>
-      match r with
-      | .ok () => k () ctx'
-      | .error ioErr => throw ioErr) ctx⟩
-  let prog : LeanIn.Task.EAsync IO.Error (Except SessionError SessionDriverState) :=
-    LeanIn.Task.Async.«finally» sessionProg terminateFinalizer
-  match ← LeanIn.Runtime.run executor prog with
+  match ← LeanIn.Runtime.run executor (sessionProgram hooks push config) with
   | .ok result => pure result
   | .error ioErr => throw ioErr

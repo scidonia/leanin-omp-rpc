@@ -5,8 +5,86 @@ lake --dir ../.. build
 lake build transport_check
 lake build fake_child
 lake build fake_wrapper
+lake build transport_trace
+(cd ../../.lake/packages/leanin && lake build tracePair)
 fake_child="$PWD/.lake/build/bin/fake_child"
 fake_wrapper="$PWD/.lake/build/bin/fake_wrapper"
+trace_pair="$PWD/../../.lake/packages/leanin/.lake/build/bin/tracePair"
+trace_pair_lib="$PWD/../../.lake/packages/leanin/.lake/build/lib"
+pair_out="$(mktemp)"
+pair_err="$(mktemp)"
+census_dir="$(mktemp -d)"
+trap 'rm -f "$pair_out" "$pair_err"; rm -rf "$census_dir"' EXIT
+
+census_pattern='Async\.«finally»'
+printf '%s\n' 'control: LeanIn.Task.Async.«finally» sessionProg terminateFinalizer' \
+	>"$census_dir/control.txt"
+if ! grep -n -- "$census_pattern" "$census_dir/control.txt" >/dev/null; then
+	echo "transport: census affirmative control did not match" >&2
+	exit 1
+fi
+census_status=0
+if census_out="$(grep -rn --exclude-dir=.lake --exclude-dir=records --exclude=run.sh \
+		"$census_pattern" ../../packages/transport-leanin .)"; then
+	census_status=0
+else
+	census_status=$?
+fi
+if [ "$census_status" -ne 1 ]; then
+	if [ -n "$census_out" ]; then
+		echo "$census_out" >&2
+	fi
+	echo "transport: census expected zero deleted CPS finalizer references (grep status $census_status)" >&2
+	exit 1
+fi
+if ! grep -n 'finally do' ../../packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean >/dev/null; then
+	echo "transport: census did not find compiled finally do finalizer in Child.lean" >&2
+	exit 1
+fi
+echo "transport: census ok (control matched; zero Async.«finally» references; finally do present)"
+
+run_pair_check() {
+	local label="$1" record="$2" expected="$3"
+	shift 3
+	if ! LD_LIBRARY_PATH="$trace_pair_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+		"$trace_pair" pair --record "$record" -- "$@" >"$pair_out" 2>"$pair_err"; then
+		cat "$pair_out" "$pair_err" >&2
+		echo "transport: tracePair pair failed: $label" >&2
+		return 1
+	fi
+	if [ -s "$pair_err" ]; then
+		cat "$pair_err" >&2
+		echo "transport: tracePair pair wrote stderr: $label" >&2
+		return 1
+	fi
+	local verdict_count diverge_count actual
+	verdict_count="$(grep -c '^trace-pair|verdict=' "$pair_out" || true)"
+	diverge_count="$(grep -c '^trace-diverge|' "$pair_out" || true)"
+	if [ "$verdict_count" -ne 1 ] || [ "$diverge_count" -ne 0 ]; then
+		cat "$pair_out" >&2
+		echo "transport: tracePair pair reported unexpected lines: $label" >&2
+		return 1
+	fi
+	actual="$(cat "$pair_out")"
+	if [ "$actual" != "$expected" ]; then
+		cat "$pair_out" >&2
+		echo "transport: tracePair pair verdict mismatch: $label" >&2
+		return 1
+	fi
+	echo "transport: $actual"
+}
+
+base="3fd25fa4c1cc2dfd5125f35ad6132bd0b4a90fb6"
+run_pair_check "runSession CPS record" records/run-session-cps.trace \
+	"trace-pair|verdict=match|scenario=p31-run-session-cps|base=$base" \
+	.lake/build/bin/transport_trace .lake/build/bin/fake_child
+run_pair_check "finalizer shape compiled record" records/finalizer-shape.trace \
+	"trace-pair|verdict=match|scenario=p31-finalizer-shape|base=$base" \
+	../../.lake/packages/leanin/.lake/build/bin/tracePair shape --shape finalizer --side compiled
+run_pair_check "finalizer shape cps record" records/finalizer-shape.trace \
+	"trace-pair|verdict=match|scenario=p31-finalizer-shape|base=$base" \
+	../../.lake/packages/leanin/.lake/build/bin/tracePair shape --shape finalizer --side cps
+
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the
 	# fake-child scenarios and omits TX9. The skip is stated, never silent.
