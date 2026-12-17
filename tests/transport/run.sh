@@ -13,7 +13,35 @@ trace_pair="$PWD/../../.lake/packages/leanin/.lake/build/bin/tracePair"
 trace_pair_lib="$PWD/../../.lake/packages/leanin/.lake/build/lib"
 pair_out="$(mktemp)"
 pair_err="$(mktemp)"
-trap 'rm -f "$pair_out" "$pair_err"' EXIT
+census_dir="$(mktemp -d)"
+trap 'rm -f "$pair_out" "$pair_err"; rm -rf "$census_dir"' EXIT
+
+census_pattern='Async\.«finally»'
+printf '%s\n' 'control: LeanIn.Task.Async.«finally» sessionProg terminateFinalizer' \
+	>"$census_dir/control.txt"
+if ! grep -n -- "$census_pattern" "$census_dir/control.txt" >/dev/null; then
+	echo "transport: census affirmative control did not match" >&2
+	exit 1
+fi
+census_status=0
+if census_out="$(grep -rn --exclude-dir=.lake --exclude-dir=records --exclude=run.sh \
+		"$census_pattern" ../../packages/transport-leanin .)"; then
+	census_status=0
+else
+	census_status=$?
+fi
+if [ "$census_status" -ne 1 ]; then
+	if [ -n "$census_out" ]; then
+		echo "$census_out" >&2
+	fi
+	echo "transport: census expected zero deleted CPS finalizer references (grep status $census_status)" >&2
+	exit 1
+fi
+if ! grep -n 'finally do' ../../packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean >/dev/null; then
+	echo "transport: census did not find compiled finally do finalizer in Child.lean" >&2
+	exit 1
+fi
+echo "transport: census ok (control matched; zero Async.«finally» references; finally do present)"
 
 run_pair_check() {
 	local label="$1" record="$2" expected="$3"
