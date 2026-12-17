@@ -32,7 +32,9 @@ The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` cal
 resolves `.omp options` through `OmpRpc.Spawn.render`, passes `.custom argv env` verbatim,
 and schedules each hook's existing `EAsync IO.Error` action through the supplied executor
 inject and delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
-`withTimeout`, `BufReader` read path, and `ChildState` are unchanged. `pumpUntilSettled` and
+`BufReader` read path, and `ChildState` are unchanged, and armed reads use one
+`LeanIn.Runtime.timeoutRaw` race over the `readLineOnce` machine (the hand-written
+`withTimeoutExcept` continuation is deleted). `pumpUntilSettled` and
 `driveSession` are compiled `async def ... raises SessionError` machines over that interface
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
 `Session.teardown.run`; `runSession` keeps its outer structure and typed result
@@ -1204,9 +1206,9 @@ child's stdout, with `readLineCap := defaultMaxFrameBytes` (1048576,
 `OmpRpc/Wire.lean:29`), and the reader owns suffix retention (RU3).
 
 (a) **Budget-to-cap mapping.** The hook's armed budget (`readLine (some ms)`) remains a
-whole-read deadline: one `LeanIn.Runtime.withTimeout` wraps the single
-`BufReader.readLine r readLineCap` call, exactly as the prior read path wrapped its line
-assembly, so a deadline covers the whole read rather than restarting per refill (TX7 pins
+whole-read deadline: one `LeanIn.Runtime.timeoutRaw` race wraps the readLineOnce machine's
+single `BufReader.readLine r readLineCap` call, exactly as the prior read path wrapped its
+line assembly, so a deadline covers the whole read rather than restarting per refill (TX7 pins
 one deadline against a provably silent stream; TX8 pins an armed read returning a line
 before its deadline). `recvUntil`'s mandatory `maxLen` cap is fed `readLineCap`, the
 transport's per-line byte budget mirroring the wire's `defaultMaxFrameBytes` (1048576).
