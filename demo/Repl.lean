@@ -7,6 +7,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Net.BufReader
 import LeanIn.Net.Pipe
+import LeanIn.Net.SelfStdio
 import LeanIn.Async
 
 /-!
@@ -42,23 +43,6 @@ outer channel. Own mirror of the private helper in `OmpRpcTransport.LeanIn.Child
 private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
-/-- Write text as a flushed whole-send to the adopted stdout connection. -/
-private def writeOn (conn : LeanIn.Runtime.Conn) (text : String) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn :=
-    LeanIn.Net.Pipe.connectedStream
-  let bytes : ByteArray := text.toUTF8
-  let accepted ← stream.write conn bytes
-  if accepted != bytes.size then
-    throw (IO.userError s!"stdout write accepted {accepted} of {bytes.size} bytes")
-  let _ ← stream.flush conn
-  pure ()
-
-/-- Write one line as a flushed whole-send to the adopted stdout connection. -/
-private def sayOn (conn : LeanIn.Runtime.Conn) (line : String) :
-    LeanIn.Task.EAsync IO.Error Unit :=
-  writeOn conn (line ++ "\n")
 
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
@@ -99,10 +83,12 @@ private def reportEvent (conn : LeanIn.Runtime.Conn) (index : Nat)
   | .messageDelta messageId (.textDelta _ delta _) =>
       let (next, first) := stream.addDelta messageId delta
       if first then
-        let _ ← writeOn conn s!"A{index}: {delta}"
+        let _ ← LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream conn
+          (s!"A{index}: {delta}").toUTF8
         pure next
       else
-        let _ ← writeOn conn delta
+        let _ ← LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream conn
+          delta.toUTF8
         pure next
   | .messageDelivered messageId (.assistant message) =>
       let text := assistantText message
@@ -112,18 +98,23 @@ private def reportEvent (conn : LeanIn.Runtime.Conn) (index : Nat)
       else
         match streamedText with
         | none =>
-            let _ ← sayOn conn s!"A{index}: {text}"
+            let _ ← LeanIn.Net.SelfStdio.sendLine LeanIn.Net.Pipe.connectedStream conn
+              s!"A{index}: {text}"
             pure next
         | some streamed =>
             if streamed == text then
-              let _ ← writeOn conn "\n"
+              let _ ← LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream conn
+                "\n".toUTF8
               pure next
             else if !streamed.isEmpty then
-              let _ ← writeOn conn "\n"
-              let _ ← sayOn conn s!"A{index}: {text}"
+              let _ ← LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream conn
+                "\n".toUTF8
+              let _ ← LeanIn.Net.SelfStdio.sendLine LeanIn.Net.Pipe.connectedStream conn
+                s!"A{index}: {text}"
               pure next
             else
-              let _ ← writeOn conn s!"\nA{index}: {text}\n"
+              let _ ← LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream conn
+                (s!"\nA{index}: {text}\n").toUTF8
               pure next
   | .messageDelivered messageId _ =>
       pure (stream.take messageId).2
@@ -197,12 +188,13 @@ async def questionLoop (ops : HookInterface)
     (outConn : LeanIn.Runtime.Conn)
     (state : SessionDriverState) (index : Nat) :
     (SessionDriverState × Nat) raises SessionError := do
-  let prompted : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp push (writeOn outConn "> "))
+  let prompted : Except IO.Error Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Net.SelfStdio.sendWhole LeanIn.Net.Pipe.connectedStream outConn "> ".toUTF8))
   match prompted with
   | .error ioErr =>
       throw (.hookFailed s!"stdout prompt write failed: {ioErr}")
-  | .ok () =>
+  | .ok _ =>
       let readResult : Except IO.Error LeanIn.Net.RecvUntilResult :=
         await (LeanIn.Async.awaitOp push
           (LeanIn.Net.BufReader.readLine reader defaultMaxFrameBytes))
@@ -253,40 +245,29 @@ session, answer each question from stdin in order behind a `> ` prompt, guard an
 stretch, and tear the child down. -/
 async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
     UInt32 raises SessionError := do
-  let connResult : Except IO.Error LeanIn.Runtime.Conn :=
-    await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdin)
-  match connResult with
+  let readerResult : Except IO.Error
+      (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
+    await (LeanIn.Async.awaitOp push LeanIn.Net.SelfStdio.stdinReader)
+  match readerResult with
   | .error ioErr =>
       throw (.readFailed s!"stdin adoption failed: {ioErr}")
-  | .ok conn =>
-      let stdinConn : LeanIn.Runtime.Conn := conn
-      let readerAct : LeanIn.Task.EAsync IO.Error
-          (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
-        ioAct ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
-          stdinConn).toIO)
-      let readerResult : Except IO.Error
-          (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=
-        await (LeanIn.Async.awaitOp push readerAct)
-      match readerResult with
+  | .ok reader =>
+      let readerTyped : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn := reader
+      let outResult : Except IO.Error LeanIn.Runtime.Conn :=
+        await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)
+      match outResult with
       | .error ioErr =>
-          throw (.readFailed s!"stdin reader creation failed: {ioErr}")
-      | .ok reader =>
-          let readerTyped : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn := reader
-          let outResult : Except IO.Error LeanIn.Runtime.Conn :=
-            await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)
-          match outResult with
-          | .error ioErr =>
-              throw (.readFailed s!"stdout adoption failed: {ioErr}")
-          | .ok outConn =>
-              let outTyped : LeanIn.Runtime.Conn := outConn
-              let state0 : SessionDriverState := await (Session.handshake.run ops)
-              let outcome : SessionDriverState × Nat :=
-                await (questionLoop.run ops push readerTyped outTyped state0 1)
-              let settled : SessionDriverState :=
-                await (settleGuard.run ops push outTyped (outcome.2 - 1) outcome.1)
-              let _torn : SessionDriverState :=
-                await (Session.teardown.run ops 10000 settled)
-              return 0
+          throw (.readFailed s!"stdout adoption failed: {ioErr}")
+      | .ok outConn =>
+          let outTyped : LeanIn.Runtime.Conn := outConn
+          let state0 : SessionDriverState := await (Session.handshake.run ops)
+          let outcome : SessionDriverState × Nat :=
+            await (questionLoop.run ops push readerTyped outTyped state0 1)
+          let settled : SessionDriverState :=
+            await (settleGuard.run ops push outTyped (outcome.2 - 1) outcome.1)
+          let _torn : SessionDriverState :=
+            await (Session.teardown.run ops 10000 settled)
+          return 0
 
 /-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
 private def hookEAsync {α : Type}
