@@ -2,8 +2,9 @@
 
 A Lean 4 library for driving omp sessions over `omp --mode rpc`: a pure model of the
 protocol — the frame values, the wire codecs, and the session engine — and a concrete
-implementation that spawns `omp` as a subprocess and carries the protocol over its stdio
-with [LeanIn](https://github.com/scidonia/leanin).
+implementation that carries the protocol over child stdio — spawning `omp` as a
+subprocess or through a custom spawn plan (a sandbox wrapper, say) — or over a scripted
+bidirectional stream, all through [LeanIn](https://github.com/scidonia/leanin).
 
 The core package models the protocol as a pure state machine. Its protocol model
 (`OmpRpc.Value`, `OmpRpc.Message`, `OmpRpc.Wire`, `OmpRpc.Chunk`, `OmpRpc.Spawn`,
@@ -23,10 +24,11 @@ clock, not what the library sends or accepts.
 
 ## Status
 
-The 0.1.0 surface is complete. The root package ships the `OmpRpc` library: the root
+The 0.3.0 surface is complete. The root package ships the `OmpRpc` library: the root
 module `OmpRpc` re-exports `OmpRpc.Value` (tier-1 protocol values), `OmpRpc.Message`
 (tier-2 conversation content), `OmpRpc.Wire` (the JSONL frame codec), `OmpRpc.Chunk`
-(v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model), `OmpRpc.Engine` (the
+(v2 chunk reassembly), `OmpRpc.Spawn` (the spawn-options model, spawn plans, and the RPC-mode refusal
+utility), `OmpRpc.Engine` (the
 pure session engine), and `OmpRpc.Session` (the async long-lived session driver, with
 predicate-await combinators — `awaitEvent`, `awaitCompletion`, `awaitPromptSettlement` —
 over its event queue). The concrete
@@ -44,8 +46,11 @@ nix develop "path:$PWD" -c lake build
 Behavior is checked by seven areas under `tests/` — `wire`, `chunk`, `spawn`, `engine`,
 `session`, `message`, `transport` — each self-contained, with its own `run.sh` and a
 behavior contract at `tests/<area>/<area>-contract.md` that names the actor and the
-boundary every check drives. The `transport` area checks the concrete package against a
-fake child and includes a live `omp --mode rpc` handshake with no model call. The gate
+boundary every check drives. The `spawn` area pins spawn plans (`SpawnPlan`, the
+`refuseRpcFlags` utility) beside the renderer; the `transport` area checks the concrete
+package against a fake child, against a scripted in-memory stream (SX1–SX4), and against
+a scripted sandbox wrapper over `.custom` spawn plans (TX14–TX17), and includes a live
+`omp --mode rpc` handshake with no model call. The gate
 builds the library and runs every area in one command, exiting nonzero on the first
 failure:
 
@@ -60,7 +65,9 @@ library and the LeanIn transport: one child, one long-lived session, prompts in 
 each answer printed as it arrives, then a clean drain and a typed exit. The optional
 argument is the model pattern, passed to omp as its `--model` value; without it, omp's
 configured default answers. Running it drives a real model, so it is not part of the
-checks; only its build is.
+checks; only its build is. The transport carries the child's stdio by default; a
+`SpawnPlan` (`.custom argv env`) can point the same session at a sandbox wrapper or any
+program that speaks the rpc over its stdio.
 
 ```sh
 cd demo
@@ -82,7 +89,8 @@ A3: Both are simple factual questions unrelated to the repository.
 
 `demo/Repl.lean` reads questions from the program's own stdio — LeanIn's self-stdio
 carriers over its real stdin and stdout — and answers each through one live session,
-printing each answer line (`A<n>: ...`) as it arrives. An empty line or end of input ends
+streaming the model's deltas so the answer appears as it is generated, then printing the
+reconciled line (`A<n>: ...`) from the end frame. An empty line or end of input ends
 the loop; the child then tears down with a settle guard and the process exits 0. Like
 `session_demo`, the optional argument is the model pattern, passed to omp as its `--model`
 value; without it, omp's configured default answers. Interactive use on a terminal and
