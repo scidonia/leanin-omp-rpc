@@ -139,7 +139,7 @@ private def settledIn (events : List SessionEvent) : Bool :=
 /-- Pump the session until the settlement event arrives, writing assistant answers through
 the adopted stdout connection as they are delivered. A decode failure is recoverable and
 intake continues. -/
-async def settleLoop (ops : HookInterface)
+private async def settleLoop (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit) (outConn : LeanIn.Runtime.Conn)
     (index : Nat) (stream : StreamState) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
@@ -167,7 +167,7 @@ async def settleLoop (ops : HookInterface)
             recurse
 
 /-- Submit one question non-blockingly and pump until it settles. -/
-async def ask (ops : HookInterface)
+private async def ask (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit) (outConn : LeanIn.Runtime.Conn)
     (index : Nat) (question : String) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
@@ -182,7 +182,7 @@ async def ask (ops : HookInterface)
 order and incrementing the answer index. A `> ` prompt precedes each read. A nonempty
 end-of-input remainder is the final question. Returns the resulting state and the next
 answer index. -/
-async def questionLoop (ops : HookInterface)
+private async def questionLoop (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn)
     (outConn : LeanIn.Runtime.Conn)
@@ -229,7 +229,7 @@ async def questionLoop (ops : HookInterface)
 
 /-- Safety net after the question loop: if a settlement stretch is still open, pump until
 it closes before teardown. -/
-async def settleGuard (ops : HookInterface)
+private async def settleGuard (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit) (outConn : LeanIn.Runtime.Conn)
     (index : Nat) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
@@ -243,7 +243,7 @@ async def settleGuard (ops : HookInterface)
 /-- Adopt this process's own stdin and stdout under the carrier loop, handshake one live
 session, answer each question from stdin in order behind a `> ` prompt, guard any open
 stretch, and tear the child down. -/
-async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
+private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
     UInt32 raises SessionError := do
   let readerResult : Except IO.Error
       (LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn) :=

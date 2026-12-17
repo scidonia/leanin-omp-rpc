@@ -55,7 +55,7 @@ private def settledIn (events : List SessionEvent) : Bool :=
 /-- Pump the session until the settlement event arrives, writing assistant answers through
 the adopted stdout connection as they are delivered. A decode failure is recoverable and
 intake continues. -/
-async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
+private async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
     (outConn : LeanIn.Runtime.Conn) (index : Nat) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   let pumped : SessionPump × SessionDriverState :=
@@ -81,7 +81,7 @@ async def settleLoop (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO U
 
 /-- Write one question through the adopted stdout connection, submit it non-blockingly, and
 pump until it settles. -/
-async def ask (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
+private async def ask (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit)
     (outConn : LeanIn.Runtime.Conn) (index : Nat) (question : String)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   let asked : Except IO.Error Unit :=
@@ -119,7 +119,7 @@ private def hookEAsync {α : Type}
 /-- One child, one session: adopt this process's own stdout under the carrier machinery,
 handshake, three prompts in sequence (the third only answerable because the session
 carried the first two), clean drain and teardown. -/
-async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
+private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseIO Unit) :
     UInt32 raises SessionError := do
   let outResult : Except IO.Error LeanIn.Runtime.Conn :=
     await (LeanIn.Async.awaitOp push LeanIn.Runtime.selfStdout)

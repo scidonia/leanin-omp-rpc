@@ -466,7 +466,7 @@ structure SessionRunConfig where
 raises `SessionError.readFailed`, a recoverable decode failure is already recorded by the
 driver and intake continues, and a stepped line leaves the loop to the next pump until the
 stretch closes. -/
-async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
+private async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if !state.stretchOpen then
     return state
@@ -485,7 +485,7 @@ async def pumpUntilSettled (ops : HookInterface) (state : SessionDriverState) :
 /-- Walk one session lifecycle over the injected hooks: the ready/negotiate handshake, the
 configured prompt submission, intake until the prompt's settlement stretch closes, and
 teardown under `config.shutdownDeadlineMs`. -/
-async def driveSession (ops : HookInterface) (config : SessionRunConfig) :
+private async def driveSession (ops : HookInterface) (config : SessionRunConfig) :
     SessionDriverState raises SessionError := do
   let state : SessionDriverState := await (Session.handshake.run ops)
   let submitted : SessionDriverState :=
