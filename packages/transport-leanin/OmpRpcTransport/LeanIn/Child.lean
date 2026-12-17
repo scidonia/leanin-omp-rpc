@@ -8,7 +8,6 @@ import LeanIn.Net.Pipe
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Time
 import LeanIn.Sched.Executor
-import LeanIn.Task.Select
 import LeanIn.Task.Sync
 
 /-!
@@ -60,7 +59,12 @@ if the parent environment is unreadable or malformed), and calls `LeanIn.Net.Pro
 (the empty string), and the merged environment as `env := some ...`. The bracket runs as a
 concurrent task: its body stores the delivered `Process` in the hook state, releases the
 delivery semaphore, and parks on the finish semaphore; the spawn hook stores the bracket task
-handle and races delivery against the bracket's settlement with `LeanIn.Task.select!`. A
+handle and races delivery against the bracket's settlement in a compiled `async def` machine.
+The race uses leanin's first-wins `RawCell` wrapper pair: the `waitDelivery` and `waitBracket`
+wrapper machines each await one side (`Semaphore.acquire delivery` and
+`LeanIn.Task.Async.await bracketTask`) and funnel its result into one common `DeliveryRace`
+type (`.delivered` or `.settled`), racing one shared `LeanIn.Runtime.RawCell` created with an
+ascribed `RawCell.new` binding and joined with an ascribed `RawCell.await` binding. A
 delivery win means the child is launched and usable. A settlement win in that race window can
 only be a launch failure (the body completes only after `terminate` releases the finish
 semaphore): the failure becomes the detail string `SessionError.spawnFailed` carries through
@@ -199,55 +203,107 @@ private def resolvePlan (plan : SpawnPlan) :
       | .ok rendered => .ok (rendered.argv, rendered.env)
   | .custom argv env => .ok (argv, env)
 
+/-- The first-wins result of the delivery-versus-bracket race: either the child was delivered to
+the bracket body, or the bracket settled before delivery. -/
+private inductive DeliveryRace where
+  | delivered
+  | settled (outcome : BracketOutcome)
+
+/-- Delivery race wrapper: await the delivery semaphore and resolve the shared first-wins cell
+with `.delivered`. -/
+private async def waitDelivery (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (delivery : LeanIn.Task.Sync.Semaphore) (winner : LeanIn.Runtime.RawCell DeliveryRace) :
+    Unit := do
+  let _taken : Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Semaphore.acquire delivery))
+  await (LeanIn.Runtime.RawCell.resolve winner .delivered)
+  return ()
+
+/-- Bracket race wrapper: await the bracket task's settlement and resolve the shared first-wins
+cell with `.settled`. -/
+private async def waitBracket (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (bracketTask : LeanIn.Task.Task BracketOutcome)
+    (winner : LeanIn.Runtime.RawCell DeliveryRace) : Unit := do
+  let settled : BracketOutcome :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await bracketTask))
+  await (LeanIn.Runtime.RawCell.resolve winner (.settled settled))
+  return ()
+
 /-- The spawn hook: resolve the spawn plan, assemble the complete child environment, start the
 scoped-spawn bracket as a concurrent task, and race child delivery against bracket
 settlement. A launch failure maps to the hook's detail string and frees the parked delivery
 branch. -/
-private def openChild (plan : SpawnPlan) (state : IO.Ref ChildState) :
-    LeanIn.Task.EAsync IO.Error (Except String Unit) := do
+private async def openChild (push : LeanIn.Task.Item → BaseIO Unit)
+    (plan : SpawnPlan) (state : IO.Ref ChildState) : Except String Unit := do
   match resolvePlan plan with
-  | .error detail => pure (.error detail)
-  | .ok (argv, envDelta) =>
+  | .error detail => return .error detail
+  | .ok resolved =>
+      let argv : List String := resolved.1
+      let envDelta : List (String × String) := resolved.2
       match argv with
-      | [] => pure (.error "spawn plan produced an empty argv")
-      | file :: args => do
-          let envResult ← ioAct (childEnv envDelta)
+      | [] => return .error "spawn plan produced an empty argv"
+      | head :: tail =>
+          let file : String := head
+          let args : List String := tail
+          let envResult : Except EnvError (Array (String × String)) :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (childEnv envDelta)))
           match envResult with
-          | .error err => pure (.error (envErrorDetail err))
-          | .ok env => do
-              let delivery ← ioAct (LeanIn.Task.Sync.Semaphore.new 0)
-              let finish ← ioAct (LeanIn.Task.Sync.Semaphore.new 0)
-              let bracketTask ← LeanIn.Task.EAsync.ofAsync
-                (LeanIn.Task.Async.spawn
-                  (LeanIn.Net.Process.withSpawn file args.toArray "" (some env)
-                    (body := fun process => do
-                      let st ← ioAct state.get
-                      let reader ←
-                        match LeanIn.Net.Process.stdout process with
-                        | some stdout =>
-                            let created ← ioAct
-                              ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
-                                stdout).toIO)
-                            pure (some created)
-                        | none => pure none
-                      ioAct (state.set
-                        { st with process := some process, reader := reader })
-                      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-                      ioAct (delivery.release push)
-                      LeanIn.Task.EAsync.ofAsync finish.acquire)))
-              let st ← ioAct state.get
-              ioAct (state.set { st with bracket := some bracketTask, finish := some finish })
-              let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-              select!
-              | _ ← delivery.acquire => pure (.ok ())
-              | settled ← LeanIn.Task.Async.await bracketTask => do
-                  let detail :=
+          | .error err => return .error (envErrorDetail err)
+          | .ok envArray =>
+              let env : Array (String × String) := envArray
+              let delivery : LeanIn.Task.Sync.Semaphore :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Semaphore.new 0)))
+              let finish : LeanIn.Task.Sync.Semaphore :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Semaphore.new 0)))
+              let bracketTask : LeanIn.Task.Task BracketOutcome :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.spawn
+                    (LeanIn.Net.Process.withSpawn file args.toArray "" (some env)
+                      (body := fun process => do
+                        let st ← ioAct state.get
+                        let reader ←
+                          match LeanIn.Net.Process.stdout process with
+                          | some stdout =>
+                              let created ← ioAct
+                                ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
+                                  stdout).toIO)
+                              pure (some created)
+                          | none => pure none
+                        ioAct (state.set
+                          { st with process := some process, reader := reader })
+                        let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+                        ioAct (delivery.release push)
+                        LeanIn.Task.EAsync.ofAsync finish.acquire))))
+              let st : ChildState :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO state.get))
+              let _stored : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO
+                    (state.set { st with bracket := some bracketTask, finish := some finish })))
+              let winner : LeanIn.Runtime.RawCell DeliveryRace :=
+                await (LeanIn.Runtime.RawCell.new)
+              let _deliveryCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+                await (waitDelivery.spawn push () push delivery winner)
+              let _bracketCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+                await (waitBracket.spawn push () push bracketTask winner)
+              let outcome : DeliveryRace :=
+                await (LeanIn.Runtime.RawCell.await winner)
+              match outcome with
+              | .delivered => return .ok ()
+              | .settled settled =>
+                  let detail : String :=
                     match settled with
                     | .ok (.error err) => processSpawnErrorDetail err
                     | .ok (.ok ()) => "child spawn bracket settled before delivery"
                     | .error ioErr => s!"child spawn bracket failed before delivery: {ioErr}"
-                  ioAct (delivery.release push)
-                  pure (.error detail)
+                  let _released : Unit :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO (delivery.release push)))
+                  return .error detail
 
 /-- Write the whole buffer to `conn` through the connected-stream adapter, advancing by the
 count each completed write accepted. A zero accept, an over-reported accept, exhausting the
@@ -393,7 +449,7 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
     LeanIn.Net.Pipe.connectedStream
   pure
     { spawnFn := fun resume fail =>
-        runHookAction push (openChild plan state) resume fail
+        runHookAction push (openChild push plan state) resume fail
     , writeFn := fun bytes resume fail =>
         runHookAction push (do
           let st ← ioAct state.get
