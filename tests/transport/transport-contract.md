@@ -240,7 +240,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `extraArgs := [<fixtures/fake_lifecycle.jsonl>]`; `SessionRunConfig` with prompt message
   `"hello"` and `shutdownDeadlineMs := 10000`. Fixture frames: ready (v2 capability),
   negotiate response (id `"1"`), settled prompt result (id `"2"`).
-- **When:** `runSession options config`.
+- **When:** `runSession config`, where `config.spawn` is `.omp options`.
 - **Then:** `.ok finalState` where `finalState.events` is exactly
   `[.completed "1" "negotiate_protocol" <decoded negotiate response>,
   .promptCompleted "2" (.result true .completed none), .settled]`,
@@ -272,8 +272,9 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Boundary:** the public top-level runner; the typed error is the observable.
 - **Given:** fixture `fake_hold.jsonl` (same three frames); `extraArgs :=
   [<fixture path>, "--hold"]`; `shutdownDeadlineMs := 1000`.
-- **When:** `runSession options config` — the lifecycle proceeds to settlement, the
-  transport closes stdin, and the child holds its stdout open forever.
+- **When:** `runSession config` where `config.spawn` is `.omp` of those options — the
+  lifecycle proceeds to settlement, the transport closes stdin, and the child holds its
+  stdout open forever.
 - **Then:** `.error .shutdownDeadlineExpired` — the first armed drain read's deadline
   wins against a stream that provably produces no data (deterministic), and the run
   ends typed after the close.
@@ -515,7 +516,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   emits the ready frame, then blocks forever with no further stdout writes and no exit; the
   close precedes the emit so the failure is deterministic by construction rather than by
   timing.
-- **When:** `runSession options config`.
+- **When:** `runSession config`, where `config.spawn` is `.omp options`.
 - **Then:** `.error (.writeFailed detail)` with a nonempty `detail` — the negotiate write
   fails deterministically against the closed read end before any further read — and
   clean release: the child is provably alive until the reap runs, so a skipped reap would
@@ -573,7 +574,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   line, exit 0 at stdin EOF); loud exit-2 refusals when combined with `--hold`,
   `--drain-eof`, or `--close-stdin` (the refusal routes themselves unpinned, fake-child
   loud-error precedent).
-- **When:** `runSession options config`.
+- **When:** `runSession config`, where `config.spawn` is `.omp options`.
 - **Then:** `.error (.readFailed detail)` where `detail` contains the subject module's own
   marker `exceeded the read cap` with a nonempty remainder — the constructor bound
   exactly, the detail bound by the subject-produced marker substring (the same binding

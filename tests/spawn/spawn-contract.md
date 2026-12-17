@@ -1,9 +1,11 @@
-# Spawn renderer checks
+# Spawn plan checks
 
-The behavior checks under `tests/spawn/` drive the public `render` entry point of
-`OmpRpc.Spawn`. They are deterministic, read no files, and call no network, model, clock,
-or external process; every input is a constructed `SpawnOptions` value. `tests/spawn/run.sh`
-builds the library and check executable and exits nonzero on any mismatch.
+The behavior checks under `tests/spawn/` drive the public entry points of `OmpRpc.Spawn`:
+`render` and the RPC-mode refusal utility `refuseRpcFlags`. They are deterministic, read
+no files, and call no network, model, clock, or external process; every input is a
+constructed `SpawnOptions` value or a token list. `tests/spawn/run.sh` builds the library
+and both check executables (`spawn_check` and `spawn_plan_check`) and exits nonzero on any
+mismatch.
 
 ### G1 — Full-option golden
 

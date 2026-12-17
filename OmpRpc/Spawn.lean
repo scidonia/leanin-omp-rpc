@@ -1,10 +1,13 @@
 /-!
-# Spawn options
+# Spawn options and plans
 
 A pure model of the arguments and environment a host passes when spawning `omp` in
 `--mode rpc`. `render` turns a `SpawnOptions` value into a `RenderedSpawn`: the complete
 argument vector with the program name first, and an environment overlay the caller merges
-over the inherited parent environment.
+over the inherited parent environment. `SpawnPlan` wraps that render as the default
+`.omp` plan and adds `.custom argv env`, a pre-rendered command and environment delta
+passed through verbatim; `refuseRpcFlags` applies the RPC-mode token refusals to a
+wrapper-shaped argument vector without the renderer-owned `duplicateFlag` check.
 
 The renderer performs no I/O: it reads no environment, touches no filesystem, and imports
 no other module of this package.
