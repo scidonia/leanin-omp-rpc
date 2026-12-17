@@ -525,6 +525,29 @@ no further than the values it builds arguments from.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#steering",
+      "reason": "P28 spike: tracePair replay of a TX8-shaped exchange matches byte-exact with equal arm counts; census recommends demo SelfStdio adoption, transport writeAll/readLineOnce machine rewrites with timeoutRaw, and deleting the P17 visibility workaround (15 helpers private); keep-list covers CPS boundaries (openChild bracket, makeHooks shells, runSession finalizer). Owned set from the spike's request",
+      "changes": [
+        {
+          "item": "P29",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean",
+            "OmpRpc/Session.lean",
+            "tests/transport"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1174,7 +1197,11 @@ no further than the values it builds arguments from.
         "P28"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/"
+        "packages/transport-leanin",
+        "demo/Repl.lean",
+        "demo/SessionDemo.lean",
+        "OmpRpc/Session.lean",
+        "tests/transport"
       ],
       "profile": "Standard",
       "workflow": "build-first",
