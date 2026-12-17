@@ -23,9 +23,34 @@ the same way a `prompt`'s does). The engine's `correlatedResponse` outcome stays
 response path; the driver maps each response onto its submission record in the
 driver-side registry and emits exactly one completion or typed failure event per id.
 A duplicate terminator for an id already finished surfaces as a stale-completion event,
-never a second completion. Uncorrelated frames pass through as an observation. Engine
-yield, settled, and message-streaming outcomes — including each raw `messageDelta`
-event — pass through as typed queued events.
+never a second completion. Success responses are classified against a driver-side bind
+table mirroring the wire decoder's per-command response-data mapping: a success response
+whose decoded data does not bind to the submitted command's declared payload family
+emits a typed `completionRefused` event naming the command and the refusal detail
+instead of `completed`, while responses for commands outside the table pass through and
+`failure` responses keep their `failed` event. Uncorrelated frames pass through as an
+observation. Engine yield, settled, and message-streaming outcomes — including each raw
+`messageDelta` event — pass through as typed queued events. Engine tier-3 envelope
+outcomes pass through as `tier3Event` events carrying the event kind and the raw frame
+JSON unchanged.
+
+The decoded payload of a `completed` event is also available as a typed value.
+`Session.completedData?` returns the decoded `ResponseData`, and one
+`Session.completed<Family>?` accessor covers each distinct response-data payload family
+reachable from non-prompt tier-1 commands. Each accessor binds three things: the
+event's submitted command name, the response frame's own command name (which must match
+it), and the response payload constructor. For example, `Session.completedSessionState?`
+yields the `SessionState` of a `get_state` completion and `none` for any other command
+or payload family. Families shared by several commands (`completedEnabled?` for
+`set_slow_mode` and `set_ask_dialog`, `completedCancellation?` for `new_session`,
+`switch_session`, and `cancel_subagent`) bind the declared command set. No-data ack
+commands expose their typed shape through `Session.completedAck?`, which yields
+`some ()` only for a success completion from `steer`, `follow_up`, `abort`, `resume`,
+`abort_bash`, `set_steering_mode`, `set_follow_up_mode`, `set_interrupt_mode`,
+`set_auto_compaction`, `set_auto_retry`, `abort_retry`, `set_thinking_level`,
+`set_session_name`, `steer_subagent`, or `set_label` whose response carries the
+`noData` payload family, and `none` otherwise; `abort_and_prompt` stays outside that
+set under the prompt fence. The raw response frame remains on `SessionEvent.completed`.
 
 The engine's settled flag is sticky for a single prompt lifecycle; the driver owns
 settlement stretches per stretch in its own bookkeeping. A fresh prompt (or
@@ -56,22 +81,66 @@ opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 exactly-once correlation, and a cancelled `bash` submission completes once without
 disturbing the session.
 
-Over the injected `HookInterface` callbacks the machine driver spawns the child and
-walks the ready/negotiate handshake once (`Session.handshake`), submits caller commands
-non-blockingly (`Session.send`), and admits one incoming line per caller-driven
-`Session.pump` call. Every incoming line is decoded under the state's advertised frame
-limit and stepped through `Session.step`; engine replies are written immediately as one
-encoded JSONL line including its trailing newline, recoverable decode failures
-accumulate in `SessionDriverState.parseErrors`, and engine refusals surface typed as a
-raised `SessionError`.
+Over the injected `HookInterface` callbacks the machine driver spawns a frame source
+and walks the ready/negotiate handshake once (`Session.handshake`), writes bytes for
+caller commands non-blockingly (`Session.send`), and admits one incoming line per
+caller-driven `Session.pump` call. Every incoming line is read through the hook's
+mandatory line cap, decoded under the state's advertised frame limit, and stepped
+through `Session.step`; engine replies are written immediately as one encoded JSONL line
+including its trailing newline, recoverable decode failures accumulate in
+`SessionDriverState.parseErrors`, and engine refusals surface typed as a raised
+`SessionError`.
+
+The wait combinators `Session.awaitEvent`, `Session.awaitCompletion`, and
+`Session.awaitPromptSettlement` select over the same queued event stream and pump
+incoming lines until a match arrives. Each consumes only the matched event, preserving
+every other queued event in emission order. `awaitEvent` returns the first queued event
+satisfying a caller predicate. `awaitCompletion` returns the terminal completion event
+for a correlation id and never a stale terminator, refusing unknown or already-consumed
+ids typed. `awaitPromptSettlement` requires its prompt id to be an active stretch opener
+at invocation, accepts only a `.settled` event emitted after the wait began so an older
+buffered settlement cannot satisfy it, and refuses a rejected target prompt typed. A
+torn-down state with no queued match raises a typed refusal without another hook read,
+and end of stream ends a wait with a typed refusal rather than re-reading.
+
+`Session.attach` binds a rehydrated driver state to a freshly spawned frame source: it
+spawns the frame source, clears the rehydrated engine's `negotiated` flag so the frame
+source's `ready` frame re-runs the ready/negotiate handshake against the existing
+pending tables, then submits `open_session` for the requested session id and verifies
+the completion's decoded `OpenSessionResult.sessionId` matches it. Every other
+rehydrated field passes through unchanged, so in-flight commands and prompts resume by
+correlation without re-submission. A frame source that does not report the requested
+session id is refused typed as `SessionError.attachSessionUnknown`. A state already
+torn down is refused typed as `SessionError.submissionAfterTeardown` before any hook
+runs, including the spawn: the guard is attach's precondition on the rehydrated state,
+while the constructor is the submission path's own refusal.
+
+`Session.snapshot` serializes the rehydratable fields of a `SessionDriverState` to JSON
+and `Session.restore` rebuilds the state from that JSON: the engine's frame limit, next
+correlation id, pending command and prompt tables, negotiated/capability/settled flags,
+the assembler's reassembly cap, the in-flight message assemblies, the driver-side
+submission registry, the settlement stretch and openers, and the teardown flag. Each
+in-flight assistant message travels as the wire encoding of a `message_end` frame and is
+recovered through the public frame codec. A snapshot is valid only between complete
+intakes: a state whose chunk assembler holds a pending sequence cannot be captured
+faithfully (`ChunkAssembler.pending` is private), so restore resets the assembler to
+idle at the recorded reassembly cap. The queued observation events and typed parse
+errors are ephemeral and restore empty; the accumulator is rebuilt from the recorded
+message assemblies through `apply` over `.done` events, preserving entry order.
+Rebuilding through `.done` renumbers each restored assembly's content blocks from
+zero, so if the original stream used non-contiguous `contentIndex` values, subsequent
+deltas for that message target the renumbered blocks and the rebuilt assembly diverges;
+`message_end` remains authoritative and the engine's existing `messageMismatch`
+observation reports the divergence. Snapshots are exact for contiguous streams (the
+protocol's real shape, anchored by SS28-SS29).
 
 Teardown is precondition-guarded, never internally polling toward settlement:
 `Session.teardown` refuses typed while a settlement stretch is open or after teardown
-completed, with no hook call. After the final settle it closes stdin, drains the
-remaining lines to EOF under the caller's armed read budget, terminates the child
-exactly once (also after a fatal drain outcome), and marks the state torn down so every
-further submission is refused typed. The library ships no connector, no workflow, and no
-driving policy.
+completed, with no hook call. After the final settle it closes the write side, drains
+the remaining lines to EOF under the caller's armed read budget, tears down the frame
+source exactly once (also after a fatal drain outcome), and marks the state torn down
+so every further submission is refused typed. The library ships no connector, no
+workflow, and no driving policy.
 
 `SessionDriverState` is the driver's running state; `SessionState` (in `OmpRpc.Value`) is
 the protocol's `get_state` snapshot.
@@ -80,19 +149,58 @@ The driver layer compiles to `async def` machines over the injected hook interfa
 a typed raise channel whose raise type is `SessionError`.
 -/
 
-/-- One result of a hook read: a complete JSONL line's bytes without its trailing
-newline, end of stream, or an expired armed deadline. -/
+/-- One result of a hook read: one capped line's bytes without its trailing newline, end
+of stream, or an expired armed deadline. -/
 inductive SessionRead where
-  /-- One line's bytes, trailing newline excluded. -/
+  /-- One line's bytes with its trailing newline stripped: a terminating `\n` and at
+  most one `\r` immediately before it are removed, while a bare `\r` stays line
+  content. -/
   | line (bytes : ByteArray)
-  /-- The stream reached end of file. -/
+  /-- The stream reached end of file, with any nonempty remainder already delivered as
+  a final line. -/
   | eof
-  /-- An armed read's deadline expired before a line arrived. -/
+  /-- An armed read's deadline expired before a line arrived; the deadline wraps the
+  whole single read. -/
   | timedOut
   deriving BEq, Inhabited
 
 /-- The machine route's injected hook callbacks, each an IO-grounded CPS operation over a
-value continuation and an outer IO failure continuation. -/
+value continuation and an outer IO failure continuation. A `HookInterface`
+implementation supplies the transport shim contract — whatever carries the frames —
+through five operations:
+
+- `spawnFn` spawns a frame source (or binds an already-created one) and reports
+  `Except String Unit`; a refusal detail surfaces as `SessionError.spawnFailed`.
+- `writeFn` writes the given bytes verbatim to the frame sink, including a frame's
+  trailing newline, and reports `Except String Unit`; a refusal detail surfaces as
+  `SessionError.writeFailed`.
+- `readLineFn` reads one capped line under the optional armed budget and reports
+  `Except String SessionRead`; a read-failure detail surfaces as
+  `SessionError.readFailed`.
+- `closeStdinFn` closes the write side so no further bytes are written.
+- `terminateFn` tears down the frame source.
+
+Every implementation must satisfy the `readLineFn` contract:
+
+- Mandatory cap: every implementation reads under the mandatory cap `defaultMaxFrameBytes`,
+  the wire protocol's default maximum frame size; a line that reaches the cap without a
+  newline is refused as a typed read failure and never retried.
+- Suffix retention: the implementation owns suffix retention across reads, so bytes
+  delivered past a line terminator belong to the next read without a separate line
+  buffer or pending list.
+- Trailing newline: the returned line's bytes exclude its trailing newline; a `\r\n`
+  terminator has both bytes stripped while a bare `\r` is preserved as line content.
+- End of stream (lenient policy): at end of stream a nonempty remainder is delivered as
+  one final line, byte-for-byte, and subsequent reads report `eof`; an empty remainder
+  reports `eof` directly.
+- Armed budget: an armed read's budget wraps the whole single read — not each refill —
+  in one deadline, and expiry before a line arrives yields `SessionRead.timedOut`; an
+  unarmed read has no deadline.
+- Typed failures: a read failure is the `Except` error's detail string, never a
+  `SessionRead` value.
+
+The callbacks are called sequentially by the driver; no concurrent per-direction
+operation is required or observable. -/
 structure HookInterface where
   spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
   writeFn :
@@ -147,6 +255,10 @@ inductive SessionEvent where
   /-- One command failed: the correlation id, the command name it was submitted under,
   and the failure detail carried by the response. -/
   | failed (command : String) (id : String) (error : Option String) (code : Option String)
+  /-- A success response whose decoded data does not bind to the submitted command's
+  declared payload family: the correlation id, the submitted command name, and the parse
+  refusal detail. -/
+  | completionRefused (id : String) (command : String) (detail : String)
   /-- A duplicate or late terminator for an id already finished; no second completion is
   emitted. -/
   | staleCompletion (id : String) (command : String) (frame : Frame)
@@ -167,6 +279,10 @@ inductive SessionEvent where
   | messageMismatch (messageId : Option String) (assembled : AssistantMessage)
   /-- A streamed message update's raw typed event keyed by optional `messageId`. -/
   | messageDelta (messageId : Option String) (event : AssistantMessageEvent)
+  /-- A tier-3 protocol event passed through from the engine: the typed event kind and
+  the raw frame JSON exactly as `Frame.unknown_frame` carries it, the whole frame object
+  including its `type` member, lossless. -/
+  | tier3Event (kind : Tier3EventKind) (payload : Lean.Json)
   deriving BEq, Inhabited
 
 /-- A typed refusal from the session driver surface. -/
@@ -177,7 +293,7 @@ inductive SessionError where
   | submissionAfterTeardown
   /-- A teardown attempt arrived after teardown already completed. -/
   | teardownAfterTeardown
-  /-- The spawn hook failed to start the child. -/
+  /-- The spawn hook failed to spawn the frame source. -/
   | spawnFailed (detail : String)
   /-- The write hook failed to write a frame. -/
   | writeFailed (detail : String)
@@ -187,9 +303,27 @@ inductive SessionError where
   | shutdownDeadlineExpired
   /-- The engine refused a frame or a request. -/
   | engineFailed (error : EngineError)
+  /-- The freshly spawned frame source's `open_session` completion did not report the
+  requested session id: the bind failed, was refused, or decoded to a different
+  session id. -/
+  | attachSessionUnknown (sessionId : String)
   /-- The raw machine-level failure carrier for an `IO.Error` entering the raise
   channel through `IntoRaise`. -/
   | hookFailed (detail : String)
+  /-- An await found no matching queued event on a torn-down state. -/
+  | awaitAfterTeardown
+  /-- The stream reached end of file before a matching event arrived. -/
+  | awaitEndOfStream
+  /-- No submission is registered under the awaited correlation id. -/
+  | completionUnknown (id : String)
+  /-- The awaited correlation id already reached its terminal response and its
+  completion event is no longer queued. -/
+  | completionAlreadyFinished (id : String)
+  /-- The awaited prompt id is not an active stretch opener. -/
+  | promptNotActive (id : String)
+  /-- The awaited prompt was not accepted: the id, failure detail, and optional code
+  carried by its `promptNotAccepted` event. -/
+  | promptRejected (id : String) (error : Option String) (code : Option String)
   deriving BEq, Repr, Inhabited
 
 /-- Map every raw `IO.Error` entering a session machine's raise channel exactly once to
@@ -218,8 +352,23 @@ instance : LeanIn.Runtime.OutOfRaise SessionError where
         IO.userError "SessionError.shutdownDeadlineExpired"
     | .engineFailed error =>
         IO.userError s!"SessionError.engineFailed {reprStr error}"
+    | .attachSessionUnknown sessionId =>
+        IO.userError s!"SessionError.attachSessionUnknown {sessionId}"
     | .hookFailed detail =>
         IO.userError s!"SessionError.hookFailed {detail}"
+    | .awaitAfterTeardown =>
+        IO.userError "SessionError.awaitAfterTeardown"
+    | .awaitEndOfStream =>
+        IO.userError "SessionError.awaitEndOfStream"
+    | .completionUnknown id =>
+        IO.userError s!"SessionError.completionUnknown {id}"
+    | .completionAlreadyFinished id =>
+        IO.userError s!"SessionError.completionAlreadyFinished {id}"
+    | .promptNotActive id =>
+        IO.userError s!"SessionError.promptNotActive {id}"
+    | .promptRejected id error code =>
+        IO.userError
+          s!"SessionError.promptRejected {id} error={reprStr error} code={reprStr code}"
 
 /-- One caller-facing tier-1 command request. Every constructor renders to its public
 `Frame` constructor with an engine-assigned correlation id. `negotiate_protocol` is
@@ -374,6 +523,266 @@ inductive SessionPump where
   deriving BEq, Inhabited
 
 namespace Session
+
+/-- The decoded payload of a `SessionEvent.completed` observation, when the event is a
+success response carrying its decoded data. -/
+def completedData? : SessionEvent → Option ResponseData
+  | .completed _ _ (.response _ _ true data _ _) => some data
+  | _ => none
+
+/-- The decoded payload of a completed event whose submitted command name is one of
+`commands` and whose success response frame names the same command. -/
+private def completedPayloadFor? (commands : List String) (event : SessionEvent) :
+    Option ResponseData :=
+  match event with
+  | .completed _ eventCommand (.response _ frameCommand true data _ _) =>
+      if commands.contains eventCommand && frameCommand == eventCommand then
+        some data
+      else
+        none
+  | _ => none
+
+/-- Extract one payload constructor family from a completed event whose command name is
+in `commands`. -/
+private def selectCompleted (commands : List String)
+    (select : ResponseData → Option α) (event : SessionEvent) : Option α :=
+  match completedPayloadFor? commands event with
+  | some data => select data
+  | none => none
+
+/-- The `SessionState` of a `get_state` completion, binding the command name and the
+`sessionState` payload family. -/
+def completedSessionState? (event : SessionEvent) : Option SessionState :=
+  selectCompleted ["get_state"] (fun
+    | .sessionState state => some state
+    | _ => none) event
+
+/-- The `BashResult` of a `bash` completion, binding the command name and the
+`bashResult` payload family. -/
+def completedBashResult? (event : SessionEvent) : Option BashResult :=
+  selectCompleted ["bash"] (fun
+    | .bashResult result => some result
+    | _ => none) event
+
+/-- The `SubagentSnapshot` list of a `get_subagents` completion, binding the command
+name and the `subagents` payload family. -/
+def completedSubagents? (event : SessionEvent) : Option (List SubagentSnapshot) :=
+  selectCompleted ["get_subagents"] (fun
+    | .subagents subagents => some subagents
+    | _ => none) event
+
+/-- The `CancellationResult` of a `new_session`, `switch_session`, or
+`cancel_subagent` completion, binding the command set and the `cancellation` payload
+family. -/
+def completedCancellation? (event : SessionEvent) : Option CancellationResult :=
+  selectCompleted ["new_session", "switch_session", "cancel_subagent"] (fun
+    | .cancellation result => some result
+    | _ => none) event
+
+/-- The `enabled` flag of a `set_slow_mode` or `set_ask_dialog` completion, binding the
+command set and the `enabled` payload family. -/
+def completedEnabled? (event : SessionEvent) : Option Bool :=
+  selectCompleted ["set_slow_mode", "set_ask_dialog"] (fun
+    | .enabled enabled => some enabled
+    | _ => none) event
+
+/-- The `RemoveQueuedMessageResult` of a `remove_queued_message` completion, binding the
+command name and the `removeQueuedMessage` payload family. -/
+def completedRemoveQueuedMessage? (event : SessionEvent) :
+    Option RemoveQueuedMessageResult :=
+  selectCompleted ["remove_queued_message"] (fun
+    | .removeQueuedMessage result => some result
+    | _ => none) event
+
+/-- The `PromoteQueuedMessageResult` of a `promote_queued_message` completion, binding
+the command name and the `promoteQueuedMessage` payload family. -/
+def completedPromoteQueuedMessage? (event : SessionEvent) :
+    Option PromoteQueuedMessageResult :=
+  selectCompleted ["promote_queued_message"] (fun
+    | .promoteQueuedMessage result => some result
+    | _ => none) event
+
+/-- The `AbortAndRestoreQueueResult` of an `abort_and_restore_queue` completion, binding
+the command name and the `abortAndRestoreQueue` payload family. -/
+def completedAbortAndRestoreQueue? (event : SessionEvent) :
+    Option AbortAndRestoreQueueResult :=
+  selectCompleted ["abort_and_restore_queue"] (fun
+    | .abortAndRestoreQueue result => some result
+    | _ => none) event
+
+/-- The aborted flag of an `abort_and_deliver_queue` completion, binding the command
+name and the `abortAndDeliverQueue` payload family. -/
+def completedAbortAndDeliverQueue? (event : SessionEvent) : Option Bool :=
+  selectCompleted ["abort_and_deliver_queue"] (fun
+    | .abortAndDeliverQueue aborted => some aborted
+    | _ => none) event
+
+/-- The dropped count of a `clear_context` completion, binding the command name and the
+`clearContext` payload family. -/
+def completedClearContext? (event : SessionEvent) : Option Float :=
+  selectCompleted ["clear_context"] (fun
+    | .clearContext droppedCount => some droppedCount
+    | _ => none) event
+
+/-- The `OpenSessionResult` of an `open_session` completion, binding the command name
+and the `openSession` payload family. -/
+def completedOpenSession? (event : SessionEvent) : Option OpenSessionResult :=
+  selectCompleted ["open_session"] (fun
+    | .openSession result => some result
+    | _ => none) event
+
+/-- The `FastModeResult` of a `set_fast_mode` completion, binding the command name and
+the `fastMode` payload family. -/
+def completedFastMode? (event : SessionEvent) : Option FastModeResult :=
+  selectCompleted ["set_fast_mode"] (fun
+    | .fastMode result => some result
+    | _ => none) event
+
+/-- The optional `ThinkingLevelCycleResult` of a `cycle_thinking_level` completion,
+binding the command name and the `thinkingLevelCycle` payload family. -/
+def completedThinkingLevelCycle? (event : SessionEvent) :
+    Option (Option ThinkingLevelCycleResult) :=
+  selectCompleted ["cycle_thinking_level"] (fun
+    | .thinkingLevelCycle result => some result
+    | _ => none) event
+
+/-- The available thinking levels of a `get_available_thinking_levels` completion,
+binding the command name and the `availableThinkingLevels` payload family. -/
+def completedAvailableThinkingLevels? (event : SessionEvent) :
+    Option (List ThinkingLevel) :=
+  selectCompleted ["get_available_thinking_levels"] (fun
+    | .availableThinkingLevels levels => some levels
+    | _ => none) event
+
+/-- The `CacheWarmingMode` of a `set_cache_warming` completion, binding the command
+name and the `cacheWarmingMode` payload family. -/
+def completedCacheWarmingMode? (event : SessionEvent) : Option CacheWarmingMode :=
+  selectCompleted ["set_cache_warming"] (fun
+    | .cacheWarmingMode mode => some mode
+    | _ => none) event
+
+/-- The held and unknown lease ids of a `get_session_lease` completion, binding the
+command name and the `sessionLease` payload family. -/
+def completedSessionLease? (event : SessionEvent) :
+    Option (List String × List String) :=
+  selectCompleted ["get_session_lease"] (fun
+    | .sessionLease held unknown => some (held, unknown)
+    | _ => none) event
+
+/-- The `GoalResult` of a `goal` completion, binding the command name and the `goal`
+payload family. -/
+def completedGoal? (event : SessionEvent) : Option GoalResult :=
+  selectCompleted ["goal"] (fun
+    | .goal result => some result
+    | _ => none) event
+
+/-- The todo phases of a `set_todos` completion, binding the command name and the `todos`
+payload family. -/
+def completedTodos? (event : SessionEvent) : Option (List TodoPhase) :=
+  selectCompleted ["set_todos"] (fun
+    | .todos phases => some phases
+    | _ => none) event
+
+/-- The event filter and message-update filter of a `set_event_filter` completion,
+binding the command name and the `eventFilter` payload family. -/
+def completedEventFilter? (event : SessionEvent) :
+    Option (Option (List String) × Option MessageUpdates) :=
+  selectCompleted ["set_event_filter"] (fun
+    | .eventFilter events messageUpdates => some (events, messageUpdates)
+    | _ => none) event
+
+/-- The hosted tool names of a `set_host_tools` completion, binding the command name and
+the `hostTools` payload family. -/
+def completedHostTools? (event : SessionEvent) : Option (List String) :=
+  selectCompleted ["set_host_tools"] (fun
+    | .hostTools toolNames => some toolNames
+    | _ => none) event
+
+/-- The hosted URI schemes of a `set_host_uri_schemes` completion, binding the command
+name and the `uriSchemes` payload family. -/
+def completedUriSchemes? (event : SessionEvent) : Option (List String) :=
+  selectCompleted ["set_host_uri_schemes"] (fun
+    | .uriSchemes schemes => some schemes
+    | _ => none) event
+
+/-- The subscription level of a `set_subagent_subscription` completion, binding the
+command name and the `subagentSubscription` payload family. -/
+def completedSubagentSubscription? (event : SessionEvent) :
+    Option SubagentSubscriptionLevel :=
+  selectCompleted ["set_subagent_subscription"] (fun
+    | .subagentSubscription level => some level
+    | _ => none) event
+
+/-- The selected `ModelInfo` of a `set_model` completion, binding the command name and
+the `model` payload family. -/
+def completedModel? (event : SessionEvent) : Option ModelInfo :=
+  selectCompleted ["set_model"] (fun
+    | .model result => some result
+    | _ => none) event
+
+/-- The optional `ModelCycleResult` of a `cycle_model` completion, binding the command
+name and the `modelCycle` payload family. -/
+def completedModelCycle? (event : SessionEvent) :
+    Option (Option ModelCycleResult) :=
+  selectCompleted ["cycle_model"] (fun
+    | .modelCycle result => some result
+    | _ => none) event
+
+/-- The available models of a `get_available_models` completion, binding the command name
+and the `models` payload family. -/
+def completedModels? (event : SessionEvent) : Option (List ModelInfo) :=
+  selectCompleted ["get_available_models"] (fun
+    | .models models => some models
+    | _ => none) event
+
+/-- The `ModelPickerResult` of a `get_model_picker` completion, binding the command name
+and the `modelPicker` payload family. -/
+def completedModelPicker? (event : SessionEvent) : Option ModelPickerResult :=
+  selectCompleted ["get_model_picker"] (fun
+    | .modelPicker result => some result
+    | _ => none) event
+
+/-- The available slash commands of a `get_available_commands` completion, binding the
+command name and the `slashCommands` payload family. -/
+def completedSlashCommands? (event : SessionEvent) :
+    Option (List AvailableSlashCommand) :=
+  selectCompleted ["get_available_commands"] (fun
+    | .slashCommands commands => some commands
+    | _ => none) event
+
+/-- The `SessionStats` of a `get_session_stats` completion, binding the command name and
+the `sessionStats` payload family. -/
+def completedSessionStats? (event : SessionEvent) : Option SessionStats :=
+  selectCompleted ["get_session_stats"] (fun
+    | .sessionStats stats => some stats
+    | _ => none) event
+
+/-- The messages of a `get_messages` completion, binding the command name and the
+`getMessages` payload family. -/
+def completedMessages? (event : SessionEvent) : Option (List AgentMessage) :=
+  selectCompleted ["get_messages"] (fun
+    | .getMessages messages => some messages
+    | _ => none) event
+
+/-- The `MessagesPage` of a `get_messages_page` completion, binding the command name and
+the `messagesPage` payload family. -/
+def completedMessagesPage? (event : SessionEvent) : Option MessagesPage :=
+  selectCompleted ["get_messages_page"] (fun
+    | .messagesPage page => some page
+    | _ => none) event
+
+/-- The data-less ack of a no-data command completion, binding the event's command name
+to the ack command set, the response frame's command name to it, and the payload family
+to `noData`. `abort_and_prompt` stays outside the set under the prompt fence. -/
+def completedAck? (event : SessionEvent) : Option Unit :=
+  selectCompleted
+    ["steer", "follow_up", "abort", "resume", "abort_bash", "set_steering_mode",
+     "set_follow_up_mode", "set_interrupt_mode", "set_auto_compaction",
+     "set_auto_retry", "abort_retry", "set_thinking_level", "set_session_name",
+     "steer_subagent", "set_label"]
+    (fun
+      | .noData => some ()
+      | _ => none) event
 
 /-- Render one caller-facing request to its command name and public frame under `id`. -/
 private def renderCommand (id : String) : SessionRequest → String × Frame
@@ -536,17 +945,119 @@ private def markFinished (id : String) (entries : List (String × SubmissionReco
   entries.map fun entry =>
     if entry.1 == id then (entry.1, { entry.2 with status := .finished }) else entry
 
+/-- The command name carried by a response frame, when the frame is a response. -/
+private def responseFrameCommand? : Frame → Option String
+  | .response _ command _ _ _ _ => some command
+  | _ => none
+
 /-- The correlation id carried by a correlated terminator frame, when present. -/
 private def terminatorId? : Frame → Option String
   | .response (some id) _ _ _ _ _ => some id
   | .prompt_result (some id) _ _ _ _ => some id
   | _ => none
 
+/-- Constructor identity of a decoded response-data payload, used to bind a success
+response's data to the family its submitted command declares. -/
+private def responseDataFamily : ResponseData → String
+  | .noData => "noData"
+  | .raw _ => "raw"
+  | .negotiateProtocol _ => "negotiateProtocol"
+  | .promptAck _ => "promptAck"
+  | .removeQueuedMessage _ => "removeQueuedMessage"
+  | .promoteQueuedMessage _ => "promoteQueuedMessage"
+  | .abortAndDeliverQueue _ => "abortAndDeliverQueue"
+  | .abortAndRestoreQueue _ => "abortAndRestoreQueue"
+  | .cancellation _ => "cancellation"
+  | .clearContext _ => "clearContext"
+  | .openSession _ => "openSession"
+  | .sessionState _ => "sessionState"
+  | .fastMode _ => "fastMode"
+  | .enabled _ => "enabled"
+  | .thinkingLevelCycle _ => "thinkingLevelCycle"
+  | .availableThinkingLevels _ => "availableThinkingLevels"
+  | .cacheWarmingMode _ => "cacheWarmingMode"
+  | .sessionLease _ _ => "sessionLease"
+  | .goal _ => "goal"
+  | .todos _ => "todos"
+  | .eventFilter _ _ => "eventFilter"
+  | .hostTools _ => "hostTools"
+  | .uriSchemes _ => "uriSchemes"
+  | .subagentSubscription _ => "subagentSubscription"
+  | .model _ => "model"
+  | .modelCycle _ => "modelCycle"
+  | .models _ => "models"
+  | .modelPicker _ => "modelPicker"
+  | .slashCommands _ => "slashCommands"
+  | .sessionStats _ => "sessionStats"
+  | .bashResult _ => "bashResult"
+  | .subagents _ => "subagents"
+  | .getMessages _ => "getMessages"
+  | .messagesPage _ => "messagesPage"
+
+/-- Declared response-data constructor family for a submitted command name, mirroring
+`decodeResponseData` in `OmpRpc.Wire`. `none` marks commands outside the bind table and
+the prompt command family, whose response handling is unchanged. -/
+private def declaredResponseDataFamily? : String → Option String
+  | "negotiate_protocol" => some "negotiateProtocol"
+  | "remove_queued_message" => some "removeQueuedMessage"
+  | "promote_queued_message" => some "promoteQueuedMessage"
+  | "abort_and_restore_queue" => some "abortAndRestoreQueue"
+  | "abort_and_deliver_queue" => some "abortAndDeliverQueue"
+  | "bash" => some "bashResult"
+  | "get_state" => some "sessionState"
+  | "set_fast_mode" => some "fastMode"
+  | "set_slow_mode" => some "enabled"
+  | "set_cache_warming" => some "cacheWarmingMode"
+  | "cycle_thinking_level" => some "thinkingLevelCycle"
+  | "get_available_thinking_levels" => some "availableThinkingLevels"
+  | "set_ask_dialog" => some "enabled"
+  | "new_session" | "switch_session" | "cancel_subagent" => some "cancellation"
+  | "open_session" => some "openSession"
+  | "clear_context" => some "clearContext"
+  | "get_session_lease" => some "sessionLease"
+  | "get_subagents" => some "subagents"
+  | "goal" => some "goal"
+  | "set_todos" => some "todos"
+  | "set_event_filter" => some "eventFilter"
+  | "set_host_tools" => some "hostTools"
+  | "set_host_uri_schemes" => some "uriSchemes"
+  | "set_subagent_subscription" => some "subagentSubscription"
+  | "set_model" => some "model"
+  | "cycle_model" => some "modelCycle"
+  | "get_available_models" => some "models"
+  | "get_model_picker" => some "modelPicker"
+  | "get_available_commands" => some "slashCommands"
+  | "get_session_stats" => some "sessionStats"
+  | "get_messages" => some "getMessages"
+  | "get_messages_page" => some "messagesPage"
+  -- No-data commands (`steer`, `follow_up`, `abort`, `resume`, `abort_bash`, the
+  -- `set_*` ack family, and the other commands whose success response declares no
+  -- `data` member), prompt commands, and commands outside the table declare no payload
+  -- to bind; their success responses keep their existing completion passthrough.
+  | _ => none
+
+/-- Check that a success response's decoded data binds to the family declared by the
+submitted command name. Commands outside the table accept any decoded data. -/
+private def bindResponseData (command : String) (data : ResponseData) :
+    Except String Unit :=
+  match declaredResponseDataFamily? command with
+  | none => .ok ()
+  | some expected =>
+      let actual := responseDataFamily data
+      if actual == expected then
+        .ok ()
+      else
+        .error s!"response data for command '{command}' does not bind to its declared \
+          payload family: expected {expected}, got {actual}"
+
 /-- Completion or typed-failure event(s) for a response frame under its command name. -/
 private def responseEvents (id command : String) (response : Frame) :
     List SessionEvent :=
   match response with
-  | .response _ _ true _ _ _ => [.completed id command response]
+  | .response _ _ true data _ _ =>
+      match bindResponseData command data with
+      | .ok () => [.completed id command response]
+      | .error detail => [.completionRefused id command detail]
   | .response _ _ false _ error code => [.failed command id error code]
   | _ => [.completed id command response]
 
@@ -578,6 +1089,7 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
           | .finished =>
               (state, [.staleCompletion id record.command response])
       | none =>
+          let command := (responseFrameCommand? response).getD command
           (state, responseEvents id command response)
   | .promptCompleted id completion =>
       (state, [.promptCompleted id completion])
@@ -616,6 +1128,8 @@ private def foldOutcome (state : SessionDriverState) (inFrame : Frame)
       (state, [.messageMismatch messageId assembled])
   | .messageDelta messageId event =>
       (state, [.messageDelta messageId event])
+  | .tier3Event kind payload =>
+      (state, [.tier3Event kind payload])
 
 /-- Feed one decoded incoming frame through the engine and append the resulting typed
 events to the state's observation queue, returning this step's events, engine replies,
@@ -624,8 +1138,8 @@ and next state.
 A per-command response correlates to its submission record and emits exactly one
 completion or typed failure event; a duplicate terminator for a finished id surfaces as
 a stale-completion event; an uncorrelated frame passes through as an observation; yield,
-settled, and message outcomes pass through as typed events. An engine refusal surfaces
-as `SessionError.engineFailed`. -/
+settled, message, and tier-3 envelope outcomes pass through as typed events. An engine
+refusal surfaces as `SessionError.engineFailed`. -/
 def step (state : SessionDriverState) (frame : Frame) :
     Except SessionError SessionStep :=
   match Engine.step state.engine frame with
@@ -691,9 +1205,9 @@ async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
                 let state := stepped.state
                 recurse
 
-/-- Start the child and walk the ready/negotiate handshake once over the injected
-hooks. A spawn failure raises `SessionError.spawnFailed` without running any other
-hook; hook failures raise `writeFailed`/`readFailed`; engine refusals raise
+/-- Spawn the frame source and walk the ready/negotiate handshake once over the
+injected hooks. A spawn failure raises `SessionError.spawnFailed` without running any
+other hook; hook failures raise `writeFailed`/`readFailed`; engine refusals raise
 `engineFailed`. Recoverable decode failures accumulate in `parseErrors` while the
 handshake continues. -/
 async def handshake (ops : HookInterface) : SessionDriverState raises SessionError := do
@@ -747,6 +1261,135 @@ async def pump (ops : HookInterface) (state : SessionDriverState) :
                 await (writeFrames.run ops stepped.replies)
               return (.line stepped.events stepped.replies, stepped.state)
 
+/-! ## Event wait combinators -/
+
+/-- Whether `event` is a terminal completion for correlation `id`: a completed, failed,
+or refused completion, a prompt's terminal completion, or a prompt rejection. A
+duplicate or stale terminator never matches. -/
+private def completionMatches (id : String) : SessionEvent → Bool
+  | .completed eventId _ _ => eventId == id
+  | .failed _ eventId _ _ => eventId == id
+  | .completionRefused eventId _ _ => eventId == id
+  | .promptCompleted eventId _ => eventId == id
+  | .promptNotAccepted eventId _ _ => eventId == id
+  | _ => false
+
+/-- Remove the first event satisfying `predicate`, preserving every other queued event in
+its original order. -/
+private def takeFirstMatch (predicate : SessionEvent → Bool) :
+    List SessionEvent → Option (SessionEvent × List SessionEvent)
+  | [] => none
+  | event :: rest =>
+      if predicate event then
+        some (event, rest)
+      else
+        match takeFirstMatch predicate rest with
+        | some (matched, remaining) => some (matched, event :: remaining)
+        | none => none
+
+/-- Whether `event` satisfies a prompt-settlement wait for `id`: any settlement, or the
+target prompt's own rejection. -/
+private def promptSettlementMatches (id : String) : SessionEvent → Bool
+  | .settled => true
+  | .promptNotAccepted eventId _ _ => eventId == id
+  | _ => false
+
+/-- Whether the engine still owes the terminal prompt completion for `id`: the prompt is
+in the pending-prompt table awaiting its result, even if its response already finished
+the submission record. -/
+private def promptStillAwaitingResult (id : String) (state : SessionDriverState) : Bool :=
+  state.engine.pendingPrompts.any fun entry =>
+    entry.1 == id && entry.2 == PromptProgress.awaitingResult
+
+/-- Await the next queued event satisfying `predicate`, pumping incoming lines until one
+is observed.
+
+The wait inspects the state's queued events in emission order and returns the first
+matching event with the next state, removing only that event; every other queued event
+stays in its original order. When no queued event matches, one line is pumped through
+`Session.pump` (decoded, stepped, engine replies written immediately) and the wait
+repeats, so each matching observation is consumed exactly once. A torn-down state with no
+queued match raises `SessionError.awaitAfterTeardown` without reading a hook; end of
+stream raises `SessionError.awaitEndOfStream` rather than re-reading. -/
+async def awaitEvent (ops : HookInterface) (state : SessionDriverState)
+    (predicate : SessionEvent → Bool) :
+    SessionEvent × SessionDriverState raises SessionError := do
+  match takeFirstMatch predicate state.events with
+  | some (event, remaining) =>
+      return (event, { state with events := remaining })
+  | none =>
+      if state.tornDown then
+        throw (.awaitAfterTeardown)
+      else
+        let pumped : SessionPump × SessionDriverState :=
+          await (pump.run ops state)
+        match pumped.1 with
+        | .eof => throw (.awaitEndOfStream)
+        | .parseError _ =>
+            let state := pumped.2
+            recurse
+        | .line _ _ =>
+            let state := pumped.2
+            recurse
+
+/-- Await the terminal completion for correlation `id`, pumping incoming lines until it is
+observed.
+
+A matching event is the `completed`, `failed`, `completionRefused`, `promptCompleted`,
+or `promptNotAccepted` event carrying `id`; a `staleCompletion` for the id never
+satisfies the wait. It returns the first ID-matched completion or terminal outcome in
+the queue and does not promise that the prompt's stretch has settled. The queued events
+are checked first, so a completion already observed is returned once even when the
+submission registry already marks the id finished, and only that event is removed. An
+unknown id raises `SessionError.completionUnknown`, and an id whose terminal event is no
+longer queued after finishing raises `SessionError.completionAlreadyFinished` instead
+of waiting for a completion that cannot arrive; a prompt whose response finished the
+submission record but whose pending-prompt entry still awaits its result keeps waiting
+for its `.promptCompleted`. Teardown and end-of-stream refusals match
+`Session.awaitEvent`. -/
+async def awaitCompletion (ops : HookInterface) (state : SessionDriverState)
+    (id : String) : SessionEvent × SessionDriverState raises SessionError := do
+  match findSubmission id state.submissions with
+  | none => throw (.completionUnknown id)
+  | some record =>
+      if record.status == .finished
+          && !state.events.any (completionMatches id)
+          && !promptStillAwaitingResult id state then
+        throw (.completionAlreadyFinished id)
+      else
+        let awaited : SessionEvent × SessionDriverState :=
+          await (awaitEvent.run ops state (completionMatches id))
+        return awaited
+
+/-- Await settlement of the active prompt `id`, pumping incoming lines until a settlement
+closes its stretch.
+
+The prompt must be an active stretch opener when the wait begins (`stretchOpen` and `id`
+in `stretchOpeners`); otherwise the wait raises `SessionError.promptNotActive` without
+reading a hook. Events queued at invocation are held out of the wait and restored in
+place, so only a `.settled` emitted after the wait began can satisfy it: a buffered
+`.settled` from an earlier stretch stays queued and is never mistaken for this prompt's
+settlement. Among the later events the wait returns the first `.settled` and removes only
+that event, leaving every other queued event in its original order; the returned state's
+stretch bookkeeping reflects the closure of the stretch and its openers. A newly emitted
+`promptNotAccepted` carrying `id` is a terminal refusal, not settlement, and raises
+`SessionError.promptRejected` with the failure detail. A torn-down state with no new
+settlement raises `SessionError.awaitAfterTeardown` without a hook read, and end of
+stream raises `SessionError.awaitEndOfStream`. -/
+async def awaitPromptSettlement (ops : HookInterface) (state : SessionDriverState)
+    (id : String) : SessionEvent × SessionDriverState raises SessionError := do
+  if !(state.stretchOpen && state.stretchOpeners.contains id) then
+    throw (.promptNotActive id)
+  else
+    let waited : SessionEvent × SessionDriverState :=
+      await (awaitEvent.run ops { state with events := [] }
+        (promptSettlementMatches id))
+    match waited.1 with
+    | .promptNotAccepted _ error code =>
+        throw (.promptRejected id error code)
+    | event =>
+        return (event, { waited.2 with events := state.events ++ waited.2.events })
+
 /-- Drain the stream with each read armed with `budget`: EOF completes the drain,
 `timedOut` raises `SessionError.shutdownDeadlineExpired`, and lines are decoded,
 stepped, and answered like intake (recoverable decode failures accumulate; engine
@@ -773,20 +1416,20 @@ async def drainToEof (ops : HookInterface) (budget : Nat)
               let state := stepped.state
               recurse
 
-/-- Tear down the child once the final settlement stretch has closed.
+/-- Tear down the frame source once the final settlement stretch has closed.
 
 Precondition-guarded: a state already torn down raises
 `SessionError.teardownAfterTeardown`, and a state with an open settlement stretch
 raises `SessionError.teardownWithOpenStretch`; both refusals run no hook and return no
 next state, leaving the caller's state unchanged.
 
-On the normal path, close stdin, drain the remaining lines to EOF with each read armed
-with `budget` (decoded under the advertised frame limit, stepped through
+On the normal path, close the write side, drain the remaining lines to EOF with each
+read armed with `budget` (decoded under the advertised frame limit, stepped through
 `Session.step`, engine replies written immediately, recoverable decode failures
-accumulated, in-flight submissions completed as their lines arrive), then terminate the
-child exactly once and mark the returned state torn down so further submission is
-refused typed. A fatal drain outcome raises typed and still terminates the child
-exactly once; `tornDown` is set only on the success path. -/
+accumulated, in-flight submissions completed as their lines arrive), then tear down the
+frame source exactly once and mark the returned state torn down so further submission
+is refused typed. A fatal drain outcome raises typed and still tears down the frame
+source exactly once; `tornDown` is set only on the success path. -/
 async def teardown (ops : HookInterface) (budget : Nat)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   if state.tornDown then
@@ -807,5 +1450,375 @@ async def teardown (ops : HookInterface) (budget : Nat)
         let _reaped : Unit :=
           await (LeanIn.Async.Machine.awaitOp ops (HookOp.terminate))
         throw caught
+
+/-- Whether the submission under `id` has reached its terminal response in the
+driver-side completion registry. -/
+private def submissionFinished (id : String) (state : SessionDriverState) : Bool :=
+  match findSubmission id state.submissions with
+  | some record => record.status == .finished
+  | none => false
+
+/-- Whether the state's queued events carry a verified `open_session` completion under
+`bindId` whose decoded payload reports the requested `sessionId`. -/
+private def bindVerified (bindId sessionId : String) (events : List SessionEvent) : Bool :=
+  events.any fun event =>
+    match event with
+    | .completed id _ _ =>
+        id == bindId &&
+          match completedOpenSession? event with
+          | some result => result.sessionId == sessionId
+          | none => false
+    | _ => false
+
+/-- Read unarmed lines one at a time until the freshly spawned frame source's `ready`
+frame renegotiates the protocol on the rehydrated state, decoding, stepping, and
+writing engine replies like intake. Recoverable decode failures accumulate in
+`parseErrors`; read failures, EOF, and engine refusals raise typed. -/
+async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
+    SessionDriverState raises SessionError := do
+  if state.engine.negotiated then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach negotiation completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Read unarmed lines one at a time until the bind submission under `bindId` is
+finished in the driver-side completion registry, decoding, stepping, and writing engine
+replies like intake. Recoverable decode failures accumulate in `parseErrors`; read
+failures, EOF, and engine refusals raise typed. -/
+async def attachBindLoop (ops : HookInterface) (bindId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if submissionFinished bindId state then
+    return state
+  else
+    let r : Except String SessionRead :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
+    match r with
+    | .error detail => throw (.readFailed detail)
+    | .ok .eof =>
+        throw (.readFailed "end of stream before attach bind completed")
+    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .ok (.line bytes) =>
+        match decodeFrame state.engine.maxFrameBytes bytes with
+        | .error error =>
+            let state := { state with parseErrors := state.parseErrors ++ [error] }
+            recurse
+        | .ok frame =>
+            match Session.step state frame with
+            | .error error => throw error
+            | .ok stepped =>
+                let _written : Unit :=
+                  await (writeFrames.run ops stepped.replies)
+                let state := stepped.state
+                recurse
+
+/-- Attach a rehydrated driver state to a freshly spawned frame source bound to
+`sessionId`.
+
+A state already torn down raises `SessionError.submissionAfterTeardown` before any
+hook runs, including the spawn: the guard is attach's precondition on the rehydrated
+state, while the constructor is the submission path's own refusal.
+
+Otherwise the frame source is spawned first; a spawn failure raises
+`SessionError.spawnFailed` without running any other hook. The rehydrated state's
+engine copy has its `negotiated` flag cleared so the frame source's `ready` frame
+re-runs the ready/negotiate handshake against the existing pending tables, while every
+other rehydrated field (`submissions`,
+`pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
+`messageAssembly`, `nextId`, `settled`, `tornDown`) passes through untouched. The
+machine reads unarmed lines and writes each engine reply immediately until the engine
+has negotiated again — a dedicated loop, not `handshakeLoop`, because a rehydrated
+state may still hold in-flight pending commands.
+
+It then submits `open_session` for `sessionId` with no session directory, provider, or
+model override, writes its frame, and reads unarmed lines — same decode/step/reply
+discipline, recoverable parse failures accumulating in `parseErrors` — until the bind
+submission's own correlation id is finished in `submissions`. The bind outcome is
+verified from the state's queued events: an `open_session` completion whose decoded
+payload reports `sessionId` returns the bound state; a failure, refused completion, or a
+completion reporting another session id raises
+`SessionError.attachSessionUnknown sessionId`. -/
+async def attach (ops : HookInterface) (sessionId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  if state.tornDown then
+    throw (.submissionAfterTeardown)
+  else
+    let spawned : Except String Unit :=
+      await (LeanIn.Async.Machine.awaitOp ops (HookOp.spawn))
+    match spawned with
+    | .error detail => throw (.spawnFailed detail)
+    | .ok () =>
+        let s0 : SessionDriverState :=
+          { state with engine := { state.engine with negotiated := false } }
+        let s1 : SessionDriverState :=
+          await (attachNegotiateLoop.run ops s0)
+        let _bindId : String := toString s1.engine.nextId
+        let s2 : SessionDriverState :=
+          await (send.run ops s1
+            (.open_session { sessionDir := none, sessionId := some sessionId,
+                             provider := none, modelId := none }))
+        let s3 : SessionDriverState :=
+          await (attachBindLoop.run ops _bindId s2)
+        if bindVerified _bindId sessionId s3.events then
+          return s3
+        else
+          throw (.attachSessionUnknown sessionId)
+
+/-! ## State snapshot and restore -/
+
+private abbrev JObject := Std.TreeMap.Raw String Lean.Json compare
+
+private def jsonStr (s : String) : Lean.Json := .str s
+
+private def jsonBool (b : Bool) : Lean.Json := .bool b
+
+private def jsonNat (n : Nat) : Lean.Json := .num (Lean.JsonNumber.fromNat n)
+
+private def jsonArray {α} (encode : α → Lean.Json) (values : List α) : Lean.Json :=
+  .arr (values.map encode).toArray
+
+private def encodeSubmissionState : SubmissionState → String
+  | .awaiting => "awaiting"
+  | .finished => "finished"
+
+private def encodePromptProgress : PromptProgress → String
+  | .awaitingResult => "awaitingResult"
+  | .completed => "completed"
+
+private def encodeMessageId : Option String → Lean.Json
+  | none => .null
+  | some id => jsonStr id
+
+private def encodePendingCommand (entry : String × String) : Lean.Json :=
+  Lean.Json.mkObj [("id", jsonStr entry.1), ("command", jsonStr entry.2)]
+
+private def encodePendingPrompt (entry : String × PromptProgress) : Lean.Json :=
+  Lean.Json.mkObj
+    [("id", jsonStr entry.1), ("progress", jsonStr (encodePromptProgress entry.2))]
+
+private def encodeSubmission (entry : String × SubmissionRecord) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("id", jsonStr entry.1),
+    ("command", jsonStr entry.2.command),
+    ("status", jsonStr (encodeSubmissionState entry.2.status))
+  ]
+
+private def encodeMessageAssembly (entry : Option String × AssistantMessage) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("messageId", encodeMessageId entry.1),
+    ("message", jsonStr (encodeFrame (.message_end (.assistant entry.2) none)))
+  ]
+
+private def snapshotShapeError (ctx : String) (j : Lean.Json) (expected : String) :
+    Except String α :=
+  .error s!"{ctx}: expected {expected}, got {Lean.Json.compress j}"
+
+private def decodeSnapshotObj (ctx : String) : Lean.Json → Except String JObject
+  | .obj o => .ok o
+  | j => snapshotShapeError ctx j "object"
+
+private def snapshotField (ctx : String) (o : JObject) (key : String) :
+    Except String Lean.Json :=
+  match o.get? key with
+  | some value => .ok value
+  | none => .error s!"{ctx}: missing field '{key}'"
+
+private def decodeSnapshotField {α} (ctx : String) (o : JObject) (key : String)
+    (decode : String → Lean.Json → Except String α) : Except String α := do
+  let value ← snapshotField ctx o key
+  decode s!"{ctx}.{key}" value
+
+private def decodeSnapshotString (ctx : String) : Lean.Json → Except String String
+  | .str s => .ok s
+  | j => snapshotShapeError ctx j "string"
+
+private def decodeSnapshotBool (ctx : String) : Lean.Json → Except String Bool
+  | .bool b => .ok b
+  | j => snapshotShapeError ctx j "boolean"
+
+private def decodeSnapshotNat (ctx : String) (j : Lean.Json) : Except String Nat :=
+  match j.getNat? with
+  | .ok n => .ok n
+  | .error error => .error s!"{ctx}: {error}"
+
+private def decodeSnapshotOptionalString (ctx : String) :
+    Lean.Json → Except String (Option String)
+  | .null => .ok none
+  | .str s => .ok (some s)
+  | j => snapshotShapeError ctx j "null or string"
+
+private def decodeSnapshotList {α} (decode : String → Lean.Json → Except String α) :
+    String → Lean.Json → Except String (List α)
+  | ctx, .arr entries => entries.toList.mapM (decode ctx)
+  | ctx, j => snapshotShapeError ctx j "array"
+
+private def decodeSubmissionState (ctx : String) : Lean.Json → Except String SubmissionState
+  | .str "awaiting" => .ok .awaiting
+  | .str "finished" => .ok .finished
+  | .str other =>
+      .error s!"{ctx}: expected 'awaiting' or 'finished', got '{other}'"
+  | j => snapshotShapeError ctx j "string"
+
+private def decodePromptProgress (ctx : String) : Lean.Json → Except String PromptProgress
+  | .str "awaitingResult" => .ok .awaitingResult
+  | .str "completed" => .ok .completed
+  | .str other =>
+      .error s!"{ctx}: expected 'awaitingResult' or 'completed', got '{other}'"
+  | j => snapshotShapeError ctx j "string"
+
+private def decodePendingCommand (ctx : String) (j : Lean.Json) :
+    Except String (String × String) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let command ← decodeSnapshotField ctx o "command" decodeSnapshotString
+  pure (id, command)
+
+private def decodePendingPrompt (ctx : String) (j : Lean.Json) :
+    Except String (String × PromptProgress) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let progress ← decodeSnapshotField ctx o "progress" decodePromptProgress
+  pure (id, progress)
+
+private def decodeSubmission (ctx : String) (j : Lean.Json) :
+    Except String (String × SubmissionRecord) := do
+  let o ← decodeSnapshotObj ctx j
+  let id ← decodeSnapshotField ctx o "id" decodeSnapshotString
+  let command ← decodeSnapshotField ctx o "command" decodeSnapshotString
+  let status ← decodeSnapshotField ctx o "status" decodeSubmissionState
+  pure (id, { command := command, status := status })
+
+private def decodeMessageAssembly (ctx : String) (maxFrameBytes : Nat)
+    (j : Lean.Json) : Except String (Option String × AssistantMessage) := do
+  let o ← decodeSnapshotObj ctx j
+  let messageId ← decodeSnapshotField ctx o "messageId" decodeSnapshotOptionalString
+  let encoded ← decodeSnapshotField ctx o "message" decodeSnapshotString
+  match decodeFrame maxFrameBytes (String.toUTF8 encoded) with
+  | .ok (.message_end (.assistant message) _) => pure (messageId, message)
+  | .ok _ =>
+      .error s!"{ctx}.message: expected an assistant message_end frame, got \
+        {Lean.Json.compress (Lean.Json.str encoded)}"
+  | .error error =>
+      .error s!"{ctx}.message: invalid encoded assistant message: {reprStr error}"
+
+/-- Serialize the rehydratable fields of a driver state to a JSON object: the engine's
+`maxFrameBytes`, `nextId`, `pendingCommands`, `pendingPrompts`, `negotiated`,
+`supportsBashExcludeFromContext` and `settled`; the assembler's
+`maxReassembledBytes` cap; the in-flight message assemblies (`messageId` and a
+`message_end` wire encoding of each assembled `AssistantMessage`); `submissions`
+(command and status); `stretchOpen`, `stretchOpeners` and `tornDown`.
+
+A snapshot is valid only between complete intakes: the chunk assembler must be idle
+(no pending chunk sequence), because `ChunkAssembler.pending` is private and the
+snapshot records only its public reassembly cap. `events` and `parseErrors` are
+ephemeral and are not serialized.
+
+A restored snapshot rebuilds each in-flight assembly through a `.done` event, which
+renumbers content blocks from zero: if the original stream used non-contiguous
+`contentIndex` values, subsequent deltas for that message target the renumbered blocks
+and the rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence. Snapshots are exact for
+contiguous streams, the protocol's real shape anchored by SS28-SS29. -/
+def snapshot (state : SessionDriverState) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("maxFrameBytes", jsonNat state.engine.maxFrameBytes),
+    ("nextId", jsonNat state.engine.nextId),
+    ("pendingCommands", jsonArray encodePendingCommand state.engine.pendingCommands),
+    ("pendingPrompts", jsonArray encodePendingPrompt state.engine.pendingPrompts),
+    ("negotiated", jsonBool state.engine.negotiated),
+    ("supportsBashExcludeFromContext",
+      jsonBool state.engine.supportsBashExcludeFromContext),
+    ("settled", jsonBool state.engine.settled),
+    ("assemblerMaxReassembledBytes",
+      jsonNat state.engine.assembler.maxReassembledBytes),
+    ("messageAssemblies",
+      jsonArray encodeMessageAssembly state.engine.messageAssembly.snapshot),
+    ("submissions", jsonArray encodeSubmission state.submissions),
+    ("stretchOpen", jsonBool state.stretchOpen),
+    ("stretchOpeners", jsonArray jsonStr state.stretchOpeners),
+    ("tornDown", jsonBool state.tornDown)
+  ]
+
+/-- Rebuild a driver state from the JSON object `Session.snapshot` produces. Every
+serialized field is restored in order (pending tables, submissions, message
+assemblies, stretch bookkeeping, teardown flag), each assistant message payload is
+recovered by decoding its embedded `message_end` frame under the snapshot's recorded
+`maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply` over
+`.done` events carrying the decoded messages so entry order is preserved.
+
+The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
+chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a
+snapshot is valid only between complete intakes, so no partial chunk sequence is
+carried across. Rebuilding each in-flight assembly through `.done` renumbers its
+content blocks from zero: if the original stream used non-contiguous `contentIndex`
+values, subsequent deltas for that message target the renumbered blocks and the
+rebuilt assembly diverges. `message_end` remains authoritative and the engine's
+existing `messageMismatch` observation reports the divergence; snapshots are exact for
+contiguous streams (the protocol's real shape, anchored by SS28-SS29). A malformed
+snapshot raises a descriptive `Except String` error. -/
+def restore (json : Lean.Json) : Except String SessionDriverState := do
+  let ctx := "session snapshot"
+  let o ← decodeSnapshotObj ctx json
+  let maxFrameBytes ← decodeSnapshotField ctx o "maxFrameBytes" decodeSnapshotNat
+  let nextId ← decodeSnapshotField ctx o "nextId" decodeSnapshotNat
+  let pendingCommands ← decodeSnapshotField ctx o "pendingCommands"
+    (decodeSnapshotList decodePendingCommand)
+  let pendingPrompts ← decodeSnapshotField ctx o "pendingPrompts"
+    (decodeSnapshotList decodePendingPrompt)
+  let negotiated ← decodeSnapshotField ctx o "negotiated" decodeSnapshotBool
+  let supportsBashExcludeFromContext ← decodeSnapshotField ctx o
+    "supportsBashExcludeFromContext" decodeSnapshotBool
+  let settled ← decodeSnapshotField ctx o "settled" decodeSnapshotBool
+  let assemblerCap ← decodeSnapshotField ctx o "assemblerMaxReassembledBytes"
+    decodeSnapshotNat
+  let messageAssemblies ← decodeSnapshotField ctx o "messageAssemblies"
+    (decodeSnapshotList (fun c => decodeMessageAssembly c maxFrameBytes))
+  let submissions ← decodeSnapshotField ctx o "submissions"
+    (decodeSnapshotList decodeSubmission)
+  let stretchOpen ← decodeSnapshotField ctx o "stretchOpen" decodeSnapshotBool
+  let stretchOpeners ← decodeSnapshotField ctx o "stretchOpeners"
+    (decodeSnapshotList decodeSnapshotString)
+  let tornDown ← decodeSnapshotField ctx o "tornDown" decodeSnapshotBool
+  let messageAssembly :=
+    messageAssemblies.foldl
+      (fun acc entry => acc.apply entry.1 (.done .stop entry.2))
+      AssistantMessageAccumulator.new
+  pure {
+    engine := {
+      assembler := ChunkAssembler.new assemblerCap
+      maxFrameBytes := maxFrameBytes
+      nextId := nextId
+      pendingCommands := pendingCommands
+      pendingPrompts := pendingPrompts
+      negotiated := negotiated
+      supportsBashExcludeFromContext := supportsBashExcludeFromContext
+      settled := settled
+      messageAssembly := messageAssembly
+    }
+    submissions := submissions
+    events := []
+    stretchOpen := stretchOpen
+    stretchOpeners := stretchOpeners
+    tornDown := tornDown
+    parseErrors := []
+  }
 
 end Session

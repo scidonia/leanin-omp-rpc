@@ -32,7 +32,7 @@
   `tests/<area>/<area>-contract.md`):
   - `wire`, the JSONL frame codec: `nix develop "path:$PWD" -c bash tests/wire/run.sh`
   - `chunk`, v2 chunk reassembly: `nix develop "path:$PWD" -c bash tests/chunk/run.sh`
-  - `spawn`, the spawn-options renderer: `nix develop "path:$PWD" -c bash tests/spawn/run.sh`
+  - `spawn`, the spawn-options renderer and spawn plans: `nix develop "path:$PWD" -c bash tests/spawn/run.sh`
   - `engine`, the pure session engine: `nix develop "path:$PWD" -c bash tests/engine/run.sh`
   - `session`, the session lifecycle driver: `nix develop "path:$PWD" -c bash tests/session/run.sh`
   - `message`, the tier-2 message codec: `nix develop "path:$PWD" -c bash tests/message/run.sh`

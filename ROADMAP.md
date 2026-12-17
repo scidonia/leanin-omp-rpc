@@ -3,8 +3,9 @@
 0.1.0 delivers the omp session RPC protocol as a Lean library in two halves: a pure model
 under `OmpRpc/` — the frame values, the JSONL wire codec, the v2 chunk reassembler, the
 correlation engine, the session lifecycle driver, and the spawn-options model — and a
-concrete implementation under `packages/transport-leanin/` that spawns `omp --mode rpc`
-and carries the model's actions over the child's stdio with LeanIn.
+concrete implementation under `packages/transport-leanin/` that carries the model's
+actions over child stdio (spawning `omp --mode rpc`) or a scripted bidirectional stream
+with LeanIn.
 
 ## Protocol decisions
 
@@ -37,14 +38,18 @@ stay open across steering activity, teardown waits for the final settle, per-com
 failures leave the session reusable, and abort/cancel semantics hold.
 
 **The library stops at the substrate.** It ships no connector, no workflow, and no driving
-policy: no HTTP or NATS server, no "when to prompt" logic, no reconnect/resume. Another
-project depends on this library, wires its own transport, and builds the driving logic that
+policy: no HTTP or NATS server, no "when to prompt" logic, no automatic reconnect scheduling.
+Another project depends on this library, wires its own transport, and builds the driving logic that
 makes sense for it — including the long-running-server scenarios (an HTTP or NATS server
 maintaining an omp session for agent work, instructed over its connector) that motivated the
-direction. The engine already carries the correlation and settlement substrate; the 0.1.0
-driver is deliberately one-prompt-per-child. Deferred to later 0.2.0 work, in this or a
-successor roadmap: streaming outcome delivery to a consumer, and reconnect/resume semantics
-for a server that outlives a child process.
+direction. The engine already carries the correlation and settlement substrate; the 0.2.0
+driver is the long-lived session (`OmpRpc.Session`, P11/P15) rather than the retired
+one-prompt-per-child lifecycle. P22 ships the caller-driven primitive a reconnecting
+application builds on: `Session.attach` binds a rehydrated driver state to a fresh child,
+and `Session.snapshot`/`restore` round-trip that state; the reconnect *policy* (when to
+reattach, retries, session migration) stays out of scope. Deferred to later work, in this
+or a successor roadmap: automatic reconnect policy for a server that outlives a child
+process, and streaming outcome delivery beyond the 0.2.0 delta surfacing (P20).
 
 The demo item P12 rides the same roadmap: after the driver lands, a small program asks the
 two canonical questions on one child and prints the answers — the library's MVP proof. Its
@@ -92,8 +97,55 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P10 | Mismatch observation fidelity | P9 |
 | P15–P19 | 0.2.0 line (rename, leanin 0.18.0, machine form, REPL, CI) | serial, see prose |
 | P20 | Streaming delta surfacing and streaming REPL | P18 |
+| P21 | Typed completion accessors over command responses | P20 |
+| P22 | Session attach and resume | P21 |
+| P23 | Typed envelope observer for tier-3 events | P21 |
+| P24 | Driver wait combinators | P22 |
+| P25 | Transport shim contract (bidirectional stream) | P24 |
+| P26 | Pluggable spawn plans (sandbox wrappers) | P25 |
 
-Most of the chain is deliberately serial: each core module imports the one before it
+The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer was the
+highest-value gap — every non-prompt command's response arrived as a raw `Frame` inside
+`SessionEvent.completed`, with the application's first ten lines parsing it by hand. P21
+gives every non-prompt tier-1 command's completion typed accessors over that event:
+`completedData?` returns the decoded `ResponseData`, each per-family accessor binds the
+submitted command name, the response frame's own command name, and the declared payload
+family, and `completedAck?` covers the no-data acknowledgement commands, with the raw
+frame retained. A success response whose decoded data does not bind to its declared
+payload family surfaces as a typed `completionRefused` event naming the command and the
+refusal detail. Wave two is P22 and P23 together (disjoint after P21's typed response
+vocabulary exists: attach/resume touches the driver state lifecycle, the envelope
+observer touches the uncorrelated-frame path), with P24's wait combinators riding the
+driver surface P22 extends — the predicate-await shape falls out of the same surface.
+
+P25 is the shim-enabling wave, and it is mostly a *contract*, not code: the driver
+already runs over the injected `HookInterface` (spawn/write/readLine/closeStdin/
+terminate, typed as a GADT with an `Awaitable` instance), and the only stdio coupling in
+the repository lives in the transport's `makeHooks`. The item promotes that observation
+into the library's own contract: the hook operations documented as the transport
+abstraction (spawn a frame source, write bytes, read a capped line, close the write side,
+tear down), the child-spawn-specific vocabulary in the driver's public docs made
+transport-neutral, and a second HookInterface implementation over a scripted bidirectional
+stream — no process at all — driven by the same fake-child scenarios through the same
+gate. A NATS-style shim is then a small application-side implementation of five callbacks,
+and the readLine cap/EOF semantics that P16 pinned become the contract any stream shim
+must satisfy. A concrete NATS implementation is deliberately out of scope: this library
+offers the abstraction; the shim is the consumer's.
+
+P26 makes the *spawn side* pluggable to match P25's transport abstraction. Today a
+sandbox wrapper can only be reached by pointing `SpawnOptions.program` at a binary that
+understands omp's flags; a wrapper with genuinely different calling semantics (a sandbox
+launcher with its own flag vocabulary, a container exec, a remote-exec over a wire) has
+no path. The item splits the seam at `RenderedSpawn`: `SessionRunConfig` gains a
+`spawn : SpawnPlan` field with `.omp options` (today's behavior, the default) and
+`.custom argv env` (pre-rendered, passed through verbatim — the library never
+interprets it, argv includes the program, no separate program field); `openChild` takes
+the plan instead of rendering internally. The RPC-mode flag refusals stay available as a
+utility a wrapper author may call, not an automatic gate on `.custom`. Composition
+rules: `.custom` composes with P25's stream shim (a remote sandbox wrapper is just
+another frame source) and with P22's attach path; the attach spawn takes the plan too.
+
+Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
 list sets the order. The first free pair is P2 and P3 — the spawn-options model reaches
 no further than the values it builds arguments from.
@@ -330,6 +382,62 @@ no further than the values it builds arguments from.
             "tests/message/MessageCheck.lean"
           ],
           "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "P22 rehydration evidence needs public snapshot/rebuild accessors over the private accumulator; conductor granted two additive public defs, privacy kept - declaring the path mid-flight",
+      "changes": [
+        {
+          "item": "P22",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Session.lean",
+            "OmpRpc/Engine.lean",
+            "tests/session",
+            "tests/engine"
+          ],
+          "to": [
+            "OmpRpc/Session.lean",
+            "OmpRpc/Engine.lean",
+            "OmpRpc/Message.lean",
+            "tests/session",
+            "tests/engine"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "P26's clean-cutover makeHooks reshape (SpawnOptions -> SpawnPlan) breaks the two demo call sites; one-time mechanical migration granted (wrap in .omp), same treatment as P17's demo migration",
+      "changes": [
+        {
+          "item": "P26",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Spawn.lean",
+            "OmpRpc/Session.lean",
+            "packages/transport-leanin",
+            "tests/spawn",
+            "tests/session",
+            "tests/transport"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "OmpRpc/Spawn.lean",
+            "OmpRpc/Session.lean",
+            "tests/spawn",
+            "tests/transport",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -777,6 +885,148 @@ no further than the values it builds arguments from.
         "repl_check scenarios extended for streamed fragments; a reported live streaming run with a sanitized transcript"
       ],
       "commit": "feat: stream assistant message deltas through the session driver"
+    },
+    {
+      "id": "P21",
+      "title": "Typed completion accessors over command responses",
+      "outcome": "Every non-prompt command's completion surfaces as a typed value instead of a raw frame: `SessionEvent.completed` gains typed accessors binding each tier-1 command's response frame to its existing payload type (get_state to `SessionState`, get_subagents to its payload, follow_up/steer/bash/abort acks to their typed shapes), with the raw frame retained alongside for forward compatibility; unparseable responses surface as a typed failure naming the command and the parse refusal. The mapping is pinned per command by fake-child scenarios; a response frame that does not decode is a red at the item's base.",
+      "dependsOn": [
+        "P20"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "tests/session"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p21-completions",
+      "evidence": [
+        "per-command fake-child scenarios binding each accessor to its payload type (both operands asserted, not sign checks)",
+        "a decode-refusal scenario red at base: a malformed response frame for a typed command currently completes as a raw frame, then surfaces as a typed failure",
+        "the full gate green with every existing session scenario holding"
+      ],
+      "commit": "feat: bind command completions to typed response payloads"
+    },
+    {
+      "id": "P22",
+      "title": "Session attach and resume",
+      "outcome": "The library offers attach-to-existing-session: a driver entry point that takes an omp session id and a rehydrated driver state (pending commands, settlement stretches, message assemblies serializable from the shipped state types), binds it to a freshly spawned child bound to that session id, and resumes event flow without re-submitting in-flight work. Teardown-after-attach obeys the same final-settle guard as a fresh session. The attach path is pinned against a fake child serving a mid-flight transcript; a resume onto a child that has never seen the session id is a typed failure.",
+      "dependsOn": [
+        "P21"
+      ],
+      "consumes": [],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Message.lean",
+        "tests/session",
+        "tests/engine"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p22-attach",
+      "evidence": [
+        "a fake-child scenario serving a mid-session transcript whose red at base is the absence of any attach entry point (new surface, base-absence probe)",
+        "typed refusal for attach onto a child without the session id, red at base",
+        "teardown-after-attach obeys the final-settle guard: a pinned scenario reusing the existing CV/SS settlement semantics",
+        "state rehydration round-trips through serialization and back"
+      ],
+      "commit": "feat: attach to an existing omp session with rehydrated driver state"
+    },
+    {
+      "id": "P23",
+      "title": "Typed envelope observer for tier-3 events",
+      "outcome": "Frames outside the two typed tiers — the vocabulary observed in live captures: model_changed, thinking_level_changed, retry_fallback_applied/succeeded, auto_retry_start/end, extension_ui_request — surface through a typed envelope constructor naming the event kind with its raw JSON payload, so an application can react to them by pattern match without parsing raw JSON; genuinely unknown kinds keep the existing envelope. The observer is additive: no existing event changes, all tier-1/2 decoding unchanged.",
+      "dependsOn": [
+        "P21"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Engine.lean",
+        "OmpRpc/Session.lean",
+        "tests/engine",
+        "tests/session"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "both P22 and P23 extend Engine/Session inductives; the conductor merges concurrent edits at acceptance and re-gates",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p23-envelope",
+      "evidence": [
+        "fake-child scenarios per observed kind binding the envelope constructor to its kind tag and payload",
+        "an unknown-kind scenario proving the existing envelope still catches what the observer does not name",
+        "additive-only: every existing engine and session scenario green unmodified except compile-only renderer arms"
+      ],
+      "commit": "feat: name tier-3 protocol events in a typed envelope observer"
+    },
+    {
+      "id": "P24",
+      "title": "Driver wait combinators",
+      "outcome": "The driver offers predicate-await combinators over the event queue — await the next event matching a predicate, await a specific correlation id's completion, await a prompt's settlement — each with the existing exactly-once and stale-completion semantics, non-blocking submission unchanged. The combinators ride the driver surface P22 extends; a scenario proves an awaiting caller observes exactly the events the queue carried, in order, with no duplication.",
+      "dependsOn": [
+        "P22"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "tests/session"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p24-waits",
+      "evidence": [
+        "predicate-await scenarios over a scripted queue: order preserved, exactly-once per event, no duplication",
+        "an await on a never-matching predicate combined with teardown surfaces the typed refusal rather than hanging"
+      ],
+      "commit": "feat: add predicate-await combinators over the session event queue"
+    },
+    {
+      "id": "P25",
+      "title": "Transport shim contract (bidirectional stream)",
+      "outcome": "The session driver's transport abstraction is the library's own documented contract: the HookInterface operations (spawn a frame source, write bytes, read a capped line, close the write side, tear down) are stated transport-neutrally in the driver's public documentation with the readLine cap/EOF semantics any implementation must satisfy, the child-spawn vocabulary in driver docs is rewritten to transport-neutral wording, and a second HookInterface implementation over a scripted bidirectional stream (no child process) runs the existing fake-child scenarios green through the same gate. A concrete NATS (or other) shim remains application-side: this item proves the abstraction by example, not by shipping a broker client.",
+      "dependsOn": [
+        "P24"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "packages/transport-leanin",
+        "tests/session",
+        "tests/transport"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p25-shim",
+      "evidence": [
+        "the stream HookInterface implementation drives the existing fake-child scenario corpus green (same scenarios, no process spawned)",
+        "census: no child-spawn vocabulary in the driver's public docstrings; the transport-neutral contract stated where the hooks are documented",
+        "the readLine cap/EOF contract from P16 stated as the shim contract and pinned by a stream scenario exercising cap refusal and EOF mid-transcript"
+      ],
+      "commit": "docs: state the transport shim contract over HookInterface"
+    },
+    {
+      "id": "P26",
+      "title": "Pluggable spawn plans (sandbox wrappers)",
+      "outcome": "A caller spawns omp through a wrapper with arbitrary calling semantics: `SessionRunConfig` carries `spawn : SpawnPlan` — `.omp options` renders as today (the default, byte-identical behavior) and `.custom argv env` passes a pre-rendered command verbatim (argv includes the program; the library never interprets it; no separate program field) — and `openChild` takes the plan instead of rendering internally. The RPC-mode flag-refusal checks remain available as a utility a wrapper author may apply. The `.omp` path is pinned byte-identical to today by the existing spawn golden tests; the `.custom` path is pinned by fake-child scenarios with a wrapper-shaped argv (a scripted fake wrapper standing in for a sandbox launcher), including env-merge behavior and the wrapper's own spawn-failure surfacing as the typed `SessionError.hookFailed`-family failure.",
+      "dependsOn": [
+        "P25"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin",
+        "OmpRpc/Spawn.lean",
+        "OmpRpc/Session.lean",
+        "tests/spawn",
+        "tests/transport",
+        "demo/Repl.lean",
+        "demo/SessionDemo.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p26-spawnplans",
+      "evidence": [
+        "spawn golden tests green unmodified on the .omp path (byte-identical render)",
+        "fake-child scenarios driving a .custom plan through a scripted wrapper argv, pinning env merge and typed spawn-failure surfacing",
+        "an attach (P22) scenario taking a .custom plan, pinning the composition",
+        "the RPC-mode refusal utility pinned: applied to a .custom argv containing an @file argument, it refuses"
+      ],
+      "commit": "feat: add pluggable spawn plans for sandbox wrappers"
     },
     {
       "id": "P9",

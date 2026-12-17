@@ -42,8 +42,15 @@ from the assembled assistant message beyond the end-only completion metadata omp
 only at completion (`completedAt`, excluded from both sides by
 `AssistantMessage.matchesStream`), the engine appends a `messageMismatch` observation
 naming the messageId and the unmasked assembly; the end frame stays authoritative and
-the mismatch is never a refusal. Message frames are never refused. Other frames that
-carry no observable transition leave the state unchanged.
+the mismatch is never a refusal. Message frames are never refused. Frames outside the
+typed tiers decode to `unknown_frame` carrying the raw frame JSON, and the engine
+observes those whose `type` member names one of the seven tier-3 protocol events
+(`model_changed`, `thinking_level_changed`, `retry_fallback_applied`,
+`retry_fallback_succeeded`, `auto_retry_start`, `auto_retry_end`,
+`extension_ui_request`) as one typed `tier3Event` outcome naming the event kind with the
+raw frame JSON as its lossless payload; an unknown `type` outside those seven leaves the
+state unchanged. Other frames that carry no observable transition leave the state
+unchanged.
 
 Protocol negotiation is decided once from the `ready` frame's advertised versions: the
 offered list is `supportedProtocolVersions` when present, else `[protocolVersion]` when
@@ -127,6 +134,41 @@ inductive EngineRequest where
   | bash (params : BashParams)
   deriving BEq, Inhabited
 
+/-- The tier-3 protocol event kinds an unknown frame may name through its `type` member.
+-/
+inductive Tier3EventKind where
+  /-- A `model_changed` event. -/
+  | modelChanged
+  /-- A `thinking_level_changed` event. -/
+  | thinkingLevelChanged
+  /-- A `retry_fallback_applied` event. -/
+  | retryFallbackApplied
+  /-- A `retry_fallback_succeeded` event. -/
+  | retryFallbackSucceeded
+  /-- An `auto_retry_start` event. -/
+  | autoRetryStart
+  /-- An `auto_retry_end` event. -/
+  | autoRetryEnd
+  /-- An `extension_ui_request` event. -/
+  | extensionUiRequest
+  deriving BEq, Inhabited
+
+namespace Tier3EventKind
+
+/-- Map a frame's `type` wire name to its tier-3 event kind, or `none` when the name is
+not one of the seven tier-3 events. -/
+def ofWireName? : String → Option Tier3EventKind
+  | "model_changed" => some .modelChanged
+  | "thinking_level_changed" => some .thinkingLevelChanged
+  | "retry_fallback_applied" => some .retryFallbackApplied
+  | "retry_fallback_succeeded" => some .retryFallbackSucceeded
+  | "auto_retry_start" => some .autoRetryStart
+  | "auto_retry_end" => some .autoRetryEnd
+  | "extension_ui_request" => some .extensionUiRequest
+  | _ => none
+
+end Tier3EventKind
+
 /-- A typed observable produced while stepping the incoming frame stream. -/
 inductive EngineOutcome where
   /-- A `response` frame correlated to its request by id, regardless of emission order.
@@ -165,6 +207,11 @@ inductive EngineOutcome where
   /-- A `message_update` frame carried its typed streaming event keyed by optional
   `messageId`; the raw event is passed through as the accumulator applies it. -/
   | messageDelta (messageId : Option String) (event : AssistantMessageEvent)
+  /-- An unknown frame whose `type` member names one of the seven tier-3 protocol
+  events. `kind` is the typed event kind; `payload` is the raw frame JSON exactly as
+  `Frame.unknown_frame` carries it, the whole frame object including its `type` member,
+  lossless. -/
+  | tier3Event (kind : Tier3EventKind) (payload : Lean.Json)
   deriving BEq, Inhabited
 
 /-- What one `Engine.step` observed, what it wants sent, and the next state. -/
@@ -413,6 +460,17 @@ private def handleFrame (state : EngineState) (frame : Frame) :
           .ok { outcomes := outcomes, replies := []
                 state := { state with
                   messageAssembly := state.messageAssembly.forget messageId } }
+  | .unknown_frame raw =>
+      match raw with
+      | .obj o =>
+          match o.get? "type" with
+          | some (.str name) =>
+              match Tier3EventKind.ofWireName? name with
+              | some kind =>
+                  .ok { outcomes := [.tier3Event kind raw], replies := [], state := state }
+              | none => .ok { outcomes := [], replies := [], state := state }
+          | _ => .ok { outcomes := [], replies := [], state := state }
+      | _ => .ok { outcomes := [], replies := [], state := state }
   | _ => .ok { outcomes := [], replies := [], state := state }
 
 namespace Engine
@@ -443,7 +501,12 @@ unmasked assembly when the frame's message differs from that assembled assistant
 beyond the end-only completion metadata (`completedAt`, excluded from both sides), and
 drops the assembly; the end frame remains authoritative and the mismatch is an
 observation, not a refusal. A `message_update` without a prior start seeds from its event
-snapshot; a `message_end` without an in-flight assembly produces no outcome. Other frames
+snapshot; a `message_end` without an in-flight assembly produces no outcome. An
+`unknown_frame` whose raw frame JSON has a `type` member naming one of the seven tier-3
+protocol events (`model_changed`, `thinking_level_changed`, `retry_fallback_applied`,
+`retry_fallback_succeeded`, `auto_retry_start`, `auto_retry_end`, `extension_ui_request`)
+produces one `tier3Event` outcome carrying that typed kind and the raw frame JSON
+unchanged; an `unknown_frame` naming none of the seven produces no outcome. Other frames
 leave the state unchanged and produce no outcome. -/
 partial def step (state : EngineState) (frame : Frame) :
     Except EngineError EngineStep :=

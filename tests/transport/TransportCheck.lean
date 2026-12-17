@@ -9,10 +9,18 @@ without a model call. Every scenario drives a public entry point and exits nonze
 mismatch. No network, model, or recorded transcript is used; TX5–TX8 spawn only the `fake_child` executable over hand-written sanitized JSONL fixtures and use live-clock
 armed deadlines for the drain scenarios, TX10 repeats the full direct-hook teardown cycle
 100 times against the same fixture and fake child, TX11 drives a deterministic mid-session
-write failure through `runSession` with the fake child's `--close-stdin` flag, TX9 spawns the real `omp` binary on PATH
-without a prompt frame (with `--skip-live` as the second argument the check runs
-TX1–TX2 and TX4–TX13 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
-line), and TX4 reads `/proc/self/environ`. -/
+write failure through `runSession` with the fake child's `--close-stdin` flag, TX14 and
+TX15 drive `.custom` spawn plans through the `fake_wrapper` fixture (which records the exact
+argv and environment it received and execs the fake child) via `runSession` and `makeHooks`,
+TX16 drives a `.custom` missing-program spawn failure through `runSession`, TX17 drives `Session.attach`
+over hooks built by `makeHooks` from a `.custom` plan through the `fake_wrapper` and a fixture serving the
+ready, negotiate response, and open_session response frames, TX9 spawns the real `omp` binary on PATH
+without a prompt frame (with `--skip-live` as the third argument the check runs
+TX1–TX2, TX4–TX17, and SX1–SX4 and omits TX9 — the omp-less/CI mode; `run.sh` prints the skip
+line), and TX4 reads `/proc/self/environ`. SX1 drives the public scripted stream hooks
+`makeStreamHooks` directly over the fixture line bytes and inline transcripts (no child,
+no clock, no network, no model), and SX2–SX4 drive the session machines over those hooks
+with fixture transcripts and an inline oversize line. -/
 
 private def utf8 (s : String) : ByteArray := String.toUTF8 s
 
@@ -115,13 +123,12 @@ private def runTX2 : IO Nat := do
 
 private def runTX4 : IO Nat := do
   let delta : List (String × String) := [("OMP_RPC_TXCHECK_XYZ", "1")]
-  let rendered : RenderedSpawn := { argv := ["omp", "--mode", "rpc"], env := delta }
   let parentBytes ← IO.FS.readBinFile "/proc/self/environ"
   let expected : Except EnvError (Array (String × String)) :=
     match parseEnviron parentBytes with
     | .ok parent => .ok (merge parent delta).toArray
     | .error err => .error err
-  let actual ← childEnv rendered
+  let actual ← childEnv delta
   let assertion : Assertion :=
     checkExcept "childEnv over real parent environment" actual expected exceptArrayStr
   report "TX4" [assertion]
@@ -143,8 +150,8 @@ private def decodeFixtureFrame (label text : String) : IO Frame := do
 private def promptParams (message : String) : PromptParams :=
   { message := message, images := none, streamingBehavior := none }
 
-private def sessionConfig (deadline : Nat) : SessionRunConfig :=
-  { prompt := promptParams "hello", shutdownDeadlineMs := deadline }
+private def sessionConfig (deadline : Nat) (plan : SpawnPlan := .omp {}) : SessionRunConfig :=
+  { prompt := promptParams "hello", shutdownDeadlineMs := deadline, spawn := plan }
 
 private def containsSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -185,6 +192,8 @@ private def eventStr : SessionEvent → String
       s!"completed({id},{command},{encodeFrame response})"
   | .failed command id error code =>
       s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .completionRefused id command detail =>
+      s!"completionRefused({id},{command},{reprStr detail})"
   | .staleCompletion id command frame =>
       s!"staleCompletion({id},{command},{encodeFrame frame})"
   | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
@@ -197,6 +206,7 @@ private def eventStr : SessionEvent → String
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
   | .messageDelta messageId event =>
       s!"messageDelta({reprStr messageId},{assistantEventStr event})"
+  | .tier3Event _ _ => "tier3Event"
 
 private def eventsStr (events : List SessionEvent) : String :=
   "[" ++ String.intercalate ", " (events.map eventStr) ++ "]"
@@ -237,10 +247,10 @@ private def checkUnitError (label expected : String) (actual : Except String Uni
         ok := e == expected
         detail := s!"actual=error({reprStr e}) expected=error({reprStr expected})" }
 
-/-- Capture an async computation's `IO.Error`-channel failure as a value, so a throw from a
-hook is returned as a typed result instead of aborting the sequence. -/
-private def captureEAsyncError {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
-    LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
+/-- Capture an async computation's raise channel as a value, so a raise is returned as a
+typed result instead of aborting the sequence. -/
+private def captureRaiseError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
 /-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
@@ -285,7 +295,7 @@ private def runTX5 (fakeChild : String) : IO Nat := do
         [ .completed "1" "negotiate_protocol" negotiateFrame,
           .promptCompleted "2" (.result true .completed none),
           .settled ]
-      let result ← runSession options (sessionConfig 10000)
+      let result ← runSession (sessionConfig 10000 (.omp options))
       let assertions : List Assertion :=
         match result with
         | .error err =>
@@ -305,8 +315,7 @@ private def runTX5 (fakeChild : String) : IO Nat := do
             s!"line count {lines.length}" ]
 
 private def runTX6 : IO Nat := do
-  let config := sessionConfig 10000
-  let renderResult ← runSession { extraArgs := ["@blocked"] } config
+  let renderResult ← runSession (sessionConfig 10000 (.omp { extraArgs := ["@blocked"] }))
   let renderAssertion : Assertion :=
     match renderResult with
     | .error (.spawnFailed detail) =>
@@ -318,7 +327,7 @@ private def runTX6 : IO Nat := do
         checkBool "render refusal surfaces typed spawnFailed with route prefix" false
           s!"got {resultStr other}"
   let spawnResult ← runSession
-    { program := "/nonexistent/omp-rpc-txcheck-binary" } config
+    (sessionConfig 10000 (.omp { program := "/nonexistent/omp-rpc-txcheck-binary" }))
   let spawnAssertion : Assertion :=
     match spawnResult with
     | .error (.spawnFailed detail) =>
@@ -335,7 +344,7 @@ private def runTX7 (fakeChild : String) : IO Nat := do
   let options : SpawnOptions :=
     { program := fakeChild,
       extraArgs := [fixturePath "fake_hold.jsonl", "--hold"] }
-  let result ← runSession options (sessionConfig 1000)
+  let result ← runSession (sessionConfig 1000 (.omp options))
   let assertions : List Assertion :=
     match result with
     | .error .shutdownDeadlineExpired =>
@@ -366,7 +375,7 @@ private def hookSequence (hooks : HookInterface) :
   let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
   let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
   let writeLate ← hookEAsync (hooks.writeFn (utf8 "late\n"))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -389,12 +398,12 @@ private def refusalSequence (hooks : HookInterface) :
     { writeBeforeSpawn := writeBeforeSpawn
       readBeforeSpawn := readBeforeSpawn }
 
-private def runWithFreshHooks {α : Type} (options : SpawnOptions)
+private def runWithFreshHooks {α : Type} (plan : SpawnPlan)
     (program : HookInterface → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push options
+  let hooks ← makeHooks push plan
   LeanIn.Runtime.run executor (program hooks)
 
 private def runTX8 (fakeChild : String) : IO Nat := do
@@ -409,7 +418,7 @@ private def runTX8 (fakeChild : String) : IO Nat := do
           extraArgs := [fixturePath "fake_drain.jsonl", "--drain-eof"] }
       let sequence ←
         try
-          runWithFreshHooks options hookSequence
+          runWithFreshHooks (.omp options) hookSequence
         catch e =>
           pure (.error e)
       let mainAssertions : List Assertion :=
@@ -435,7 +444,7 @@ private def runTX8 (fakeChild : String) : IO Nat := do
                     "write succeeded",
               checkIoUnitOk "terminate completes without error after child self-exit"
                 r.terminate ]
-      let refusal ← runWithFreshHooks options refusalSequence
+      let refusal ← runWithFreshHooks (.omp options) refusalSequence
       let refusalAssertions : List Assertion :=
         match refusal with
         | .error _ =>
@@ -473,7 +482,7 @@ private def teardownCycle (hooks : HookInterface) :
   let _ ← hookEAsync hooks.closeStdinFn
   let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
   let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -497,7 +506,7 @@ private def runTX10 (fakeChild : String) : IO Nat := do
       for cycle in List.range 100 do
         let cycleResult ←
           try
-            runWithFreshHooks options teardownCycle
+            runWithFreshHooks (.omp options) teardownCycle
           catch e =>
             pure (.error e)
         let assertions : List Assertion :=
@@ -534,7 +543,7 @@ private def runTX11 (fakeChild : String) : IO Nat := do
       extraArgs := [fixturePath "fake_lifecycle.jsonl", "--close-stdin"] }
   let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
     try
-      pure (.ok (← runSession options (sessionConfig 10000)))
+      pure (.ok (← runSession (sessionConfig 10000 (.omp options))))
     catch e =>
       pure (.error e)
   let assertions : List Assertion :=
@@ -566,7 +575,7 @@ private def runTX12 (fakeChild : String) : IO Nat := do
       extraArgs := [fixturePath "fake_lifecycle.jsonl", "--oversize"] }
   let outcome : Except IO.Error (Except SessionError SessionDriverState) ←
     try
-      pure (.ok (← runSession options (sessionConfig 10000)))
+      pure (.ok (← runSession (sessionConfig 10000 (.omp options))))
     catch e =>
       pure (.error e)
   let assertions : List Assertion :=
@@ -616,7 +625,7 @@ private def tailSequence (hooks : HookInterface) :
   let _ ← hookEAsync hooks.closeStdinFn
   let readTail ← hookEAsync (hooks.readLineFn (some 5000))
   let readEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureEAsyncError (hookEAsync hooks.terminateFn)
+  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
   pure
     { spawn := spawn
       readReady := readReady
@@ -639,7 +648,7 @@ private def runTX13 (fakeChild : String) : IO Nat := do
           extraArgs := [fixturePath "fake_tail.jsonl", "--tail-no-newline"] }
       let sequence ←
         try
-          runWithFreshHooks options tailSequence
+          runWithFreshHooks (.omp options) tailSequence
         catch e =>
           pure (.error e)
       let assertions : List Assertion :=
@@ -671,6 +680,417 @@ private def runTX13 (fakeChild : String) : IO Nat := do
       report "TX13"
         [ checkBool "fixture has three frame lines" false
             s!"line count {lines.length}" ]
+
+/-- Split NUL-separated bytes (the `/proc/self/cmdline` and `/proc/self/environ` form) into
+strings, dropping the single trailing empty segment produced by the final NUL. -/
+private def nulSeparated (bytes : ByteArray) : Option (List String) :=
+  match String.fromUTF8? bytes with
+  | none => none
+  | some text =>
+      let parts := text.splitOn "\u0000"
+      let parts :=
+        match parts.reverse with
+        | "" :: rest => rest.reverse
+        | _ => parts
+      some parts
+
+/-- Read the wrapper's recorded argv and environment files: `<base>.argv` holds the
+NUL-separated received argv, and `<base>.env` holds the NUL-separated received environment. -/
+private def readWrapperRecord (recordBase : String) :
+    IO (Except String (List String × List (String × String))) := do
+  try
+    let argvBytes ← IO.FS.readBinFile s!"{recordBase}.argv"
+    let envBytes ← IO.FS.readBinFile s!"{recordBase}.env"
+    match nulSeparated argvBytes with
+    | none => pure (.error "wrapper argv record is not valid UTF-8")
+    | some argv =>
+        match parseEnviron envBytes with
+        | .ok env => pure (.ok (argv, env))
+        | .error err => pure (.error s!"wrapper env record malformed: {reprStr err}")
+  catch e =>
+    pure (.error s!"wrapper record unreadable: {toString e}")
+
+/-- Read the check process's own inherited environment through `parseEnviron`. -/
+private def parentEnvEntries : IO (Except String (List (String × String))) := do
+  let bytes ← IO.FS.readBinFile "/proc/self/environ"
+  pure
+    (match parseEnviron bytes with
+     | .ok entries => .ok entries
+     | .error err => .error (reprStr err))
+
+/-- The first value for `key` in an environment entry list. -/
+private def envLookup (key : String) (entries : List (String × String)) : Option String :=
+  match entries.find? (fun pair => pair.1 == key) with
+  | some pair => some pair.2
+  | none => none
+
+/-- Whether two environment entry lists carry exactly the same keys and values, one entry per
+key, independent of entry order. The runtime that marshals the environment to the child owns
+the child's entry order; the library's merge order is pinned separately by TX1 and TX4. -/
+private def envSameEntries (actual expected : List (String × String)) : Bool :=
+  actual.length == expected.length &&
+    actual.all (fun pair => envLookup pair.1 expected == some pair.2) &&
+    expected.all (fun pair => envLookup pair.1 actual == some pair.2)
+
+private def runTX14 (fakeChild fakeWrapper : String) : IO Nat := do
+  IO.FS.withTempDir fun dir => do
+    let recordBase := s!"{dir.toString}/tx14"
+    let plannedArgv : List String :=
+      [ fakeWrapper, fakeChild, "--mode", "rpc", fixturePath "fake_lifecycle.jsonl",
+        "@wrapped-token", "--goal", "--resume" ]
+    let delta : List (String × String) :=
+      [ ("PATH", "/nonexistent/omp-rpc-tx14-path-first"),
+        ("OMP_RPC_TXCHECK_NEW", "first"),
+        ("PATH", "/nonexistent/omp-rpc-tx14-path-final"),
+        ("OMP_RPC_TXCHECK_NEW", "second"),
+        ("OMP_RPC_TXCHECK_RECORD", recordBase) ]
+    let lines ← readFixtureLines "fake_lifecycle.jsonl"
+    match lines with
+    | _ :: negotiateLine :: _ :: [] =>
+        let negotiateFrame ←
+          decodeFixtureFrame "fake_lifecycle negotiate response" negotiateLine
+        let expected : List SessionEvent :=
+          [ .completed "1" "negotiate_protocol" negotiateFrame,
+            .promptCompleted "2" (.result true .completed none),
+            .settled ]
+        let parent ← parentEnvEntries
+        let outcome : Except String (Except SessionError SessionDriverState) ←
+          try
+            pure (.ok (← runSession (sessionConfig 10000 (.custom plannedArgv delta))))
+          catch e =>
+            pure (.error (toString e))
+        let record ← readWrapperRecord recordBase
+        let lifecycleAssertions : List Assertion :=
+          match outcome with
+          | .error err =>
+              [ checkBool "runSession returns a typed result over the wrapper" false
+                  s!"outer IO exception: {err}" ]
+          | .ok result =>
+              match result with
+              | .error err =>
+                  [ checkBool "runSession completes the lifecycle over the wrapper" false
+                      s!"got error({reprStr err})" ]
+              | .ok finalState =>
+                  [ checkEq "events bind decoded negotiate response and completion"
+                      finalState.events expected eventsStr,
+                    checkEq "parseErrors empty" finalState.parseErrors
+                      ([] : List WireError) (fun errs => reprStr errs),
+                    checkBool "engine settled" finalState.engine.settled
+                      s!"settled={finalState.engine.settled}" ]
+        let pathPrecondition : Assertion :=
+          match parent with
+          | .ok parentEntries =>
+              checkBool "parent environment contains PATH (in-place replace precondition)"
+                (parentEntries.any (fun pair => pair.1 == "PATH"))
+                "PATH absent from parent environment"
+          | .error detail =>
+              checkBool "parent environment contains PATH (in-place replace precondition)"
+                false detail
+        let argvAssertion : Assertion :=
+          match record with
+          | .ok (argv, _) =>
+              checkEq
+                "wrapper received exactly the planned argv, program position included"
+                argv plannedArgv (fun xs => reprStr xs)
+          | .error detail =>
+              checkBool
+                "wrapper received exactly the planned argv, program position included"
+                false detail
+        let envAssertion : Assertion :=
+          match record, parent with
+          | .ok (_, env), .ok parentEntries =>
+              let expectedEnv := merge parentEntries delta
+              checkBool
+                "wrapper environment holds exactly the merged entries: in-place replace, append new, last wins"
+                (envSameEntries env expectedEnv)
+                s!"actual={envListStr env} expected={envListStr expectedEnv}"
+          | .ok (_, _), .error detail =>
+              checkBool
+                "wrapper environment holds exactly the merged entries: in-place replace, append new, last wins"
+                false s!"parent environment unavailable: {detail}"
+          | .error detail, _ =>
+              checkBool
+                "wrapper environment holds exactly the merged entries: in-place replace, append new, last wins"
+                false detail
+        let deltaValueAssertions : List Assertion :=
+          match record with
+          | .ok (_, env) =>
+              [ checkEq "PATH delta key observed with its last value"
+                  (envLookup "PATH" env) (some "/nonexistent/omp-rpc-tx14-path-final")
+                  (fun x => reprStr x),
+                checkEq "new delta key observed with its last value"
+                  (envLookup "OMP_RPC_TXCHECK_NEW" env) (some "second")
+                  (fun x => reprStr x) ]
+          | .error detail =>
+              [ checkBool "PATH delta key observed with its last value" false detail,
+                checkBool "new delta key observed with its last value" false detail ]
+        report "TX14"
+          (lifecycleAssertions ++ [pathPrecondition, argvAssertion, envAssertion] ++
+            deltaValueAssertions)
+    | _ =>
+        report "TX14"
+          [ checkBool "fixture has three frame lines" false
+              s!"line count {lines.length}" ]
+
+private def runTX15 (fakeChild fakeWrapper : String) : IO Nat := do
+  IO.FS.withTempDir fun dir => do
+    let recordBase := s!"{dir.toString}/tx15"
+    let plannedArgv : List String :=
+      [ fakeWrapper, fakeChild, "--mode", "rpc", fixturePath "fake_drain.jsonl",
+        "--drain-eof" ]
+    let delta : List (String × String) :=
+      [ ("OMP_RPC_TXCHECK_MARK", "first"),
+        ("OMP_RPC_TXCHECK_MARK", "final"),
+        ("OMP_RPC_TXCHECK_RECORD", recordBase) ]
+    let lines ← readFixtureLines "fake_drain.jsonl"
+    match lines with
+    | readyLine :: negotiateLine :: promptLine :: [] =>
+        let readyBytes := utf8 readyLine
+        let negotiateBytes := utf8 negotiateLine
+        let promptBytes := utf8 promptLine
+        let sequence ←
+          try
+            runWithFreshHooks (.custom plannedArgv delta) hookSequence
+          catch e =>
+            pure (.error e)
+        let record ← readWrapperRecord recordBase
+        let sequenceAssertions : List Assertion :=
+          match sequence with
+          | .error err =>
+              [ checkBool "hook sequence completed" false s!"outer IO error: {err}" ]
+          | .ok r =>
+              [ checkUnitOk "spawn succeeds" r.spawn,
+                checkReadEq "readLine none returns immediate ready line" r.readReady
+                  (.ok (.line readyBytes)),
+                checkUnitOk "write trigger succeeds" r.writeTrigger,
+                checkReadEq "armed readLine returns negotiate response line"
+                  r.readNegotiate (.ok (.line negotiateBytes)),
+                checkReadEq "post-close drain read returns prompt result line"
+                  r.readDrainResult (.ok (.line promptBytes)),
+                checkReadEq "post-close drain reaches eof" r.readDrainEof (.ok .eof),
+                match r.writeLate with
+                | .error detail =>
+                    checkBool "write after close fails with nonempty detail"
+                      (detail != "") s!"detail={reprStr detail}"
+                | .ok () =>
+                    checkBool "write after close fails with nonempty detail" false
+                      "write succeeded",
+                checkIoUnitOk "terminate completes without error after child self-exit"
+                  r.terminate ]
+        let argvAssertion : Assertion :=
+          match record with
+          | .ok (argv, _) =>
+              checkEq "wrapper received exactly the planned argv through makeHooks"
+                argv plannedArgv (fun xs => reprStr xs)
+          | .error detail =>
+              checkBool "wrapper received exactly the planned argv through makeHooks"
+                false detail
+        let envAssertions : List Assertion :=
+          match record with
+          | .ok (_, env) =>
+              [ checkEq "new delta key merged with its last value through makeHooks"
+                  (envLookup "OMP_RPC_TXCHECK_MARK" env) (some "final")
+                  (fun x => reprStr x),
+                checkEq "record delta key present with its planned value"
+                  (envLookup "OMP_RPC_TXCHECK_RECORD" env) (some recordBase)
+                  (fun x => reprStr x) ]
+          | .error detail =>
+              [ checkBool "new delta key merged with its last value through makeHooks"
+                  false detail,
+                checkBool "record delta key present with its planned value" false detail ]
+        report "TX15" (sequenceAssertions ++ [argvAssertion] ++ envAssertions)
+    | _ =>
+        report "TX15"
+          [ checkBool "fixture has three frame lines" false
+              s!"line count {lines.length}" ]
+
+private def runTX16 : IO Nat := do
+  let missing := "/nonexistent/omp-rpc-txcheck-wrapper"
+  let plan : SpawnPlan :=
+    .custom [missing, "ignored-argument"] [("OMP_RPC_TXCHECK_NEW", "1")]
+  let outcome : Except String (Except SessionError SessionDriverState) ←
+    try
+      pure (.ok (← runSession (sessionConfig 10000 plan)))
+    catch e =>
+      pure (.error (toString e))
+  let assertions : List Assertion :=
+    match outcome with
+    | .error err =>
+        [ checkBool "runSession returns typed spawnFailed rather than throwing" false
+            s!"outer IO exception: {err}" ]
+    | .ok result =>
+        match result with
+        | .error (.spawnFailed detail) =>
+            [ checkBool "spawnFailed detail is nonempty" (detail != "")
+                s!"detail={reprStr detail}",
+              checkBool "spawnFailed detail names the missing program and spawn route"
+                (containsSubstr detail "child spawn failed" &&
+                  containsSubstr detail missing)
+                s!"detail={reprStr detail}" ]
+        | other =>
+            [ checkBool "runSession returns typed spawnFailed" false
+                s!"got {resultStr other}" ]
+  report "TX16" assertions
+
+private def submissionsStr (entries : List (String × SubmissionRecord)) : String :=
+  entries.foldl (fun acc (id, record) =>
+    let status :=
+      match record.status with
+      | .awaiting => "awaiting"
+      | .finished => "finished"
+    acc ++ s!"({id},{record.command},{status}) ") "(empty)"
+
+private def promptTableStr (entries : List (String × PromptProgress)) : String :=
+  entries.foldl (fun acc (id, progress) =>
+    let label :=
+      match progress with
+      | .awaitingResult => "awaitingResult"
+      | .completed => "completed"
+    acc ++ s!"({id},{label}) ") "(empty)"
+
+/-- The attach machine over the plan-built hooks. -/
+async def attachSession (ops : HookInterface) (sessionId : String)
+    (state : SessionDriverState) : SessionDriverState raises SessionError := do
+  let attached : SessionDriverState := await (Session.attach.run ops sessionId state)
+  return attached
+
+/-- Drive `Session.attach` over the plan-built hooks and terminate the child on the way
+out, capturing both the typed attach result and the terminate outcome. -/
+private def attachProgram (sessionId : String) (state : SessionDriverState)
+    (hooks : HookInterface) :
+    LeanIn.Task.EAsync IO.Error
+      (Except SessionError SessionDriverState × Except IO.Error Unit) := do
+  let attached ← captureRaiseError (attachSession hooks sessionId state)
+  let terminated ← captureRaiseError (hookEAsync hooks.terminateFn)
+  pure (attached, terminated)
+
+/-- Build a rehydrated driver state holding one in-flight steer under id "1" by submitting
+through the public core and round-tripping it through `Session.snapshot`/`Session.restore`. -/
+private def rehydratedSteerState : Except String SessionDriverState :=
+  let steerParams : SteerParams := { message := "go", images := none }
+  match Session.submit SessionDriverState.new (.steer steerParams) with
+  | .error err => .error s!"steer submit refused: {reprStr err}"
+  | .ok (_, state) => Session.restore (Session.snapshot state)
+
+private def runTX17 (fakeChild fakeWrapper : String) : IO Nat := do
+  IO.FS.withTempDir fun dir => do
+    let recordBase := s!"{dir.toString}/tx17"
+    let requestedSessionId : String := "sess-attach-1"
+    let plannedArgv : List String :=
+      [ fakeWrapper, fakeChild, "--mode", "rpc", fixturePath "fake_attach.jsonl" ]
+    let delta : List (String × String) :=
+      [ ("OMP_RPC_TXCHECK_RECORD", recordBase),
+        ("OMP_RPC_TXCHECK_TX17", "first"),
+        ("OMP_RPC_TXCHECK_TX17", "final") ]
+    let plan : SpawnPlan := .custom plannedArgv delta
+    let lines ← readFixtureLines "fake_attach.jsonl"
+    match lines with
+    | [readyLine, negotiateLine, openLine] =>
+        match rehydratedSteerState with
+        | .error err =>
+            report "TX17" [checkBool "rehydrated steer state builds" false err]
+        | .ok rehydrated =>
+            let _readyFrame ← decodeFixtureFrame "fake_attach ready frame" readyLine
+            let negotiateFrame ←
+              decodeFixtureFrame "fake_attach negotiate response" negotiateLine
+            let openFrame ←
+              decodeFixtureFrame "fake_attach open_session response" openLine
+            let rehydrationAssertions : List Assertion :=
+              [ checkEq "rehydrated state keeps the in-flight steer pending under id 1"
+                  rehydrated.engine.pendingCommands [("1", "steer")]
+                  (fun entries => reprStr entries),
+                checkEq "rehydrated state advances nextId to 2"
+                  rehydrated.engine.nextId 2 toString,
+                checkBool "rehydrated state starts unnegotiated with the steer awaiting"
+                  (!rehydrated.engine.negotiated &&
+                    rehydrated.submissions ==
+                      [("1", { command := "steer", status := .awaiting })])
+                  s!"negotiated={rehydrated.engine.negotiated} submissions={submissionsStr rehydrated.submissions}" ]
+            let outcome : Except String
+                (Except IO.Error
+                  (Except SessionError SessionDriverState × Except IO.Error Unit)) ←
+              try
+                pure (.ok (← runWithFreshHooks plan
+                  (attachProgram requestedSessionId rehydrated)))
+              catch e =>
+                pure (.error (toString e))
+            let record ← readWrapperRecord recordBase
+            let argvAssertion : Assertion :=
+              match record with
+              | .ok (argv, _) =>
+                  checkEq "wrapper received exactly the planned argv through makeHooks"
+                    argv plannedArgv (fun xs => reprStr xs)
+              | .error detail =>
+                  checkBool "wrapper received exactly the planned argv through makeHooks"
+                    false detail
+            let envAssertions : List Assertion :=
+              match record with
+              | .ok (_, env) =>
+                  [ checkEq "record delta key present with its planned value"
+                      (envLookup "OMP_RPC_TXCHECK_RECORD" env) (some recordBase)
+                      (fun x => reprStr x),
+                    checkEq "delta key merged with its last value through makeHooks"
+                      (envLookup "OMP_RPC_TXCHECK_TX17" env) (some "final")
+                      (fun x => reprStr x) ]
+              | .error detail =>
+                  [ checkBool "record delta key present with its planned value" false detail,
+                    checkBool "delta key merged with its last value through makeHooks" false detail ]
+            let lifecycleAssertions : List Assertion :=
+              match outcome with
+              | .error err =>
+                  [ checkBool "attach composition completed without an outer IO exception" false
+                      s!"outer IO exception: {err}" ]
+              | .ok (.error ioErr) =>
+                  [ checkBool "attach composition completed without an outer IO error" false
+                      s!"outer IO error: {ioErr}" ]
+              | .ok (.ok (attachedResult, terminateResult)) =>
+                  [ checkIoUnitOk "terminate completes without error after attach" terminateResult ] ++
+                  match attachedResult with
+                  | .error err =>
+                      [ checkBool "Session.attach binds over the .custom plan hooks" false
+                          s!"got error({reprStr err})" ]
+                  | .ok attached =>
+                      let expectedEvents : List SessionEvent :=
+                        [ .completed "2" "negotiate_protocol" negotiateFrame,
+                          .completed "3" "open_session" openFrame ]
+                      let openSessionId? : Option String :=
+                        match attached.events.filter (fun event =>
+                            match event with
+                            | .completed id _ _ => id == "3"
+                            | _ => false) with
+                        | [event] => (Session.completedOpenSession? event).map
+                            (fun result => result.sessionId)
+                        | _ => none
+                      [ checkEq "attach events bind the renegotiate and open_session completions"
+                          attached.events expectedEvents eventsStr,
+                        checkEq "bind completion decodes the requested session id"
+                          openSessionId? (some requestedSessionId) (fun o => reprStr o),
+                        checkEq "attach preserves the steer registry and finishes the bind"
+                          attached.submissions
+                          [("1", { command := "steer", status := .awaiting }),
+                           ("3", { command := "open_session", status := .finished })]
+                          submissionsStr,
+                        checkEq "attach preserves pendingCommands with only steer left"
+                          attached.engine.pendingCommands [("1", "steer")]
+                          (fun entries => reprStr entries),
+                        checkEq "attach leaves no pending prompts"
+                          attached.engine.pendingPrompts
+                          ([] : List (String × PromptProgress)) promptTableStr,
+                        checkBool "attach renegotiates the engine and leaves the stretch closed"
+                          (attached.engine.negotiated && !attached.stretchOpen)
+                          s!"negotiated={attached.engine.negotiated} stretchOpen={attached.stretchOpen}",
+                        checkEq "attach advances nextId to 4"
+                          attached.engine.nextId 4 toString,
+                        checkEq "attach records no parse errors"
+                          attached.parseErrors ([] : List WireError) (fun errs => reprStr errs),
+                        checkBool "attach returns an untorn-down state" (!attached.tornDown)
+                          s!"tornDown={attached.tornDown}" ]
+            report "TX17"
+              (rehydrationAssertions ++ lifecycleAssertions ++ [argvAssertion] ++ envAssertions)
+    | _ =>
+        report "TX17"
+          [ checkBool "fake_attach fixture has three frame lines" false
+              s!"line count {lines.length}" ]
 
 private structure LiveResults where
   spawn : Except String Unit
@@ -914,7 +1334,7 @@ private def runTX9 (ompPath : String) : IO Nat := do
         s!"TX9 transcript: rendered argv={reprStr rendered.argv} env={reprStr rendered.env} (env is a delta over inherited /proc/self/environ)"
   | .error err =>
       IO.println s!"TX9 transcript: render error={reprStr err}"
-  let sequence ← runWithFreshHooks options liveSequence
+  let sequence ← runWithFreshHooks (.omp options) liveSequence
   match sequence with
   | .error _ =>
       IO.println "TX9 transcript: outer IO error"
@@ -1013,16 +1433,380 @@ private def runTX9 (ompPath : String) : IO Nat := do
           drainAssertion,
           writesAssertion ]
 
-private def run (fakeChild : Option String) (ompPath : Option String)
-    (skipLive : Bool := false) : IO UInt32 := do
-  match fakeChild, ompPath, skipLive with
-  | none, _, _ =>
+private def invokeHook {α : Type}
+    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    IO (Except IO.Error α) := do
+  let result ← IO.mkRef (none : Option (Except IO.Error α))
+  register
+    (fun value => result.set (some (.ok value)))
+    (fun error => result.set (some (.error error)))
+  match ← result.get with
+  | some outcome => pure outcome
+  | none =>
+      pure (.error
+        (IO.userError "hook callback returned without resuming its continuation"))
+
+private def checkHookTyped [BEq ε] [BEq α] (label : String)
+    (actual : Except IO.Error (Except ε α)) (expected : Except ε α)
+    (render : Except ε α → String) : Assertion :=
+  match actual with
+  | .ok value =>
+      let equal :=
+        match value, expected with
+        | .ok a, .ok b => a == b
+        | .error a, .error b => a == b
+        | _, _ => false
+      { label := label
+        ok := equal
+        detail := s!"actual={render value} expected={render expected}" }
+  | .error err => checkBool label false s!"outer IO error: {err}"
+
+private def briefReadResultStr (result : Except String SessionRead) : String :=
+  match result with
+  | .error detail => s!"error({reprStr detail})"
+  | .ok .eof => "ok(eof)"
+  | .ok .timedOut => "ok(timedOut)"
+  | .ok (.line bytes) => s!"ok(line(<{bytes.size} bytes>))"
+
+private def checkHookCapFailure (label : String)
+    (actual : Except IO.Error (Except String SessionRead)) : Assertion :=
+  match actual with
+  | .error err =>
+      checkBool label false s!"outer IO error: {err}"
+  | .ok (.error detail) =>
+      let markerOk := containsSubstr detail "exceeded the read cap"
+      let capOk := containsSubstr detail s!"{defaultMaxFrameBytes}"
+      checkBool label (markerOk && capOk)
+        s!"detail={reprStr detail} markerOk={markerOk} capOk={capOk}"
+  | .ok other =>
+      checkBool label false s!"got {briefReadResultStr other}"
+
+private def streamEventsStr (events : List StreamEvent) : String :=
+  reprStr events
+
+private def byteListStr (bytes : List ByteArray) : String :=
+  "[" ++ String.intercalate ", " (bytes.map bytesStr) ++ "]"
+
+private def runSX1 : IO Nat := do
+  let drainLines ← readFixtureLines "fake_drain.jsonl"
+  let tailLines ← readFixtureLines "fake_tail.jsonl"
+  match drainLines, tailLines with
+  | [readyLine, negotiateLine, promptLine],
+    [tailReady, tailNegotiate, tailPrompt] =>
+      let drainTranscript := utf8 (String.intercalate "\n" drainLines ++ "\n")
+      let drain ← makeStreamHooks drainTranscript
+      let spawn ← invokeHook drain.hooks.spawnFn
+      let readReady ← invokeHook (drain.hooks.readLineFn none)
+      let writeTrigger ← invokeHook (drain.hooks.writeFn (utf8 "trigger\n"))
+      let readNegotiate ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let closeStdin ← invokeHook drain.hooks.closeStdinFn
+      let readDrainResult ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let readDrainEof ← invokeHook (drain.hooks.readLineFn (some 5000))
+      let writeLate ← invokeHook (drain.hooks.writeFn (utf8 "late\n"))
+      let terminate ← invokeHook drain.hooks.terminateFn
+      let spawnAfterTerminate ← invokeHook drain.hooks.spawnFn
+      let drainState ← drain.state.get
+      let mainAssertions : List Assertion :=
+        [ checkHookTyped "spawn succeeds" spawn (.ok ()) exceptUnitStr,
+          checkHookTyped "readLine none returns ready line" readReady
+            (.ok (.line (utf8 readyLine))) readResultStr,
+          checkHookTyped "write trigger succeeds" writeTrigger (.ok ()) exceptUnitStr,
+          checkHookTyped "armed readLine returns negotiate line" readNegotiate
+            (.ok (.line (utf8 negotiateLine))) readResultStr,
+          checkIoUnitOk "closeStdin succeeds" closeStdin,
+          checkHookTyped "drain read returns prompt result line" readDrainResult
+            (.ok (.line (utf8 promptLine))) readResultStr,
+          checkHookTyped "drain read reaches eof" readDrainEof (.ok .eof)
+            readResultStr,
+          checkHookTyped "write after close refused as frame sink closed" writeLate
+            (.error "frame sink is closed") exceptUnitStr,
+          checkIoUnitOk "terminate succeeds" terminate,
+          checkHookTyped "spawn after terminate refused as frame source terminated"
+            spawnAfterTerminate (.error "frame source is terminated") exceptUnitStr,
+          checkEq "recorded lifecycle events bind spawn, closeStdin, terminate"
+            drainState.events
+            [StreamEvent.spawn, StreamEvent.closeStdin, StreamEvent.terminate]
+            streamEventsStr,
+          checkEq "writeLog records only accepted writes" drainState.writeLog
+            ([utf8 "trigger\n"] : List ByteArray) byteListStr,
+          checkBool "state reflects closed and terminated source"
+            (drainState.closed && drainState.terminated && !drainState.spawned)
+            s!"closed={drainState.closed} terminated={drainState.terminated} spawned={drainState.spawned}" ]
+
+      let preSpawnTranscript := utf8 "pending\n"
+      let preSpawn ← makeStreamHooks preSpawnTranscript
+      let preWrite ← invokeHook (preSpawn.hooks.writeFn (utf8 "early\n"))
+      let preRead ← invokeHook (preSpawn.hooks.readLineFn none)
+      let preState ← preSpawn.state.get
+      let preSpawnAssertions : List Assertion :=
+        [ checkHookTyped "write before spawn refused as frame source not spawned"
+            preWrite (.error "frame source is not spawned") exceptUnitStr,
+          checkHookTyped "readLine before spawn refused as frame source not spawned"
+            preRead (.error "frame source is not spawned") readResultStr,
+          checkEq "refused pre-spawn write is not recorded" preState.writeLog
+            ([] : List ByteArray) byteListStr,
+          checkEq "refused pre-spawn calls log no lifecycle events" preState.events
+            ([] : List StreamEvent) streamEventsStr,
+          checkBool "pre-spawn transcript unconsumed and source unspawned"
+            (!preState.spawned && preState.pending == preSpawnTranscript)
+            s!"spawned={preState.spawned} pendingSize={preState.pending.size} expectedSize={preSpawnTranscript.size}" ]
+
+      let crTranscript := utf8 "first\r\nsecond\rthird\nfourth\r"
+      let cr ← makeStreamHooks crTranscript
+      let crSpawn ← invokeHook cr.hooks.spawnFn
+      let crFirst ← invokeHook (cr.hooks.readLineFn none)
+      let crSecond ← invokeHook (cr.hooks.readLineFn none)
+      let crThird ← invokeHook (cr.hooks.readLineFn none)
+      let crEof ← invokeHook (cr.hooks.readLineFn none)
+      let crTerminate ← invokeHook cr.hooks.terminateFn
+      let crAssertions : List Assertion :=
+        [ checkHookTyped "CRLF transcript spawn succeeds" crSpawn (.ok ())
+            exceptUnitStr,
+          checkHookTyped "readLine strips CRLF and returns first line" crFirst
+            (.ok (.line (utf8 "first"))) readResultStr,
+          checkHookTyped "readLine preserves bare CR mid-line" crSecond
+            (.ok (.line (utf8 "second\rthird"))) readResultStr,
+          checkHookTyped "readLine preserves trailing bare CR at end of stream"
+            crThird (.ok (.line (utf8 "fourth\r"))) readResultStr,
+          checkHookTyped "readLine after CR transcript reaches eof" crEof
+            (.ok .eof) readResultStr,
+          checkIoUnitOk "CR transcript terminate succeeds" crTerminate ]
+
+      let oversizeTranscript : ByteArray :=
+        ByteArray.mk (Array.replicate 2097152 (97 : UInt8))
+      let capPrecondition : Assertion :=
+        checkBool
+          "cap precondition: oversize transcript exceeds defaultMaxFrameBytes with no newline"
+          (defaultMaxFrameBytes < oversizeTranscript.size &&
+            oversizeTranscript.size == 2097152)
+          s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes={oversizeTranscript.size}"
+      let oversize ← makeStreamHooks oversizeTranscript
+      let capSpawn ← invokeHook oversize.hooks.spawnFn
+      let capRead ← invokeHook (oversize.hooks.readLineFn none)
+      let capReadAgain ← invokeHook (oversize.hooks.readLineFn (some 5000))
+      let capState ← oversize.state.get
+      let capAssertions : List Assertion :=
+        [ capPrecondition,
+          checkHookTyped "oversize transcript spawn succeeds" capSpawn (.ok ())
+            exceptUnitStr,
+          checkHookCapFailure "capped read refused with cap marker and cap value"
+            capRead,
+          checkHookCapFailure
+            "read after cap refusal also refuses without delivering a split line"
+            capReadAgain,
+          checkBool "cap refusal leaves transcript suffix unconsumed"
+            (!capState.eofReached &&
+              capState.pending.size == oversizeTranscript.size)
+            s!"eofReached={capState.eofReached} pendingSize={capState.pending.size} expectedSize={oversizeTranscript.size}" ]
+
+      let tailTranscript := utf8 (String.intercalate "\n" tailLines)
+      let tail ← makeStreamHooks tailTranscript
+      let tailSpawn ← invokeHook tail.hooks.spawnFn
+      let tailReadReady ← invokeHook (tail.hooks.readLineFn none)
+      let tailWriteTrigger ← invokeHook (tail.hooks.writeFn (utf8 "trigger\n"))
+      let tailReadNegotiate ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailClose ← invokeHook tail.hooks.closeStdinFn
+      let tailReadFinal ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailReadEof ← invokeHook (tail.hooks.readLineFn (some 5000))
+      let tailTerminate ← invokeHook tail.hooks.terminateFn
+      let tailAssertions : List Assertion :=
+        [ checkHookTyped "tail transcript spawn succeeds" tailSpawn (.ok ())
+            exceptUnitStr,
+          checkHookTyped "tail transcript readLine none returns ready line"
+            tailReadReady (.ok (.line (utf8 tailReady))) readResultStr,
+          checkHookTyped "tail transcript write trigger succeeds" tailWriteTrigger
+            (.ok ()) exceptUnitStr,
+          checkHookTyped "tail transcript armed readLine returns negotiate line"
+            tailReadNegotiate (.ok (.line (utf8 tailNegotiate))) readResultStr,
+          checkIoUnitOk "tail transcript closeStdin succeeds" tailClose,
+          checkHookTyped
+            "post-close armed read delivers unterminated tail as one final line (fixture tail bytes)"
+            tailReadFinal (.ok (.line (utf8 tailPrompt))) readResultStr,
+          checkHookTyped "read after final tail line reaches eof" tailReadEof
+            (.ok .eof) readResultStr,
+          checkIoUnitOk "tail transcript terminate succeeds" tailTerminate ]
+
+      report "SX1"
+        (mainAssertions ++ preSpawnAssertions ++ crAssertions ++ capAssertions ++
+          tailAssertions)
+  | _, _ =>
+      report "SX1"
+        [ checkBool "both fixtures have three frame lines" false
+            s!"drain={drainLines.length} tail={tailLines.length}" ]
+
+/-- Run one compiled session machine with synchronous delivery, capturing both the typed
+`SessionError` channel and any outer `IO.Error` as values. -/
+private def runMachineIO {R : Type}
+    (machine : LeanIn.Async.CompletionOf SessionError R → IO Unit) :
+    IO (Except IO.Error (Except SessionError R)) := do
+  try
+    let outcome ← IO.mkRef (none : Option (Except SessionError R))
+    machine
+      { done := fun value => outcome.set (some (.ok value))
+        fail := fun error => outcome.set (some (.error error)) }
+    match ← outcome.get with
+    | some result => pure (.ok result)
+    | none =>
+        pure (.error
+          (IO.userError "session machine returned without resolving its completion"))
+  catch e =>
+    pure (.error e)
+
+/-- Drive the session lifecycle machine over a hook record with synchronous delivery. -/
+private def runStreamSession (hooks : HookInterface) (config : SessionRunConfig) :
+    IO (Except IO.Error (Except SessionError SessionDriverState)) :=
+  runMachineIO (fun completion => driveSession.run hooks config completion)
+
+private def runSX2 : IO Nat := do
+  let lines ← readFixtureLines "fake_lifecycle.jsonl"
+  match lines with
+  | _ :: negotiateLine :: _ :: [] =>
+      let negotiateFrame ←
+        decodeFixtureFrame "fake_lifecycle negotiate response" negotiateLine
+      let transcript := utf8 (String.intercalate "\n" lines ++ "\n")
+      let stream ← makeStreamHooks transcript
+      let outcome ← runStreamSession stream.hooks (sessionConfig 10000)
+      let expected : List SessionEvent :=
+        [ .completed "1" "negotiate_protocol" negotiateFrame,
+          .promptCompleted "2" (.result true .completed none),
+          .settled ]
+      let assertions : List Assertion :=
+        match outcome with
+        | .error err =>
+            [ checkBool "driveSession returned ok finalState" false
+                s!"outer IO error: {err}" ]
+        | .ok result =>
+            match result with
+            | .error err =>
+                [ checkBool "driveSession returned ok finalState" false
+                    s!"got error({reprStr err})" ]
+            | .ok finalState =>
+                [ checkEq "events bind decoded negotiate response and completion"
+                    finalState.events expected eventsStr,
+                  checkEq "parseErrors empty" finalState.parseErrors
+                    ([] : List WireError) (fun errs => reprStr errs),
+                  checkBool "engine settled" finalState.engine.settled
+                    s!"settled={finalState.engine.settled}" ]
+      report "SX2" assertions
+  | _ =>
+      report "SX2"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def runSX3 : IO Nat := do
+  let lines ← readFixtureLines "fake_lifecycle.jsonl"
+  match lines with
+  | _ :: _ :: _ :: [] =>
+      let negotiateWrite :=
+        utf8 (encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 }) ++
+          "\n")
+      let transcript := utf8 (String.intercalate "\n" lines ++ "\n")
+      let stream ← makeStreamHooks transcript
+      let handshakeOutcome ←
+        runMachineIO (fun completion => Session.handshake.run stream.hooks completion)
+      match handshakeOutcome with
+      | .error err =>
+          report "SX3"
+            [ checkBool "handshake returns ok state" false
+                s!"outer IO error: {err}" ]
+      | .ok (.error err) =>
+          report "SX3"
+            [ checkBool "handshake returns ok state" false
+                s!"got error({reprStr err})" ]
+      | .ok (.ok handshakeState) =>
+          let closeResult ← invokeHook stream.hooks.closeStdinFn
+          let stateAfterClose ← stream.state.get
+          let sendOutcome ← runMachineIO (fun completion =>
+            Session.send.run stream.hooks handshakeState
+              (.prompt (promptParams "hello")) completion)
+          let stateAfterSend ← stream.state.get
+          let assertions : List Assertion :=
+            [ checkIoUnitOk "explicit closeStdinFn closes the write side" closeResult,
+              checkEq
+                "writeLog holds exactly the handshake negotiate write before the prompt"
+                stateAfterClose.writeLog [negotiateWrite] byteListStr,
+              match sendOutcome with
+              | .error err =>
+                  checkBool "send returns typed writeFailed with nonempty detail" false
+                    s!"outer IO error: {err}"
+              | .ok (.error (.writeFailed detail)) =>
+                  checkBool "send returns typed writeFailed with nonempty detail"
+                    (detail != "") s!"detail={reprStr detail}"
+              | .ok other =>
+                  checkBool "send returns typed writeFailed with nonempty detail" false
+                    s!"got {resultStr other}",
+              checkEq "no prompt write was accepted after close"
+                stateAfterSend.writeLog [negotiateWrite] byteListStr,
+              checkEq "stream lifecycle records spawn then closeStdin"
+                stateAfterSend.events [StreamEvent.spawn, StreamEvent.closeStdin]
+                streamEventsStr,
+              checkBool "stream write side is closed and source remains spawned"
+                (stateAfterSend.closed && stateAfterSend.spawned)
+                s!"closed={stateAfterSend.closed} spawned={stateAfterSend.spawned}" ]
+          report "SX3" assertions
+  | _ =>
+      report "SX3"
+        [ checkBool "fixture has three frame lines" false
+            s!"line count {lines.length}" ]
+
+private def runSX4 : IO Nat := do
+  let oversizeTranscript : ByteArray :=
+    ByteArray.mk (Array.replicate 2097152 (97 : UInt8))
+  let capPrecondition : Assertion :=
+    checkBool
+      "cap precondition: transcript exceeds defaultMaxFrameBytes with no newline"
+      (defaultMaxFrameBytes < oversizeTranscript.size &&
+        oversizeTranscript.size == 2097152)
+      s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes={oversizeTranscript.size}"
+  let stream ← makeStreamHooks oversizeTranscript
+  let outcome ← runStreamSession stream.hooks (sessionConfig 10000)
+  let streamState ← stream.state.get
+  let assertions : List Assertion :=
+    match outcome with
+    | .error err =>
+        [ capPrecondition,
+          checkBool "driveSession returns typed readFailed with cap marker" false
+            s!"outer IO error: {err}",
+          checkBool "result is not shutdownDeadlineExpired" false
+            s!"outer IO error: {err}" ]
+    | .ok result =>
+        [ capPrecondition,
+          match result with
+          | .error (.readFailed detail) =>
+              let marker := "exceeded the read cap"
+              let markerOk :=
+                match detail.splitOn marker with
+                | _ :: remainder :: _ => remainder != ""
+                | _ => false
+              checkBool "driveSession returns typed readFailed with cap marker" markerOk
+                s!"detail={reprStr detail}"
+          | other =>
+              checkBool "driveSession returns typed readFailed with cap marker" false
+                s!"got {resultStr other}",
+          checkBool "result is not shutdownDeadlineExpired"
+            (match result with
+             | .error .shutdownDeadlineExpired => false
+             | _ => true)
+            s!"got {resultStr result}",
+          checkBool "cap refusal leaves transcript suffix unconsumed"
+            (!streamState.eofReached &&
+              streamState.pending.size == oversizeTranscript.size)
+            s!"eofReached={streamState.eofReached} pendingSize={streamState.pending.size} expectedSize={oversizeTranscript.size}" ]
+  report "SX4" assertions
+
+private def run (fakeChild : Option String) (fakeWrapper : Option String)
+    (ompPath : Option String) (skipLive : Bool := false) : IO UInt32 := do
+  match fakeChild, fakeWrapper, ompPath, skipLive with
+  | none, _, _, _ =>
       IO.println "FAIL setup: transport_check requires the fake_child binary path as its first argument"
       pure 2
-  | some _, none, false =>
-      IO.println "FAIL setup: transport_check requires the omp binary path as its second argument"
+  | some _, none, _, _ =>
+      IO.println "FAIL setup: transport_check requires the fake_wrapper binary path as its second argument"
       pure 2
-  | some fakeChild, ompPath, skipLive =>
+  | some _, some _, none, false =>
+      IO.println "FAIL setup: transport_check requires the omp binary path as its third argument"
+      pure 2
+  | some fakeChild, some fakeWrapper, ompPath, skipLive =>
       let mut failures := 0
       failures := failures + (← runTX1)
       failures := failures + (← runTX2)
@@ -1035,6 +1819,14 @@ private def run (fakeChild : Option String) (ompPath : Option String)
       failures := failures + (← runTX11 fakeChild)
       failures := failures + (← runTX12 fakeChild)
       failures := failures + (← runTX13 fakeChild)
+      failures := failures + (← runTX14 fakeChild fakeWrapper)
+      failures := failures + (← runTX15 fakeChild fakeWrapper)
+      failures := failures + (← runTX16)
+      failures := failures + (← runTX17 fakeChild fakeWrapper)
+      failures := failures + (← runSX1)
+      failures := failures + (← runSX2)
+      failures := failures + (← runSX3)
+      failures := failures + (← runSX4)
       if !skipLive then
         match ompPath with
         | some path => failures := failures + (← runTX9 path)
@@ -1048,7 +1840,8 @@ private def run (fakeChild : Option String) (ompPath : Option String)
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | fakeChild :: "--skip-live" :: _ => run (some fakeChild) none true
-  | fakeChild :: ompPath :: _ => run (some fakeChild) (some ompPath)
-  | fakeChild :: [] => run (some fakeChild) none
-  | [] => run none none
+  | fakeChild :: fakeWrapper :: "--skip-live" :: _ =>
+      run (some fakeChild) (some fakeWrapper) none true
+  | fakeChild :: fakeWrapper :: ompPath :: _ =>
+      run (some fakeChild) (some fakeWrapper) (some ompPath)
+  | _ => run none none none

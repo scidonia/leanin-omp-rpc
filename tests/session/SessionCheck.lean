@@ -114,6 +114,8 @@ private def eventStr : SessionEvent → String
       s!"completed({id},{command},{encodeFrame response})"
   | .failed command id error code =>
       s!"failed({command},{id},{reprStr error},{reprStr code})"
+  | .completionRefused id command detail =>
+      s!"completionRefused({id},{command},{reprStr detail})"
   | .staleCompletion id command frame =>
       s!"staleCompletion({id},{command},{encodeFrame frame})"
   | .uncorrelatedFrame frame => s!"uncorrelatedFrame({encodeFrame frame})"
@@ -126,6 +128,7 @@ private def eventStr : SessionEvent → String
   | .messageMismatch messageId _ => s!"messageMismatch({reprStr messageId})"
   | .messageDelta messageId event =>
       s!"messageDelta({reprStr messageId},{assistantEventStr event})"
+  | .tier3Event _ _ => "tier3Event"
 
 private def eventsStr (events : List SessionEvent) : String :=
   events.foldl (fun acc event => acc ++ eventStr event ++ "; ") "(empty)"
@@ -895,10 +898,31 @@ private def pumpM (state : SessionDriverState) :
     ScriptM (Except SessionError (SessionPump × SessionDriverState)) :=
   runMachine (fun hooks completion => Session.pump.run hooks state completion)
 
+private def attachM (sessionId : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError SessionDriverState) :=
+  runMachine (fun hooks completion =>
+    Session.attach.run hooks sessionId state completion)
+
 private def teardownM (budget : Nat) (state : SessionDriverState) :
     ScriptM (Except SessionError SessionDriverState) :=
   runMachine (fun hooks completion =>
     Session.teardown.run hooks budget state completion)
+
+private def awaitCompletionM (id : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitCompletion.run hooks state id completion)
+
+private def awaitEventM (predicate : SessionEvent → Bool)
+    (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitEvent.run hooks state predicate completion)
+
+private def awaitPromptSettlementM (id : String) (state : SessionDriverState) :
+    ScriptM (Except SessionError (SessionEvent × SessionDriverState)) :=
+  runMachine (fun hooks completion =>
+    Session.awaitPromptSettlement.run hooks state id completion)
 
 private def machineSubstrateSmoke : IO Nat := do
   let ref ← IO.mkRef
@@ -2997,6 +3021,2056 @@ private def runSS29 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS29" st.setupError assertions
 
+private def runSS30 : IO Nat := do
+  let steer1 ← loadFrame "response_steer_1.jsonl"
+  let nodata3 ← loadFrame "response_get_state_nodata_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let refusalDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got noData"
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .abort
+    let (_, st3) ← submitOk st2 .get_state
+    let refusedStep ← stepOk st3 nodata3
+    let controlStep ← stepOk refusedStep.state steer1
+    pure
+      [ checkEq "get_state response without data refuses with exact detail"
+          refusedStep.events
+          [.completionRefused "3" "get_state" refusalDetail]
+          eventsStr,
+        checkEq "refused get_state emits no completion"
+          (completedCount "3" refusedStep.state.events) 0 toString,
+        checkEq "refused get_state submission is finished"
+          refusedStep.state.submissions
+          [("1", { command := "steer", status := .awaiting }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished })]
+          submissionsStr,
+        checkEq "steer ack on declared no-data command still completes"
+          controlStep.events [.completed "1" "steer" steer1] eventsStr ]
+  match result with
+  | .ok assertions => report "SS30" none assertions
+  | .error message => report "SS30" (some message) []
+
+private def runSS31 : IO Nat := do
+  let steer1 ← loadFrame "response_steer_1.jsonl"
+  let setSlow3 ← loadFrame "response_set_slow_mode_mismatch_1.jsonl"
+  let unknownRaw4 ← loadFrame "response_unknown_cmd_raw_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let enabledDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got enabled"
+  let rawDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got raw"
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .abort
+    let (_, st3) ← submitOk st2 .get_state
+    let (_, st4) ← submitOk st3 .get_state
+    let variantA ← stepOk st4 setSlow3
+    let steerControl ← stepOk variantA.state steer1
+    let variantB ← stepOk steerControl.state unknownRaw4
+    let uncorrelatedStep ← stepOk SessionDriverState.new unknownRaw4
+    pure
+      [ checkEq "variant (a) set_slow_mode data under get_state refuses with enabled detail"
+          variantA.events
+          [.completionRefused "3" "get_state" enabledDetail]
+          eventsStr,
+        checkEq "variant (a) refusal emits no completion for id 3"
+          (completedCount "3" variantA.state.events) 0 toString,
+        checkEq "variant (a) refusal marks get_state id 3 finished"
+          variantA.state.submissions
+          [("1", { command := "steer", status := .awaiting }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished }),
+           ("4", { command := "get_state", status := .awaiting })]
+          submissionsStr,
+        checkEq "steer ack still completes after refusal"
+          steerControl.events [.completed "1" "steer" steer1] eventsStr,
+        checkEq "variant (b) raw unknown-command data under get_state refuses with raw detail"
+          variantB.events
+          [.completionRefused "4" "get_state" rawDetail]
+          eventsStr,
+        checkEq "variant (b) refusal emits no completion for id 4"
+          (completedCount "4" variantB.state.events) 0 toString,
+        checkEq "variant (b) refusal marks get_state id 4 finished"
+          variantB.state.submissions
+          [("1", { command := "steer", status := .finished }),
+           ("2", { command := "abort", status := .awaiting }),
+           ("3", { command := "get_state", status := .finished }),
+           ("4", { command := "get_state", status := .finished })]
+          submissionsStr,
+        checkEq "unknown-command response with uncorrelated id passes through unchanged"
+          uncorrelatedStep.events [.uncorrelatedFrame unknownRaw4] eventsStr,
+        checkEq "uncorrelated unknown-command response fabricates no completion"
+          (completedCount "4" uncorrelatedStep.state.events) 0 toString ]
+  match result with
+  | .ok assertions => report "SS31" none assertions
+  | .error message => report "SS31" (some message) []
+
+private def runSS32 : IO Nat := do
+  let getStateFrame ← loadFrame "response_get_state_2.jsonl"
+  let bashFrame ← loadFrame "response_bash_cancelled_2.jsonl"
+  let subagentsFrame ← loadFrame "response_get_subagents_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let bashParams : BashParams :=
+    { command := "sleep 60", excludeFromContext := some true }
+  let expectedState : SessionState :=
+    { model := none, thinkingLevel := none, configuredThinkingLevel := none,
+      thinkingLevels := none, isStreaming := false, isCompacting := false,
+      steeringMode := .oneAtATime, followUpMode := .oneAtATime,
+      interruptMode := .immediate, continueShortcuts := none, sessionFile := none,
+      sessionId := "session-2", sessionName := none,
+      autoCompactionEnabled := false, fastModeEnabled := false,
+      fastModeActive := false, slowModeSupported := false, slowModeEnabled := false,
+      slowModeScope := none, usageLimit := none, tokensPerSecond := none,
+      messageCount := 0, queuedMessageCount := 0, hasPendingAsyncWork := false,
+      isSettled := false,
+      queuedMessages := { steering := [], followUp := [], liveSteered := 0 },
+      todoPhases := [], systemPrompt := [], dumpTools := [],
+      contextUsage := none, goal := none }
+  let expectedBash : BashResult :=
+    { backgroundJobs := none, output := "", exitCode := none, cancelled := true,
+      timedOut := none, outputIncomplete := none, truncated := false,
+      totalLines := 0, totalBytes := 0, outputLines := 0, outputBytes := 0,
+      artifactId := none, artifactElidedBytes := none, elidedBytes := none,
+      elidedLines := none, columnDroppedBytes := none, columnTruncatedLines := none,
+      columnTruncatedRange := none, columnMax := none, artifactError := none,
+      minimized := none, workingDir := none, movedCwd := none, errexit := none,
+      exited := none, images := none, trace := none, fork := none }
+  let expectedSubagents : List SubagentSnapshot :=
+    [{ id := "sub-1", index := 0, agent := "scout", agentSource := .bundled,
+       description := none, status := .running, task := none, assignment := none,
+       sessionFile := none, lastUpdate := 7, progress := none,
+       parentToolCallId := none }]
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let wrongFamilyEvent : SessionEvent :=
+    .completed "9" "get_state"
+      (.response (some "9") "get_state" true (.enabled true) none none)
+  let wrongFrameCommandEvent : SessionEvent :=
+    .completed "9" "get_state"
+      (.response (some "9") "set_slow_mode" true (.sessionState expectedState) none none)
+  let refusedEvent : SessionEvent :=
+    .completionRefused "9" "get_state"
+      "response data for command 'get_state' does not bind to its declared payload family: expected sessionState, got noData"
+  let failedEvent : SessionEvent :=
+    .failed "get_state" "9" (some "busy") (some "session_busy")
+  let result : Except String (List Assertion) := do
+    let (_, st1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, st2) ← submitOk st1 .get_state
+    let getStateStep ← stepOk st2 getStateFrame
+    let getStateEvent :=
+      match getStateStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, bst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, bst2) ← submitOk bst1 (.bash bashParams)
+    let bashStep ← stepOk bst2 bashFrame
+    let bashEvent :=
+      match bashStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, sst1) ← submitOk SessionDriverState.new .get_subagents
+    let subagentsStep ← stepOk sst1 subagentsFrame
+    let subagentsEvent :=
+      match subagentsStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq "get_state response emits the completion with its raw frame"
+          getStateStep.events [.completed "2" "get_state" getStateFrame] eventsStr,
+        checkEq "completedSessionState? returns the exact typed SessionState"
+          ((Session.completedSessionState? getStateEvent).map
+            (fun state => ResponseData.sessionState state))
+          (some (.sessionState expectedState)) renderData,
+        checkEq "completedData? returns the exact sessionState payload"
+          (Session.completedData? getStateEvent)
+          (some (.sessionState expectedState)) renderData,
+        checkEq "completedBashResult? none on the get_state event"
+          ((Session.completedBashResult? getStateEvent).map
+            (fun result => ResponseData.bashResult result))
+          none renderData,
+        checkEq "completedSubagents? none on the get_state event"
+          ((Session.completedSubagents? getStateEvent).map
+            (fun subagents => ResponseData.subagents subagents))
+          none renderData,
+        checkEq "bash response emits the completion with its raw frame"
+          bashStep.events [.completed "2" "bash" bashFrame] eventsStr,
+        checkEq "completedBashResult? returns the exact typed BashResult"
+          ((Session.completedBashResult? bashEvent).map
+            (fun result => ResponseData.bashResult result))
+          (some (.bashResult expectedBash)) renderData,
+        checkEq "get_subagents response emits the completion with its raw frame"
+          subagentsStep.events
+          [.completed "1" "get_subagents" subagentsFrame] eventsStr,
+        checkEq "completedSubagents? returns the exact typed subagent list"
+          ((Session.completedSubagents? subagentsEvent).map
+            (fun subagents => ResponseData.subagents subagents))
+          (some (.subagents expectedSubagents)) renderData,
+        checkEq "same-command wrong-family event returns no SessionState"
+          ((Session.completedSessionState? wrongFamilyEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "same-family wrong-frame-command event returns no SessionState"
+          ((Session.completedSessionState? wrongFrameCommandEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "completionRefused event yields no completedData?"
+          (Session.completedData? refusedEvent) none renderData,
+        checkEq "completionRefused event yields no SessionState"
+          ((Session.completedSessionState? refusedEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData,
+        checkEq "failed event yields no completedData?"
+          (Session.completedData? failedEvent) none renderData,
+        checkEq "failed event yields no SessionState"
+          ((Session.completedSessionState? failedEvent).map
+            (fun state => ResponseData.sessionState state))
+          none renderData ]
+  match result with
+  | .ok assertions => report "SS32" none assertions
+  | .error message => report "SS32" (some message) []
+
+private def runSS33 : IO Nat := do
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let newParams : NewSessionParams :=
+    { parentSession := none, sessionId := some "sess-1" }
+  let switchParams : SwitchSessionParams :=
+    { sessionPath := none, sessionId := some "sess-2", provider := none, modelId := none }
+  let cancelParams : CancelSubagentParams := { subagentId := "sub-1" }
+  let slowParams : SetSlowModeParams := { enabled := true }
+  let askParams : SetAskDialogParams := { enabled := false }
+  let newPayload : CancellationResult := { cancelled := true }
+  let switchPayload : CancellationResult := { cancelled := false }
+  let cancelPayload : CancellationResult := { cancelled := true }
+  let slowPayload : Bool := true
+  let askPayload : Bool := false
+  let result : Except String (List Assertion) := do
+    let (_, nst) ← submitOk SessionDriverState.new (.new_session newParams)
+    let newFrame : Frame :=
+      .response (some "1") "new_session" true (.cancellation newPayload) none none
+    let newStep ← stepOk nst newFrame
+    let newEvent :=
+      match newStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, wst) ← submitOk SessionDriverState.new (.switch_session switchParams)
+    let switchFrame : Frame :=
+      .response (some "1") "switch_session" true (.cancellation switchPayload) none none
+    let switchStep ← stepOk wst switchFrame
+    let switchEvent :=
+      match switchStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, cst) ← submitOk SessionDriverState.new (.cancel_subagent cancelParams)
+    let cancelFrame : Frame :=
+      .response (some "1") "cancel_subagent" true (.cancellation cancelPayload) none none
+    let cancelStep ← stepOk cst cancelFrame
+    let cancelEvent :=
+      match cancelStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, lst) ← submitOk SessionDriverState.new (.set_slow_mode slowParams)
+    let slowFrame : Frame :=
+      .response (some "1") "set_slow_mode" true (.enabled slowPayload) none none
+    let slowStep ← stepOk lst slowFrame
+    let slowEvent :=
+      match slowStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, ast) ← submitOk SessionDriverState.new (.set_ask_dialog askParams)
+    let askFrame : Frame :=
+      .response (some "1") "set_ask_dialog" true (.enabled askPayload) none none
+    let askStep ← stepOk ast askFrame
+    let askEvent :=
+      match askStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq "new_session response emits the completion"
+          newStep.events [.completed "1" "new_session" newFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for new_session"
+          ((Session.completedCancellation? newEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation newPayload)) renderData,
+        checkEq "switch_session response emits the completion"
+          switchStep.events [.completed "1" "switch_session" switchFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for switch_session"
+          ((Session.completedCancellation? switchEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation switchPayload)) renderData,
+        checkEq "cancel_subagent response emits the completion"
+          cancelStep.events [.completed "1" "cancel_subagent" cancelFrame] eventsStr,
+        checkEq "completedCancellation? returns the exact payload for cancel_subagent"
+          ((Session.completedCancellation? cancelEvent).map
+            (fun result => ResponseData.cancellation result))
+          (some (.cancellation cancelPayload)) renderData,
+        checkEq "set_slow_mode response emits the completion"
+          slowStep.events [.completed "1" "set_slow_mode" slowFrame] eventsStr,
+        checkEq "completedEnabled? returns the exact flag for set_slow_mode"
+          ((Session.completedEnabled? slowEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          (some (.enabled slowPayload)) renderData,
+        checkEq "set_ask_dialog response emits the completion"
+          askStep.events [.completed "1" "set_ask_dialog" askFrame] eventsStr,
+        checkEq "completedEnabled? returns the exact flag for set_ask_dialog"
+          ((Session.completedEnabled? askEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          (some (.enabled askPayload)) renderData,
+        checkEq "completedCancellation? none on a set_slow_mode event"
+          ((Session.completedCancellation? slowEvent).map
+            (fun result => ResponseData.cancellation result))
+          none renderData,
+        checkEq "completedEnabled? none on a new_session event"
+          ((Session.completedEnabled? newEvent).map
+            (fun enabled => ResponseData.enabled enabled))
+          none renderData ]
+  match result with
+  | .ok assertions => report "SS33" none assertions
+  | .error message => report "SS33" (some message) []
+
+private def runSS34 : IO Nat := do
+  let nodataFrame ← loadFrame "response_get_state_nodata_1.jsonl"
+  let renderData : Option ResponseData → String := fun o =>
+    match o with
+    | some data => encodeFrame (.response none "" true data none none)
+    | none => "none"
+  let modelCost : ModelCost :=
+    { input := 1.0, output := 2.0, cacheRead := 0.5, cacheWrite := 0.25 }
+  let modelInfo : ModelInfo :=
+    { id := "model-1", name := "Model 1", api := "api-1", provider := "provider-1",
+      baseUrl := "https://example.invalid", reasoning := true, input := ["text"],
+      cost := modelCost, contextWindow := some 1000, maxTokens := some 200,
+      headers := none, premiumMultiplier := none, preferWebsockets := none,
+      contextPromotionTarget := none, priority := none, thinking := none,
+      compat := none }
+  let goalValue : Goal :=
+    { id := "goal-1", objective := "ship", status := .active, tokenBudget := some 100,
+      tokensUsed := 5, timeUsedSeconds := 1.5, createdAt := 10, updatedAt := 11 }
+  let restored : RestoredQueuedMessage :=
+    { text := "queued steer", richText := none, images := none, audios := none }
+  let todoPhases : List TodoPhase :=
+    [{ name := "phase-1",
+       tasks := [{ content := "task-1", status := .pending, details := some "details",
+                   notes := none }] }]
+  let message : AgentMessage :=
+    .branchSummary { summary := "sum-1", fromId := "from-1", timestamp := 1.0 }
+  let expectedRemove : RemoveQueuedMessageResult :=
+    { removed := true, images := none, imagesDropped := none }
+  let expectedPromote : PromoteQueuedMessageResult := { promoted := true }
+  let expectedRestore : AbortAndRestoreQueueResult :=
+    { steering := [restored], followUp := [], imagesDropped := none, truncated := none }
+  let expectedDeliver : Bool := true
+  let expectedDropped : Float := 3.0
+  let expectedOpen : OpenSessionResult :=
+    { cancelled := false, resumed := true, sessionId := "sess-open", sessionFile := none }
+  let expectedFast : FastModeResult := { enabled := true, active := false }
+  let expectedCycleLevel : ThinkingLevelCycleResult := { level := .high }
+  let expectedLevels : List ThinkingLevel := [.off, .effort .high]
+  let expectedCache : CacheWarmingMode := .streaming
+  let expectedHeld : List String := ["held-1"]
+  let expectedUnknown : List String := ["unknown-1"]
+  let expectedGoal : GoalResult := { goal := some goalValue, state := none }
+  let expectedFilterEvents : Option (List String) := some ["agent_start"]
+  let expectedMessageUpdates : Option MessageUpdates := some .delta
+  let expectedHostTools : List String := ["tool-1", "tool-2"]
+  let expectedSchemes : List String := ["scheme-1"]
+  let expectedSubscription : SubagentSubscriptionLevel := .events
+  let expectedModelCycle : ModelCycleResult :=
+    { model := modelInfo, thinkingLevel := some (.effort .high), isScoped := false }
+  let expectedModels : List ModelInfo := [modelInfo]
+  let pickerRow : ModelPickerRow :=
+    { provider := "provider-1", id := "m1", name := "M1", role := none, roles := none,
+      thinking := none, thinkingLevel := none, overContext := none, current := some true }
+  let expectedPicker : ModelPickerResult :=
+    { rows := [pickerRow], recent := 1, total := 2 }
+  let expectedSlash : List AvailableSlashCommand :=
+    [{ name := "/help", aliases := some ["/h"], description := some "help",
+       input := some { hint := some "query" }, subcommands := none, source := .builtin }]
+  let expectedTokens : TokenUsage :=
+    { input := 5, output := 6, reasoning := 0, cacheRead := 1, cacheWrite := 2, total := 14 }
+  let expectedStats : SessionStats :=
+    { sessionFile := none, sessionId := "session-stats", userMessages := 1,
+      assistantMessages := 2, toolCalls := 3, toolResults := 4, totalMessages := 10,
+      tokens := expectedTokens, premiumRequests := 0.5, cost := 1.25,
+      credits := none, tokensMissingCalls := none, aiu := none, routedModels := none,
+      editRejections := none, contextUsage := none }
+  let expectedMessages : List AgentMessage := [message]
+  let expectedPage : MessagesPage :=
+    { messages := [message], totalMessages := 1, nextCursor := none }
+  let checkOne (request : SessionRequest) (command : String) (data : ResponseData)
+      (check : SessionEvent → List Assertion) : Except String (List Assertion) := do
+    let (_, st) ← submitOk SessionDriverState.new request
+    let frame : Frame := .response (some "1") command true data none none
+    let stepped ← stepOk st frame
+    let event :=
+      match stepped.events with
+      | [event] => event
+      | _ => .yielded
+    let driverCheck :=
+      checkEq s!"{command} response emits its completion"
+        stepped.events [.completed "1" command frame] eventsStr
+    pure (driverCheck :: check event)
+  let result : Except String (List Assertion) := do
+    let a1 ← checkOne (.remove_queued_message { message := "rm-1", queue := .steering })
+      "remove_queued_message" (.removeQueuedMessage expectedRemove)
+      fun event => [
+        checkEq "completedRemoveQueuedMessage? returns the exact result"
+          ((Session.completedRemoveQueuedMessage? event).map
+            (fun result => ResponseData.removeQueuedMessage result))
+          (some (.removeQueuedMessage expectedRemove)) renderData ]
+    let a2 ← checkOne (.promote_queued_message { message := "promote-1" })
+      "promote_queued_message" (.promoteQueuedMessage expectedPromote)
+      fun event => [
+        checkEq "completedPromoteQueuedMessage? returns the exact result"
+          ((Session.completedPromoteQueuedMessage? event).map
+            (fun result => ResponseData.promoteQueuedMessage result))
+          (some (.promoteQueuedMessage expectedPromote)) renderData ]
+    let a3 ← checkOne .abort_and_restore_queue
+      "abort_and_restore_queue" (.abortAndRestoreQueue expectedRestore)
+      fun event => [
+        checkEq "completedAbortAndRestoreQueue? returns the exact result"
+          ((Session.completedAbortAndRestoreQueue? event).map
+            (fun result => ResponseData.abortAndRestoreQueue result))
+          (some (.abortAndRestoreQueue expectedRestore)) renderData ]
+    let a4 ← checkOne .abort_and_deliver_queue
+      "abort_and_deliver_queue" (.abortAndDeliverQueue expectedDeliver)
+      fun event => [
+        checkEq "completedAbortAndDeliverQueue? returns the exact flag"
+          ((Session.completedAbortAndDeliverQueue? event).map
+            (fun aborted => ResponseData.abortAndDeliverQueue aborted))
+          (some (.abortAndDeliverQueue expectedDeliver)) renderData ]
+    let a5 ← checkOne .clear_context
+      "clear_context" (.clearContext expectedDropped)
+      fun event => [
+        checkEq "completedClearContext? returns the exact dropped count"
+          ((Session.completedClearContext? event).map
+            (fun dropped => ResponseData.clearContext dropped))
+          (some (.clearContext expectedDropped)) renderData ]
+    let a6 ← checkOne
+      (.open_session { sessionDir := none, sessionId := some "sess-open",
+                       provider := none, modelId := none })
+      "open_session" (.openSession expectedOpen)
+      fun event => [
+        checkEq "completedOpenSession? returns the exact result"
+          ((Session.completedOpenSession? event).map
+            (fun result => ResponseData.openSession result))
+          (some (.openSession expectedOpen)) renderData ]
+    let a7 ← checkOne (.set_fast_mode { enabled := true })
+      "set_fast_mode" (.fastMode expectedFast)
+      fun event => [
+        checkEq "completedFastMode? returns the exact result"
+          ((Session.completedFastMode? event).map
+            (fun result => ResponseData.fastMode result))
+          (some (.fastMode expectedFast)) renderData ]
+    let a8 ← checkOne .cycle_thinking_level
+      "cycle_thinking_level" (.thinkingLevelCycle (some expectedCycleLevel))
+      fun event => [
+        checkEq "completedThinkingLevelCycle? returns the selected level"
+          ((Session.completedThinkingLevelCycle? event).map
+            (fun result => ResponseData.thinkingLevelCycle result))
+          (some (.thinkingLevelCycle (some expectedCycleLevel))) renderData ]
+    let a9 ← checkOne .cycle_thinking_level
+      "cycle_thinking_level" (.thinkingLevelCycle none)
+      fun event => [
+        checkEq "completedThinkingLevelCycle? returns some none for null result"
+          ((Session.completedThinkingLevelCycle? event).map
+            (fun result => ResponseData.thinkingLevelCycle result))
+          (some (.thinkingLevelCycle none)) renderData ]
+    let a10 ← checkOne .get_available_thinking_levels
+      "get_available_thinking_levels" (.availableThinkingLevels expectedLevels)
+      fun event => [
+        checkEq "completedAvailableThinkingLevels? returns the exact list"
+          ((Session.completedAvailableThinkingLevels? event).map
+            (fun levels => ResponseData.availableThinkingLevels levels))
+          (some (.availableThinkingLevels expectedLevels)) renderData ]
+    let a11 ← checkOne (.set_cache_warming { mode := .streaming })
+      "set_cache_warming" (.cacheWarmingMode expectedCache)
+      fun event => [
+        checkEq "completedCacheWarmingMode? returns the exact mode"
+          ((Session.completedCacheWarmingMode? event).map
+            (fun mode => ResponseData.cacheWarmingMode mode))
+          (some (.cacheWarmingMode expectedCache)) renderData ]
+    let a12 ← checkOne (.get_session_lease { sessionIds := ["lease-1"] })
+      "get_session_lease" (.sessionLease expectedHeld expectedUnknown)
+      fun event => [
+        checkEq "completedSessionLease? returns the exact held and unknown ids"
+          ((Session.completedSessionLease? event).map
+            (fun ids => ResponseData.sessionLease ids.1 ids.2))
+          (some (.sessionLease expectedHeld expectedUnknown)) renderData ]
+    let a13 ← checkOne (.goal { op := .get, objective := none, tokenBudget := none })
+      "goal" (.goal expectedGoal)
+      fun event => [
+        checkEq "completedGoal? returns the exact result"
+          ((Session.completedGoal? event).map
+            (fun result => ResponseData.goal result))
+          (some (.goal expectedGoal)) renderData ]
+    let a14 ← checkOne (.set_todos { phases := todoPhases })
+      "set_todos" (.todos todoPhases)
+      fun event => [
+        checkEq "completedTodos? returns the exact phases"
+          ((Session.completedTodos? event).map
+            (fun phases => ResponseData.todos phases))
+          (some (.todos todoPhases)) renderData ]
+    let a15 ← checkOne (.set_event_filter { events := some ["agent_start"] })
+      "set_event_filter"
+      (.eventFilter expectedFilterEvents expectedMessageUpdates)
+      fun event => [
+        checkEq "completedEventFilter? returns the exact filters"
+          ((Session.completedEventFilter? event).map
+            (fun filter => ResponseData.eventFilter filter.1 filter.2))
+          (some (.eventFilter expectedFilterEvents expectedMessageUpdates)) renderData ]
+    let a16 ← checkOne (.set_host_tools { tools := [] })
+      "set_host_tools" (.hostTools expectedHostTools)
+      fun event => [
+        checkEq "completedHostTools? returns the exact tool names"
+          ((Session.completedHostTools? event).map
+            (fun names => ResponseData.hostTools names))
+          (some (.hostTools expectedHostTools)) renderData ]
+    let a17 ← checkOne (.set_host_uri_schemes { schemes := [] })
+      "set_host_uri_schemes" (.uriSchemes expectedSchemes)
+      fun event => [
+        checkEq "completedUriSchemes? returns the exact schemes"
+          ((Session.completedUriSchemes? event).map
+            (fun schemes => ResponseData.uriSchemes schemes))
+          (some (.uriSchemes expectedSchemes)) renderData ]
+    let a18 ← checkOne (.set_subagent_subscription { level := .progress })
+      "set_subagent_subscription" (.subagentSubscription expectedSubscription)
+      fun event => [
+        checkEq "completedSubagentSubscription? returns the exact level"
+          ((Session.completedSubagentSubscription? event).map
+            (fun level => ResponseData.subagentSubscription level))
+          (some (.subagentSubscription expectedSubscription)) renderData ]
+    let a19 ← checkOne
+      (.set_model { provider := "provider-1", modelId := "model-1",
+                    thinkingLevel := none, role := none })
+      "set_model" (.model modelInfo)
+      fun event => [
+        checkEq "completedModel? returns the exact model"
+          ((Session.completedModel? event).map
+            (fun model => ResponseData.model model))
+          (some (.model modelInfo)) renderData ]
+    let a20 ← checkOne .cycle_model
+      "cycle_model" (.modelCycle (some expectedModelCycle))
+      fun event => [
+        checkEq "completedModelCycle? returns the selected model result"
+          ((Session.completedModelCycle? event).map
+            (fun result => ResponseData.modelCycle result))
+          (some (.modelCycle (some expectedModelCycle))) renderData ]
+    let a21 ← checkOne .cycle_model
+      "cycle_model" (.modelCycle none)
+      fun event => [
+        checkEq "completedModelCycle? returns some none for null result"
+          ((Session.completedModelCycle? event).map
+            (fun result => ResponseData.modelCycle result))
+          (some (.modelCycle none)) renderData ]
+    let a22 ← checkOne .get_available_models
+      "get_available_models" (.models expectedModels)
+      fun event => [
+        checkEq "completedModels? returns the exact model list"
+          ((Session.completedModels? event).map
+            (fun models => ResponseData.models models))
+          (some (.models expectedModels)) renderData ]
+    let a23 ← checkOne (.get_model_picker { query := none, limit := none })
+      "get_model_picker" (.modelPicker expectedPicker)
+      fun event => [
+        checkEq "completedModelPicker? returns the exact picker result"
+          ((Session.completedModelPicker? event).map
+            (fun result => ResponseData.modelPicker result))
+          (some (.modelPicker expectedPicker)) renderData ]
+    let a24 ← checkOne .get_available_commands
+      "get_available_commands" (.slashCommands expectedSlash)
+      fun event => [
+        checkEq "completedSlashCommands? returns the exact command list"
+          ((Session.completedSlashCommands? event).map
+            (fun commands => ResponseData.slashCommands commands))
+          (some (.slashCommands expectedSlash)) renderData ]
+    let a25 ← checkOne .get_session_stats
+      "get_session_stats" (.sessionStats expectedStats)
+      fun event => [
+        checkEq "completedSessionStats? returns the exact stats"
+          ((Session.completedSessionStats? event).map
+            (fun stats => ResponseData.sessionStats stats))
+          (some (.sessionStats expectedStats)) renderData ]
+    let a26 ← checkOne .get_messages
+      "get_messages" (.getMessages expectedMessages)
+      fun event => [
+        checkEq "completedMessages? returns the exact message list"
+          ((Session.completedMessages? event).map
+            (fun messages => ResponseData.getMessages messages))
+          (some (.getMessages expectedMessages)) renderData ]
+    let a27 ← checkOne (.get_messages_page { cursor := none, limit := some 10 })
+      "get_messages_page" (.messagesPage expectedPage)
+      fun event => [
+        checkEq "completedMessagesPage? returns the exact page"
+          ((Session.completedMessagesPage? event).map
+            (fun page => ResponseData.messagesPage page))
+          (some (.messagesPage expectedPage)) renderData ]
+    let (_, rst1) ← submitOk SessionDriverState.new
+      (.steer { message := "go", images := none })
+    let (_, rst2) ← submitOk rst1 .abort
+    let (_, rst3) ← submitOk rst2 .get_state
+    let refusedStep ← stepOk rst3 nodataFrame
+    let refusedEvent :=
+      match refusedStep.events with
+      | [event] => event
+      | _ => .yielded
+    let refusalDetail : String :=
+      "response data for command 'get_state' does not bind to its declared payload family: " ++
+        "expected sessionState, got noData"
+    let failedEvent : SessionEvent :=
+      .failed "get_state" "1" (some "busy") (some "session_busy")
+    let uncorrelatedFrame : Frame :=
+      .response (some "77") "abort" true .noData none none
+    let uncorrelatedStep ← stepOk SessionDriverState.new uncorrelatedFrame
+    let uncorrelatedEvent :=
+      match uncorrelatedStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      (a1 ++ a2 ++ a3 ++ a4 ++ a5 ++ a6 ++ a7 ++ a8 ++ a9 ++ a10 ++ a11 ++ a12
+        ++ a13 ++ a14 ++ a15 ++ a16 ++ a17 ++ a18 ++ a19 ++ a20 ++ a21 ++ a22
+        ++ a23 ++ a24 ++ a25 ++ a26 ++ a27 ++
+        [ checkEq "driver-produced refusal emits the typed refusal event"
+            refusedStep.events
+            [.completionRefused "3" "get_state" refusalDetail] eventsStr,
+          checkEq "completionRefused event yields no completedData?"
+            (Session.completedData? refusedEvent) none renderData,
+          checkEq "completionRefused event yields no SessionState"
+            ((Session.completedSessionState? refusedEvent).map
+              (fun state => ResponseData.sessionState state))
+            none renderData,
+          checkEq "failed event yields no completedData?"
+            (Session.completedData? failedEvent) none renderData,
+          checkEq "uncorrelated response emits an uncorrelatedFrame event"
+            uncorrelatedStep.events [.uncorrelatedFrame uncorrelatedFrame] eventsStr,
+          checkEq "uncorrelatedFrame event yields no completedData?"
+            (Session.completedData? uncorrelatedEvent) none renderData ])
+  match result with
+  | .ok assertions => report "SS34" none assertions
+  | .error message => report "SS34" (some message) []
+
+private def runSS35 : IO Nat := do
+  let getStateFrame ← loadFrame "response_get_state_2.jsonl"
+  let nodataFrame ← loadFrame "response_get_state_nodata_1.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let refusalDetail : String :=
+    "response data for command 'get_state' does not bind to its declared payload family: " ++
+      "expected sessionState, got noData"
+  let renderAck : Option Unit → String := fun o =>
+    match o with
+    | some _ => "some ()"
+    | none => "none"
+  let checkOne (request : SessionRequest) (command : String) :
+      Except String (List Assertion) := do
+    let (_, st) ← submitOk SessionDriverState.new request
+    let frame : Frame := .response (some "1") command true .noData none none
+    let stepped ← stepOk st frame
+    let event :=
+      match stepped.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      [ checkEq s!"{command} response emits its completion"
+          stepped.events [.completed "1" command frame] eventsStr,
+        checkEq s!"completedAck? == some () for {command}"
+          (Session.completedAck? event) (some ()) renderAck ]
+  let steerRawFrame : Frame :=
+    .response (some "9") "steer" true (.raw (Lean.Json.mkObj [])) none none
+  let steerRawEvent : SessionEvent := .completed "9" "steer" steerRawFrame
+  let failedEvent : SessionEvent :=
+    .failed "steer" "9" (some "busy") (some "session_busy")
+  let slowFrame : Frame := .response (some "1") "set_slow_mode" true (.enabled true) none none
+  let result : Except String (List Assertion) := do
+    let a1 ← checkOne (.steer steerParams) "steer"
+    let a2 ← checkOne (.follow_up { message := "go", images := none }) "follow_up"
+    let a3 ← checkOne .abort "abort"
+    let a4 ← checkOne .resume "resume"
+    let a5 ← checkOne .abort_bash "abort_bash"
+    let a6 ← checkOne (.set_steering_mode { mode := .oneAtATime }) "set_steering_mode"
+    let a7 ← checkOne (.set_follow_up_mode { mode := .oneAtATime }) "set_follow_up_mode"
+    let a8 ← checkOne (.set_interrupt_mode { mode := .immediate }) "set_interrupt_mode"
+    let a9 ← checkOne (.set_auto_compaction { enabled := true }) "set_auto_compaction"
+    let a10 ← checkOne (.set_auto_retry { enabled := true }) "set_auto_retry"
+    let a11 ← checkOne .abort_retry "abort_retry"
+    let a12 ← checkOne (.set_thinking_level { level := .off }) "set_thinking_level"
+    let a13 ← checkOne (.set_session_name { name := "session-name" }) "set_session_name"
+    let a14 ← checkOne (.steer_subagent { subagentId := "sub-1", message := "go" })
+      "steer_subagent"
+    let a15 ← checkOne (.set_label { entryId := "e1", label := some "bug" }) "set_label"
+    let (_, gst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, gst2) ← submitOk gst1 .get_state
+    let getStateStep ← stepOk gst2 getStateFrame
+    let getStateEvent :=
+      match getStateStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, rst1) ← submitOk SessionDriverState.new (.steer steerParams)
+    let (_, rst2) ← submitOk rst1 .abort
+    let (_, rst3) ← submitOk rst2 .get_state
+    let refusedStep ← stepOk rst3 nodataFrame
+    let refusedEvent :=
+      match refusedStep.events with
+      | [event] => event
+      | _ => .yielded
+    let (_, sst) ← submitOk SessionDriverState.new (.set_slow_mode { enabled := true })
+    let slowStep ← stepOk sst slowFrame
+    let slowEvent :=
+      match slowStep.events with
+      | [event] => event
+      | _ => .yielded
+    pure
+      (a1 ++ a2 ++ a3 ++ a4 ++ a5 ++ a6 ++ a7 ++ a8 ++ a9 ++ a10 ++ a11 ++ a12
+        ++ a13 ++ a14 ++ a15 ++
+        [ checkEq "get_state completion emits no ack"
+            getStateStep.events [.completed "2" "get_state" getStateFrame] eventsStr,
+          checkEq "completedAck? none on a driver-produced get_state completion"
+            (Session.completedAck? getStateEvent) none renderAck,
+          checkEq "completedAck? none on a constructed steer event carrying raw data"
+            (Session.completedAck? steerRawEvent) none renderAck,
+          checkEq "driver-produced refusal emits the typed refusal event"
+            refusedStep.events
+            [.completionRefused "3" "get_state" refusalDetail] eventsStr,
+          checkEq "completedAck? none on a completionRefused event"
+            (Session.completedAck? refusedEvent) none renderAck,
+          checkEq "completedAck? none on a failed event"
+            (Session.completedAck? failedEvent) none renderAck,
+          checkEq "set_slow_mode completion emits its raw frame"
+            slowStep.events [.completed "1" "set_slow_mode" slowFrame] eventsStr,
+          checkEq "completedAck? none on a set_slow_mode completion"
+            (Session.completedAck? slowEvent) none renderAck ])
+  match result with
+  | .ok assertions => report "SS35" none assertions
+  | .error message => report "SS35" (some message) []
+
+private def rawTypeMember? (raw : Lean.Json) : Option Lean.Json :=
+  match raw with
+  | .obj o => o.get? "type"
+  | _ => none
+
+private def renderJsonOpt : Option Lean.Json → String
+  | some j => Lean.Json.compress j
+  | none => "none"
+
+private def runTier3Kind (id fixture wireName : String) (kind : Tier3EventKind) :
+    IO Nat := do
+  let frame ← loadFrame fixture
+  let result : Except String (List Assertion) := do
+    let raw ←
+      match frame with
+      | .unknown_frame raw => pure raw
+      | other =>
+          throw s!"fixture {fixture} decoded to {encodeFrame other}, not unknown_frame"
+    let step ← stepOk SessionDriverState.new frame
+    let expected : List SessionEvent := [.tier3Event kind raw]
+    pure
+      [ checkEq s!"{id} fixture unknown_frame type member equals {wireName}"
+          (rawTypeMember? raw) (some (.str wireName)) renderJsonOpt,
+        checkEq s!"{id} step emits exactly one tier3Event with the decoded raw payload"
+          step.events expected eventsStr,
+        checkEq s!"{id} next state event queue equals the same single event"
+          step.state.events expected eventsStr,
+        checkEq s!"{id} step emits no replies"
+          step.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)) ]
+  match result with
+  | .ok assertions => report id none assertions
+  | .error message => report id (some message) []
+
+private def runSS43 : IO Nat := do
+  let fixtureFrame ← loadFrame "event_unknown_kind.jsonl"
+  let nonObject : Frame := Frame.unknown_frame (.str "hello")
+  let result : Except String (List Assertion) := do
+    let raw ←
+      match fixtureFrame with
+      | .unknown_frame raw => pure raw
+      | other =>
+          throw s!"fixture event_unknown_kind.jsonl decoded to {encodeFrame other}, not unknown_frame"
+    let step ← stepOk SessionDriverState.new fixtureFrame
+    let nonObjectStep ← stepOk SessionDriverState.new nonObject
+    pure
+      [ checkEq "SS43 fixture unknown_frame type member equals quantum_sync"
+          (rawTypeMember? raw) (some (.str "quantum_sync")) renderJsonOpt,
+        checkEq "SS43 unknown kind emits no event"
+          step.events ([] : List SessionEvent) eventsStr,
+        checkEq "SS43 unknown kind emits no replies"
+          step.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)),
+        checkBool "SS43 unknown kind leaves the state event queue empty"
+          step.state.events.isEmpty s!"events={eventsStr step.state.events}",
+        checkEq "SS43 non-object unknown frame emits no event"
+          nonObjectStep.events ([] : List SessionEvent) eventsStr,
+        checkEq "SS43 non-object unknown frame emits no replies"
+          nonObjectStep.replies ([] : List Frame) (fun r => reprStr (r.map encodeFrame)),
+        checkBool "SS43 non-object unknown frame leaves the state event queue empty"
+          nonObjectStep.state.events.isEmpty
+          s!"events={eventsStr nonObjectStep.state.events}" ]
+  match result with
+  | .ok assertions => report "SS43" none assertions
+  | .error message => report "SS43" (some message) []
+
+private def runSS36 : IO Nat :=
+  runTier3Kind "SS36" "event_model_changed.jsonl" "model_changed" .modelChanged
+
+private def runSS37 : IO Nat :=
+  runTier3Kind "SS37" "event_thinking_level_changed.jsonl" "thinking_level_changed"
+    .thinkingLevelChanged
+
+private def runSS38 : IO Nat :=
+  runTier3Kind "SS38" "event_retry_fallback_applied.jsonl" "retry_fallback_applied"
+    .retryFallbackApplied
+
+private def runSS39 : IO Nat :=
+  runTier3Kind "SS39" "event_retry_fallback_succeeded.jsonl" "retry_fallback_succeeded"
+    .retryFallbackSucceeded
+
+private def runSS40 : IO Nat :=
+  runTier3Kind "SS40" "event_auto_retry_start.jsonl" "auto_retry_start"
+    .autoRetryStart
+
+private def runSS41 : IO Nat :=
+  runTier3Kind "SS41" "event_auto_retry_end.jsonl" "auto_retry_end" .autoRetryEnd
+
+private def runSS42 : IO Nat :=
+  runTier3Kind "SS42" "event_extension_ui_request.jsonl" "extension_ui_request"
+    .extensionUiRequest
+
+private def runSS44 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let steer2Bytes ← readBytes "response_steer_2.jsonl"
+  let steer2 ← loadFrame "response_steer_2.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line steer2Bytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let optionStatusStr : Option SubmissionState → String
+    | some status => statusStr status
+    | none => "none"
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 =>
+        withOk "attach succeeds" (attachM requestedSessionId s1) fun sAttached =>
+          withOk "pump steer response succeeds" (pumpM sAttached)
+            fun (pumpOut, sFinal) => do
+              let current ← get
+              let attachStage := (current.log.drop 5).take 6
+              let openSessionId? : Option String :=
+                match sAttached.events.filter (fun event =>
+                    match event with
+                    | .completed id _ _ => id == "4"
+                    | _ => false) with
+                | [event] =>
+                    (Session.completedOpenSession? event).map
+                      (fun result => result.sessionId)
+                | _ => none
+              let steerStatus? : Option SubmissionState :=
+                match sFinal.submissions.filter (fun entry => entry.1 == "2") with
+                | [(_, record)] => some record.status
+                | _ => none
+              pure
+                [ checkEq "rehydration leaves steer awaiting under id 2"
+                    s1.submissions
+                    [("2", { command := "steer", status := .awaiting })]
+                    submissionsStr,
+                  checkEq "rehydration advances nextId to 3"
+                    s1.engine.nextId 3 toString,
+                  checkEq "attach returns the preserved registry"
+                    sAttached.submissions
+                    [("2", { command := "steer", status := .awaiting }),
+                     ("4", { command := "open_session", status := .finished })]
+                    submissionsStr,
+                  checkEq "attach preserves pendingCommands with only steer left"
+                    sAttached.engine.pendingCommands [("2", "steer")]
+                    (fun entries => reprStr entries),
+                  checkEq "attach leaves no pending prompts"
+                    sAttached.engine.pendingPrompts
+                    ([] : List (String × PromptProgress)) promptTableStr,
+                  checkBool "attach leaves the settlement stretch closed"
+                    (!sAttached.stretchOpen)
+                    s!"stretchOpen={sAttached.stretchOpen}",
+                  checkBool "attach renegotiates the engine"
+                    sAttached.engine.negotiated
+                    s!"negotiated={sAttached.engine.negotiated}",
+                  checkEq "attach advances nextId to 5"
+                    sAttached.engine.nextId 5 toString,
+                  checkEq "attach records no parse errors"
+                    sAttached.parseErrors ([] : List WireError)
+                    (fun errs => reprStr errs),
+                  checkEq "bind completion decodes the requested session id"
+                    openSessionId? (some requestedSessionId) (fun o => reprStr o),
+                  checkEq "pump emits only the steer completion with no replies"
+                    pumpOut
+                    (.line [.completed "2" "steer" steer2] []) pumpStr,
+                  checkEq "negotiate completion counted once"
+                    (completedCount "3" sFinal.events) 1 toString,
+                  checkEq "bind completion counted once"
+                    (completedCount "4" sFinal.events) 1 toString,
+                  checkEq "steer completion counted once"
+                    (completedCount "2" sFinal.events) 1 toString,
+                  checkEq "steer registry entry finishes after pump"
+                    steerStatus? (some .finished) optionStatusStr,
+                  checkEq "full action log"
+                    current.log expectedFullLog actionsStr,
+                  checkEq "attach-stage action log"
+                    attachStage expectedAttachStage actionsStr,
+                  checkEq "attach writes exactly the negotiate reply and bind frame"
+                    (writesOf attachStage)
+                    [.write (writeBytes negotiate3Frame),
+                     .write (writeBytes bindFrame)]
+                    actionsStr,
+                  checkBool "attach writes never carry the in-flight steer frame"
+                    ((writesOf attachStage).filter
+                      (fun action => action == .write (writeBytes steerFrame))).isEmpty
+                    (actionsStr attachStage) ]
+  let (assertions, st) ← runScript program script
+  report "SS44" st.setupError assertions
+
+private def runSS45 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let openOtherBytes ← readBytes "response_open_session_4_other.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let requestedSessionId : String := "sess-1"
+  let steerFrame : Frame := .steer (some "2") steerParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line openOtherBytes)) ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes steerFrame),
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let expectedAttachStage : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none ]
+  let isWrite : ScriptAction → Bool
+    | .write _ => true
+    | _ => false
+  let writesOf (actions : List ScriptAction) : List ScriptAction :=
+    actions.filter isWrite
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send steer succeeds" (sendM s0 (.steer steerParams)) fun s1 => do
+        match ← attachM requestedSessionId s1 with
+        | .ok state =>
+            pure [checkBool "attach onto a child reporting another session id must refuse"
+              false (sessionResultStr (.ok state))]
+        | .error err => do
+            let current ← get
+            let attachStage := (current.log.drop 5).take 6
+            pure
+              [ checkEq "attach refuses typed naming the requested session id"
+                  err (.attachSessionUnknown requestedSessionId)
+                  (fun e => reprStr e),
+                checkEq "rehydration leaves steer awaiting under id 2"
+                  s1.submissions
+                  [("2", { command := "steer", status := .awaiting })]
+                  submissionsStr,
+                checkEq "rehydration advances nextId to 3"
+                  s1.engine.nextId 3 toString,
+                checkEq "full action log"
+                  current.log expectedFullLog actionsStr,
+                checkEq "attach-stage action log"
+                  attachStage expectedAttachStage actionsStr,
+                checkEq "attach writes exactly the negotiate reply and bind frame"
+                  (writesOf attachStage)
+                  [.write (writeBytes negotiate3Frame),
+                   .write (writeBytes bindFrame)]
+                  actionsStr,
+                checkEq "closeStdin not called after refusal"
+                  (closeStdinCount current.log) 0 toString,
+                checkEq "terminate not called after refusal"
+                  (terminateCount current.log) 0 toString ]
+  let (assertions, st) ← runScript program script
+  report "SS45" st.setupError assertions
+
+private def runSS46 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let promptAck2Bytes ← readBytes "response_prompt_ack_2.jsonl"
+  let negotiate3Bytes ← readBytes "response_negotiate_protocol_3.jsonl"
+  let open4Bytes ← readBytes "response_open_session_4.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_settled_2.jsonl"
+  let negotiate1Resp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let negotiate3Resp ← loadFrame "response_negotiate_protocol_3.jsonl"
+  let open4Resp ← loadFrame "response_open_session_4.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let promptFrame : Frame := .prompt (some "2") promptParams
+  let negotiate1Frame : Frame :=
+    .negotiate_protocol (some "1") { protocolVersion := 2 }
+  let negotiate3Frame : Frame :=
+    .negotiate_protocol (some "3") { protocolVersion := 2 }
+  let bindFrame : Frame :=
+    .open_session (some "4")
+      { sessionDir := none, sessionId := some requestedSessionId,
+        provider := none, modelId := none }
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line promptAck2Bytes)),
+      .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .write (.ok ()),
+      .read (.ok (.line negotiate3Bytes)),
+      .read (.ok (.line open4Bytes)),
+      .read (.ok (.line promptResultBytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let expectedFullLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes negotiate1Frame),
+      .readLine none,
+      .write (writeBytes promptFrame),
+      .readLine none,
+      .spawn,
+      .readLine none,
+      .write (writeBytes negotiate3Frame),
+      .write (writeBytes bindFrame),
+      .readLine none,
+      .readLine none,
+      .readLine none,
+      .closeStdin,
+      .readLine (some budget),
+      .terminate ]
+  let expectedAttachedEvents : List SessionEvent :=
+    [ .completed "1" "negotiate_protocol" negotiate1Resp,
+      .completed "2" "prompt" promptAck2,
+      .completed "3" "negotiate_protocol" negotiate3Resp,
+      .completed "4" "open_session" open4Resp ]
+  let expectedAttachedSubmissions : List (String × SubmissionRecord) :=
+    [("2", { command := "prompt", status := .finished }),
+     ("4", { command := "open_session", status := .finished })]
+  let observedStretchChecks (stage : String) (state : SessionDriverState) :
+      List Assertion :=
+    [ checkBool s!"{stage}: stretch open" state.stretchOpen
+        s!"stretchOpen={state.stretchOpen}",
+      checkEq s!"{stage}: stretch openers" state.stretchOpeners ["2"]
+        (fun l => reprStr l),
+      checkBool s!"{stage}: engine settlement observation re-armed false"
+        (!state.engine.settled) s!"settled={state.engine.settled}",
+      checkEq s!"{stage}: pending prompts" state.engine.pendingPrompts
+        [("2", .awaitingResult)] promptTableStr ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds" (sendM s0 (.prompt promptParams)) fun s1 =>
+        withOk "pump prompt ack succeeds" (pumpM s1) fun (_, s2) =>
+          withOk "attach succeeds" (attachM requestedSessionId s2)
+            fun sAttached => do
+            let preRefusal ← get
+            let refusalAssertions ←
+              match ← teardownM budget sAttached with
+              | .ok _ =>
+                  pure [checkBool "teardown with open stretch must refuse"
+                    false "got ok state"]
+              | .error err => do
+                  let afterRefusal ← get
+                  let refusedTyped :=
+                    match err with
+                    | .teardownWithOpenStretch => true
+                    | _ => false
+                  pure
+                    [ checkBool "teardown with open stretch refuses typed"
+                        refusedTyped (sessionResultStr (.error err)),
+                      checkEq "refusal performs no hook calls"
+                        afterRefusal.log preRefusal.log actionsStr,
+                      checkEq "closeStdin not called during refusal"
+                        (closeStdinCount afterRefusal.log) 0 toString,
+                      checkEq "terminate not called during refusal"
+                        (terminateCount afterRefusal.log) 0 toString ]
+            withOk "pump prompt settlement succeeds" (pumpM sAttached)
+              fun (pumpOut, sSettled) => do
+              let attachStateChecks : List Assertion :=
+                observedStretchChecks "rehydrated" s2 ++
+                observedStretchChecks "attached" sAttached ++
+                refusalAssertions ++
+                [ checkEq "attach preserves the inherited events"
+                    sAttached.events expectedAttachedEvents eventsStr,
+                  checkEq "attach preserves the inherited registry"
+                    sAttached.submissions expectedAttachedSubmissions
+                    submissionsStr,
+                  checkEq "attach leaves no pending commands"
+                    sAttached.engine.pendingCommands
+                    ([] : List (String × String)) (fun e => reprStr e),
+                  checkBool "mid-stretch refusal leaves tornDown false"
+                    (!sAttached.tornDown)
+                    s!"tornDown={sAttached.tornDown}" ]
+              let settleChecks : List Assertion :=
+                [ checkEq "settle pump emits only promptCompleted then settled"
+                    pumpOut
+                    (.line [.promptCompleted "2" (.result true .completed none),
+                            .settled] [])
+                    pumpStr,
+                  checkEq "settled event counted once"
+                    (settledCount sSettled.events) 1 toString,
+                  checkEq "prompt completion for id 2 counted once"
+                    (promptCompletedCount "2" sSettled.events) 1 toString,
+                  checkBool "settle closes the stretch"
+                    (!sSettled.stretchOpen)
+                    s!"stretchOpen={sSettled.stretchOpen}",
+                  checkEq "settle clears the stretch openers"
+                    sSettled.stretchOpeners ([] : List String)
+                    (fun l => reprStr l),
+                  checkBool "settle sets the engine settled flag"
+                    sSettled.engine.settled
+                    s!"settled={sSettled.engine.settled}" ]
+              let preTeardown ← get
+              match ← teardownM budget sSettled with
+              | .error terr =>
+                  pure <|
+                    attachStateChecks ++ settleChecks ++
+                    [ checkBool "teardown after settle must succeed" false
+                        (sessionResultStr (.error terr)) ]
+              | .ok torn => do
+                  let afterTeardown ← get
+                  let teardownStage :=
+                    afterTeardown.log.drop preTeardown.log.length
+                  let teardownChecks : List Assertion :=
+                    [ checkEq "teardown action log closes stdin, drains armed, terminates"
+                        teardownStage
+                        [.closeStdin, .readLine (some budget), .terminate]
+                        actionsStr,
+                      checkEq "full action log"
+                        afterTeardown.log expectedFullLog actionsStr,
+                      checkEq "closeStdin called once"
+                        (closeStdinCount afterTeardown.log) 1 toString,
+                      checkEq "terminate called exactly once"
+                        (terminateCount afterTeardown.log) 1 toString,
+                      checkBool "teardown returns torn down state"
+                        (torn.tornDown && !torn.stretchOpen)
+                        s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}" ]
+                  match ← sendM torn .abort with
+                  | .ok state =>
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown must refuse" false
+                            (sessionResultStr (.ok state)) ]
+                  | .error sendErr => do
+                      let afterSend ← get
+                      let sendRefused :=
+                        match sendErr with
+                        | .submissionAfterTeardown => true
+                        | _ => false
+                      pure <|
+                        attachStateChecks ++ settleChecks ++ teardownChecks ++
+                        [ checkBool "send after teardown refuses typed"
+                            sendRefused (sessionResultStr (.error sendErr)),
+                          checkEq "action log unchanged by post-teardown refusal"
+                            afterSend.log afterTeardown.log actionsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS46" st.setupError assertions
+
+private def accumulatorEntriesStr
+    (entries : List (Option String × AssistantMessage)) : String :=
+  entries.foldl (fun acc (messageId, message) =>
+    acc ++ s!"({reprStr messageId},{encodeFrame (.message_end (.assistant message) none)}); ")
+    "(empty)"
+
+private def assembledMessageStr : Option AssistantMessage → String
+  | some message => encodeFrame (.message_end (.assistant message) none)
+  | none => "none"
+
+private def runSS47 : IO Nat := do
+  let readyFrame ← loadFrame "ready_v2_capability.jsonl"
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHel := streamMessage "hel" 0 none
+  let buildState (contentIndex : Int) : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart contentIndex partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHel)
+        (.textDelta contentIndex "hel" partialHel) (some "msg-1"))
+    pure deltaStep.state
+  let mentionsContext (message : String) : Bool :=
+    (message.splitOn "session snapshot").length > 1
+  let refusalAssertion (label : String) (json : Lean.Json) : Assertion :=
+    match Session.restore json with
+    | .error err =>
+        checkBool label (mentionsContext err) s!"error={reprStr err}"
+    | .ok state =>
+        checkBool label false s!"restored a state instead of refusing: {stateBrief state}"
+  let userMessage : UserMessage :=
+    { content := .blocks []
+      parentIrc := none
+      synthetic := none
+      steering := none
+      liveSteered := none
+      historyRewriteAt := none
+      attribution := none
+      providerPayload := none
+      timestamp := 0.0 }
+  match buildState 0 with
+  | .error message => report "SS47" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let snapshotEntries :=
+        AssistantMessageAccumulator.snapshot st.engine.messageAssembly
+      let originalAssemble :=
+        AssistantMessageAccumulator.assemble? st.engine.messageAssembly (some "msg-1")
+      let sourceHasDelta :=
+        st.events.any fun event =>
+          match event with
+          | .messageDelta (some "msg-1") _ => true
+          | _ => false
+      let honestAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "honest snapshot restores to ok" false s!"error={reprStr err}" ]
+        | .ok restored =>
+            let restoredEntries :=
+              AssistantMessageAccumulator.snapshot restored.engine.messageAssembly
+            let restoredAssemble :=
+              AssistantMessageAccumulator.assemble? restored.engine.messageAssembly
+                (some "msg-1")
+            let entryAssertions : List Assertion :=
+              match originalAssemble, restoredAssemble with
+              | some m0, some m1 =>
+                  [ checkEq "original snapshot gives the msg-1 entry with assemble? message"
+                      snapshotEntries [(some "msg-1", m0)] accumulatorEntriesStr,
+                    checkEq "restored snapshot gives the msg-1 entry with restore assemble? message"
+                      restoredEntries [(some "msg-1", m1)] accumulatorEntriesStr,
+                    checkEq "restored snapshot entry list equals original snapshot entry list"
+                      restoredEntries snapshotEntries accumulatorEntriesStr,
+                    checkBool "restored assemble? equals original assemble?"
+                      (m1 == m0)
+                      s!"restored={assembledMessageStr (some m1)} original={assembledMessageStr (some m0)}" ]
+              | _, _ =>
+                  [ checkBool "original and restored assemble? both return msg-1" false
+                      s!"original={assembledMessageStr originalAssemble} restored={assembledMessageStr restoredAssemble}" ]
+            entryAssertions ++
+              [ checkEq "restore full-state BEq round-trip" restored projected stateBrief,
+                checkBool "source event queue is non-empty" (!st.events.isEmpty)
+                  (eventsStr st.events),
+                checkBool "source queue carries the message_update delta" sourceHasDelta
+                  (eventsStr st.events),
+                checkEq "restored event queue is empty" restored.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "restored parse errors are empty" restored.parseErrors
+                  ([] : List WireError) (fun e => reprStr e),
+                checkEq "projected event queue is empty" projected.events
+                  ([] : List SessionEvent) eventsStr,
+                checkEq "projected parse errors are empty" projected.parseErrors
+                  ([] : List WireError) (fun e => reprStr e) ]
+      let missingNextId : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj (o.toList.filter fun (key, _) => key != "nextId")
+        | other => other
+      let nonAssistantSnapshot : Lean.Json :=
+        match originalSnapshot with
+        | .obj o =>
+            Lean.Json.mkObj <|
+              o.toList.map fun (key, value) =>
+                if key == "messageAssemblies" then
+                  match value with
+                  | .arr entries =>
+                      let updated := entries.map fun entry =>
+                        match entry with
+                        | .obj entryObject =>
+                            Lean.Json.mkObj <|
+                              entryObject.toList.map fun (entryKey, entryValue) =>
+                                if entryKey == "message" then
+                                  (entryKey,
+                                    .str (encodeFrame
+                                      (.message_end (.user userMessage) none)))
+                                else
+                                  (entryKey, entryValue)
+                        | other => other
+                      (key, .arr updated)
+                  | other => (key, other)
+                else
+                  (key, value)
+        | other => other
+      let refusalAssertions : List Assertion :=
+        [ refusalAssertion "removed nextId refuses naming the session snapshot context"
+            missingNextId,
+          refusalAssertion
+            "non-assistant embedded frame refuses naming the session snapshot context"
+            nonAssistantSnapshot ]
+      let caveatAssertions : List Assertion :=
+        match buildState 1 with
+        | .error message =>
+            [ checkBool "contentIndex-1 state builds" false message ]
+        | .ok caveatState =>
+            let caveatProjected : SessionDriverState :=
+              { caveatState with events := [], parseErrors := [] }
+            let caveatEntries :=
+              AssistantMessageAccumulator.snapshot caveatState.engine.messageAssembly
+            let caveatOriginalAssemble :=
+              AssistantMessageAccumulator.assemble? caveatState.engine.messageAssembly
+                (some "msg-1")
+            match Session.restore (Session.snapshot caveatState) with
+            | .error err =>
+                [ checkBool "contentIndex-1 snapshot restores to ok" false
+                    s!"error={reprStr err}" ]
+            | .ok caveatRestored =>
+                let caveatRestoredEntries :=
+                  AssistantMessageAccumulator.snapshot caveatRestored.engine.messageAssembly
+                let caveatRestoredAssemble :=
+                  AssistantMessageAccumulator.assemble? caveatRestored.engine.messageAssembly
+                    (some "msg-1")
+                let equalityAssertions : List Assertion :=
+                  match caveatOriginalAssemble, caveatRestoredAssemble with
+                  | some c0, some c1 =>
+                      [ checkEq "contentIndex-1 restored snapshot entry list equals original"
+                          caveatRestoredEntries caveatEntries accumulatorEntriesStr,
+                        checkBool "contentIndex-1 restore is assemble?-equal per entry"
+                          (c1 == c0)
+                          s!"restored={assembledMessageStr (some c1)} original={assembledMessageStr (some c0)}" ]
+                  | _, _ =>
+                      [ checkBool
+                          "contentIndex-1 original and restored assemble? both return msg-1"
+                          false
+                          s!"original={assembledMessageStr caveatOriginalAssemble} restored={assembledMessageStr caveatRestoredAssemble}" ]
+                equalityAssertions ++
+                  [ checkBool
+                      "contentIndex-1 restored state is not BEq-equal to projected original"
+                      (!(caveatRestored == caveatProjected))
+                      s!"restored={stateBrief caveatRestored} projected={stateBrief caveatProjected}" ]
+      report "SS47" none
+        (honestAssertions ++ refusalAssertions ++ caveatAssertions)
+
+private def runSS47b : IO Nat := do
+  let advertisedLimit : Int := 2097152
+  let advertisedCap : Int := 67108864
+  let readyFrame : Frame :=
+    .ready (some 1) (some [1, 2]) (some advertisedLimit) (some advertisedCap)
+      (some true)
+  let hugeText : String := String.ofList (List.replicate 1100000 'a')
+  let promptParams : PromptParams :=
+    { message := "work", images := none, streamingBehavior := none }
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialStart := streamMessage "" 0 none
+  let partialHuge := streamMessage hugeText 0 none
+  let buildState : Except String SessionDriverState := do
+    let readyStep ← stepOk SessionDriverState.new readyFrame
+    let (_, stSubmitted) ← submitOk readyStep.state (.prompt promptParams)
+    let startStep ← stepOk stSubmitted
+      (.message_start (.assistant startMessage) (some "msg-1"))
+    let textStartStep ← stepOk startStep.state
+      (.message_update (.assistant partialStart)
+        (.textStart 0 partialStart) (some "msg-1"))
+    let deltaStep ← stepOk textStartStep.state
+      (.message_update (.assistant partialHuge)
+        (.textDelta 0 hugeText partialHuge) (some "msg-1"))
+    pure deltaStep.state
+  match buildState with
+  | .error message => report "SS47b" (some message) []
+  | .ok st =>
+      let originalSnapshot := Session.snapshot st
+      let projected : SessionDriverState := { st with events := [], parseErrors := [] }
+      let fixtureAssertions : List Assertion :=
+        [ checkEq "advertised ready records the advertised frame limit"
+            st.engine.maxFrameBytes 2097152 toString,
+          checkBool "in-flight assembly text exceeds the default frame limit"
+            (hugeText.length > defaultMaxFrameBytes)
+            s!"textLength={hugeText.length} defaultLimit={defaultMaxFrameBytes}",
+          checkBool "in-flight assembly is held for msg-1"
+            ((AssistantMessageAccumulator.assemble? st.engine.messageAssembly
+              (some "msg-1")).isSome)
+            s!"entries={AssistantMessageAccumulator.snapshot st.engine.messageAssembly |>.length}" ]
+      let roundTripAssertions : List Assertion :=
+        match Session.restore originalSnapshot with
+        | .error err =>
+            [ checkBool "advertised-limit snapshot restores to ok" false
+                s!"error={reprStr err}",
+              checkBool "advertised-limit restore full-state BEq round-trip" false
+                s!"restore refused: {reprStr err}" ]
+        | .ok restored =>
+            [ checkBool "advertised-limit snapshot restores to ok" true "restored",
+              checkEq "advertised-limit restore full-state BEq round-trip"
+                restored projected stateBrief ]
+      report "SS47b" none (fixtureAssertions ++ roundTripAssertions)
+
+private def runSS48 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiate1Bytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let getState2Bytes ← readBytes "response_get_state_2.jsonl"
+  let requestedSessionId : String := "sess-1"
+  let budget := 5000
+  let setupScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiate1Bytes)),
+      .write (.ok ()),
+      .read (.ok (.line getState2Bytes)),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let setupProgram :
+      ScriptM (List Assertion × Option SessionDriverState) := do
+    match ← handshakeM with
+    | .error err =>
+        pure ([checkBool "handshake succeeds" false
+          (sessionResultStr (.error err))], none)
+    | .ok s0 =>
+        match ← sendM s0 .get_state with
+        | .error err =>
+            pure ([checkBool "send get_state succeeds" false
+              (sessionResultStr (.error err))], none)
+        | .ok s1 =>
+            match ← pumpM s1 with
+            | .error err =>
+                pure ([checkBool "pump get_state response succeeds" false
+                  (pumpResultStr (.error err))], none)
+            | .ok (_, s2) =>
+                match ← teardownM budget s2 with
+                | .error err =>
+                    pure ([checkBool "teardown succeeds" false
+                      (sessionResultStr (.error err))], none)
+                | .ok torn =>
+                    pure
+                      ([checkBool "setup builds a torn-down state"
+                          (torn.tornDown && !torn.stretchOpen)
+                          s!"tornDown={torn.tornDown} stretchOpen={torn.stretchOpen}"],
+                       some torn)
+  let attachScript : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()) ]
+  let ((setupAssertions, tornState), setupSt) ← runScript setupProgram setupScript
+  match tornState with
+  | none =>
+      let missing := checkBool "torn-down setup produced a state" false
+        (match setupSt.setupError with
+          | some message => s!"setup failure: {message}"
+          | none => "setup returned no state")
+      report "SS48" setupSt.setupError (setupAssertions ++ [missing])
+  | some torn =>
+      let attachProgram : ScriptM (List Assertion) := do
+        match ← attachM requestedSessionId torn with
+        | .ok state => do
+            let current ← get
+            pure
+              [ checkBool "attach on a torn-down state must refuse" false
+                  s!"returned ok({stateBrief state}) log={actionsStr current.log}",
+                checkEq "attach on torn-down state runs no hook"
+                  current.log ([] : List ScriptAction) actionsStr ]
+        | .error err => do
+            let current ← get
+            let attachLog := current.log
+            let controlResult ← sendM torn .abort
+            let afterControl ← get
+            let controlRefused :=
+              match controlResult with
+              | .error (.submissionAfterTeardown) => true
+              | _ => false
+            pure
+              [ checkEq "attach on torn-down state refuses with submissionAfterTeardown"
+                  err .submissionAfterTeardown (fun e => reprStr e),
+                checkEq "attach on torn-down state runs no hook"
+                  attachLog ([] : List ScriptAction) actionsStr,
+                checkEq "attach refusal calls closeStdin zero times"
+                  (closeStdinCount attachLog) 0 toString,
+                checkEq "attach refusal calls terminate zero times"
+                  (terminateCount attachLog) 0 toString,
+                checkBool "control send abort on torn-down state refuses typed"
+                  controlRefused (sessionResultStr controlResult),
+                checkEq "control send refusal runs no hook"
+                  afterControl.log attachLog actionsStr ]
+      let (assertions, attachSt) ← runScript attachProgram attachScript
+      let setupError := mergeSetupErrors [setupSt, attachSt]
+      report "SS48" setupError (setupAssertions ++ assertions)
+
+private def runSS49 : IO Nat := do
+  let ack ← loadFrame "response_prompt_ack_1.jsonl"
+  let promptResultBytes ← readBytes "prompt_result_completed_1.jsonl"
+  let requestedId : String := "1"
+  let promptP := messageParams "await-completion"
+  let script : List ScriptEntry :=
+    [ .read (.ok (.line promptResultBytes)) ]
+  let program : ScriptM (List Assertion) := do
+    match Session.submit SessionDriverState.new (.prompt promptP) with
+    | .error error =>
+        pure [checkBool "submit prompt succeeds" false (reprStr error)]
+    | .ok (submittedFrame, submitted) =>
+        match Session.step submitted ack with
+        | .error error =>
+            pure [checkBool "step prompt ack succeeds" false (reprStr error)]
+        | .ok acked =>
+            let submittedIdMatches :=
+              frameId? submittedFrame == some requestedId
+            withOk "consume the prompt ack"
+              (awaitCompletionM requestedId acked.state) fun (ackEvent, afterAck) => do
+              let afterFirst ← get
+              let firstAssertions : List Assertion :=
+                [ checkBool "submitted prompt carries the requested correlation id"
+                    submittedIdMatches (reprStr (frameId? submittedFrame)),
+                  checkEq "first awaitCompletion returns completed for requested id"
+                    ackEvent (.completed requestedId "prompt" ack)
+                    (fun event => eventsStr [event]),
+                  checkEq "first awaitCompletion reads no hook"
+                    afterFirst.log ([] : List ScriptAction) actionsStr ]
+              withOk "await the prompt completion after its ack was consumed"
+                (awaitCompletionM requestedId afterAck)
+                fun (completionEvent, afterResult) => do
+                let afterSecond ← get
+                let completionBindings : List Assertion :=
+                  match completionEvent with
+                  | .promptCompleted returnedId completion =>
+                      [ checkEq "second awaitCompletion binds returned prompt id to requested id"
+                          returnedId requestedId (fun s => reprStr s),
+                        checkEq "second awaitCompletion returns completed prompt result"
+                          completion (.result true .completed none)
+                          (fun c => completionStr c) ]
+                  | other =>
+                      [ checkBool "second awaitCompletion returns promptCompleted"
+                          false (eventsStr [other]) ]
+                let secondAssertions : List Assertion :=
+                  [ checkEq "second awaitCompletion returns promptCompleted for requested id"
+                      completionEvent
+                      (.promptCompleted requestedId (.result true .completed none))
+                      (fun event => eventsStr [event]),
+                    checkEq "second awaitCompletion reads exactly one scripted line"
+                      afterSecond.log
+                      ([.readLine none] : List ScriptAction) actionsStr ]
+                match ← awaitCompletionM requestedId afterResult with
+                | .ok (event, _) => do
+                    let afterThird ← get
+                    pure (firstAssertions ++ completionBindings ++ secondAssertions ++
+                      [ checkBool
+                          "third awaitCompletion after consumed promptCompleted refuses"
+                          false
+                          s!"returned ok({eventsStr [event]}) log={actionsStr afterThird.log}" ])
+                | .error error => do
+                    let afterThird ← get
+                    let thirdIdBound : Bool :=
+                      match error with
+                      | .completionAlreadyFinished returnedId =>
+                          returnedId == requestedId
+                      | _ => false
+                    pure (firstAssertions ++ completionBindings ++ secondAssertions ++
+                      [ checkBool
+                          "third awaitCompletion refuses completionAlreadyFinished for requested id"
+                          thirdIdBound (reprStr error),
+                        checkEq "third awaitCompletion raises completionAlreadyFinished for requested id"
+                          error (.completionAlreadyFinished requestedId)
+                          (fun err => reprStr err),
+                        checkEq "third awaitCompletion reads no additional hook"
+                          afterThird.log afterSecond.log actionsStr ])
+  let (assertions, st) ← runScript program script
+  report "SS49" st.setupError assertions
+
+private def runSS50 : IO Nat := do
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  let getState2 ← loadFrame "response_get_state_2.jsonl"
+  let steer3 ← loadFrame "response_steer_3.jsonl"
+  let steerParams : SteerParams := { message := "go", images := none }
+  let setup : Except String (Frame × Frame × Frame × SessionDriverState) := do
+    let (abortFrame, s1) ← submitOk SessionDriverState.new .abort
+    let stepped1 ← stepOk s1 abort1
+    let stepped2 ← stepOk stepped1.state abort1
+    let (getStateFrame, s3) ← submitOk stepped2.state .get_state
+    let stepped3 ← stepOk s3 getState2
+    let (steerFrame, s5) ← submitOk stepped3.state (.steer steerParams)
+    let stepped4 ← stepOk s5 steer3
+    pure (abortFrame, getStateFrame, steerFrame, stepped4.state)
+  let program : ScriptM (List Assertion) := do
+    match setup with
+    | .error message =>
+        pure [checkBool "scripted queue setup succeeds" false message]
+    | .ok (abortFrame, getStateFrame, steerFrame, queued) => do
+        let initialLog ← get
+        let initialAssertions : List Assertion :=
+          [ checkEq "submitted abort frame carries id 1"
+              abortFrame (.abort (some "1")) (fun f => encodeFrame f),
+            checkEq "submitted get_state frame carries id 2"
+              getStateFrame (.get_state (some "2")) (fun f => encodeFrame f),
+            checkEq "submitted steer frame carries id 3"
+              steerFrame (.steer (some "3") steerParams) (fun f => encodeFrame f),
+            checkEq "queue holds completed, stale, and later completions in order"
+              queued.events
+              [ .completed "1" "abort" abort1,
+                .staleCompletion "1" "abort" abort1,
+                .completed "2" "get_state" getState2,
+                .completed "3" "steer" steer3 ]
+              eventsStr,
+            checkEq "initial hook action log is empty"
+              initialLog.log ([] : List ScriptAction) actionsStr ]
+        match ← awaitCompletionM "1" queued with
+        | .error err =>
+            pure (initialAssertions ++
+              [ checkBool "first awaitCompletion returns queued id1 completion"
+                  false (reprStr err) ])
+        | .ok (firstEvent, afterFirst) => do
+            let afterFirstLog ← get
+            let firstAssertions : List Assertion :=
+              [ checkEq "first awaitCompletion returns queued id1 completion"
+                  firstEvent (.completed "1" "abort" abort1)
+                  (fun event => eventsStr [event]),
+                checkEq "first awaitCompletion removes only the id1 completion"
+                  afterFirst.events
+                  [ .staleCompletion "1" "abort" abort1,
+                    .completed "2" "get_state" getState2,
+                    .completed "3" "steer" steer3 ]
+                  eventsStr,
+                checkEq "first awaitCompletion calls no hook"
+                  afterFirstLog.log ([] : List ScriptAction) actionsStr ]
+            match ← awaitCompletionM "1" afterFirst with
+            | .ok (secondEvent, _) =>
+                pure (initialAssertions ++ firstAssertions ++
+                  [ checkBool "second awaitCompletion refuses stale-only id1"
+                      false s!"returned ok({eventsStr [secondEvent]})" ])
+            | .error secondErr => do
+                let afterSecondLog ← get
+                let secondAssertions : List Assertion :=
+                  [ checkEq "second awaitCompletion returns completionAlreadyFinished id1"
+                      secondErr (.completionAlreadyFinished "1")
+                      (fun err => reprStr err),
+                    checkEq "stale event never satisfies awaitCompletion"
+                      afterFirst.events
+                      [ .staleCompletion "1" "abort" abort1,
+                        .completed "2" "get_state" getState2,
+                        .completed "3" "steer" steer3 ]
+                      eventsStr,
+                    checkEq "second awaitCompletion calls no hook"
+                      afterSecondLog.log afterFirstLog.log actionsStr ]
+                let completedPredicate : SessionEvent → Bool := fun event =>
+                  match event with
+                  | .completed _ _ _ => true
+                  | _ => false
+                match ← awaitEventM completedPredicate afterFirst with
+                | .error err =>
+                    pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                      [ checkBool "first awaitEvent returns next completed event"
+                          false (reprStr err) ])
+                | .ok (event2, afterEvent2) => do
+                    let afterEvent2Log ← get
+                    let thirdAssertions : List Assertion :=
+                      [ checkEq "first awaitEvent returns id2 completion next"
+                          event2 (.completed "2" "get_state" getState2)
+                          (fun event => eventsStr [event]),
+                        checkEq "first awaitEvent removes only id2 completion"
+                          afterEvent2.events
+                          [ .staleCompletion "1" "abort" abort1,
+                            .completed "3" "steer" steer3 ]
+                          eventsStr,
+                        checkEq "first awaitEvent calls no hook"
+                          afterEvent2Log.log afterFirstLog.log actionsStr ]
+                    match ← awaitEventM completedPredicate afterEvent2 with
+                    | .error err =>
+                        pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                          thirdAssertions ++
+                          [ checkBool "second awaitEvent returns id3 completion"
+                              false (reprStr err) ])
+                    | .ok (event3, afterEvent3) => do
+                        let afterEvent3Log ← get
+                        let fourthAssertions : List Assertion :=
+                          [ checkEq "second awaitEvent returns id3 completion next"
+                              event3 (.completed "3" "steer" steer3)
+                              (fun event => eventsStr [event]),
+                            checkEq "second awaitEvent leaves exactly the stale id1 event"
+                              afterEvent3.events
+                              [.staleCompletion "1" "abort" abort1]
+                              eventsStr,
+                            checkEq "second awaitEvent calls no hook"
+                              afterEvent3Log.log afterFirstLog.log actionsStr ]
+                        pure (initialAssertions ++ firstAssertions ++ secondAssertions ++
+                          thirdAssertions ++ fourthAssertions)
+  let (assertions, st) ← runScript program []
+  report "SS50" st.setupError assertions
+
+private def runSS51 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck2 ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResult2 ← loadFrame "prompt_result_settled_2.jsonl"
+  let aapResp3 ← loadFrame "response_abort_and_prompt_3.jsonl"
+  let promptResult3Frame ← loadFrame "prompt_result_settled_3.jsonl"
+  let promptResult3Bytes ← readBytes "prompt_result_settled_3.jsonl"
+  let requestedId : String := "3"
+  let promptParams := messageParams "first"
+  let aapParams : AbortAndPromptParams := { message := "second", images := none }
+  let expectedHandshakeLog : List ScriptAction :=
+    [ .spawn,
+      .readLine none,
+      .write (writeBytes (.negotiate_protocol (some "1")
+        { protocolVersion := 2 })),
+      .readLine none ]
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (.line readyBytes)),
+      .write (.ok ()),
+      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (.line promptResult3Bytes)) ]
+  let program : ScriptM (List Assertion) := do
+    withOk "handshake succeeds" (handshakeM) fun s0 => do
+      match Session.submit s0 (.prompt promptParams) with
+      | .error err =>
+          pure [checkBool "submit first prompt succeeds" false (reprStr err)]
+      | .ok (promptFrame, s1) =>
+          match Session.step s1 promptAck2 with
+          | .error err =>
+              pure [checkBool "step first prompt ack succeeds" false (reprStr err)]
+          | .ok ackStep =>
+              match Session.step ackStep.state promptResult2 with
+              | .error err =>
+                  pure [checkBool "step first settlement succeeds" false (reprStr err)]
+              | .ok settleStep =>
+                  match Session.submit settleStep.state (.abort_and_prompt aapParams) with
+                  | .error err =>
+                      pure [checkBool "submit abort_and_prompt succeeds" false (reprStr err)]
+                  | .ok (aapFrame, s3) =>
+                      match Session.step s3 aapResp3 with
+                      | .error err =>
+                          pure [checkBool "step abort_and_prompt response succeeds"
+                            false (reprStr err)]
+                      | .ok aapStep => do
+                          let beforeWait ← get
+                          let bufferedEvents : List SessionEvent :=
+                            [ .completed "1" "negotiate_protocol" negotiateResp,
+                              .completed "2" "prompt" promptAck2,
+                              .promptCompleted "2" (.result true .completed none),
+                              .settled,
+                              .completed requestedId "abort_and_prompt" aapResp3 ]
+                          let preAssertions : List Assertion :=
+                            [ checkEq "first prompt frame carries id 2"
+                                promptFrame (.prompt (some "2") promptParams)
+                                (fun f => encodeFrame f),
+                              checkEq "abort_and_prompt frame carries requested id 3"
+                                aapFrame (.abort_and_prompt (some requestedId) aapParams)
+                                (fun f => encodeFrame f),
+                              checkEq "fixture settlement frame carries requested id 3"
+                                (frameId? promptResult3Frame) (some requestedId)
+                                (fun o => reprStr o),
+                              checkEq "abort_and_prompt response completes id3"
+                                aapStep.events
+                                [.completed requestedId "abort_and_prompt" aapResp3]
+                                eventsStr,
+                              checkBool "requested id is active stretch opener before wait"
+                                (aapStep.state.stretchOpen
+                                  && aapStep.state.stretchOpeners == [requestedId]
+                                  && !aapStep.state.engine.settled)
+                                s!"stretchOpen={aapStep.state.stretchOpen} openers={reprStr aapStep.state.stretchOpeners} settled={aapStep.state.engine.settled}",
+                              checkEq "old settled event is buffered before invocation"
+                                aapStep.state.events bufferedEvents eventsStr,
+                              checkEq "one old settlement is buffered"
+                                (settledCount aapStep.state.events) 1 toString,
+                              checkEq "pre-wait hook log is the handshake only"
+                                beforeWait.log expectedHandshakeLog actionsStr ]
+                          match ← awaitPromptSettlementM requestedId aapStep.state with
+                          | .error err =>
+                              pure (preAssertions ++
+                                [ checkBool "awaitPromptSettlement returns new settlement"
+                                    false (sessionResultStr (.error err)) ])
+                          | .ok (settledEvent, afterWait) => do
+                              let afterWaitState ← get
+                              let expectedAfterEvents : List SessionEvent :=
+                                bufferedEvents ++
+                                  [.promptCompleted requestedId (.result true .completed none)]
+                              let postAssertions : List Assertion :=
+                                [ checkEq "wait returns the new settled event"
+                                    settledEvent .settled
+                                    (fun event => eventsStr [event]),
+                                  checkEq "old settlement and id3 prompt completion remain in order"
+                                    afterWait.events expectedAfterEvents eventsStr,
+                                  checkEq "old settled remains once and new settled is consumed"
+                                    (settledCount afterWait.events) 1 toString,
+                                  checkEq "id2 prompt completion remains counted once"
+                                    (promptCompletedCount "2" afterWait.events) 1 toString,
+                                  checkEq "id3 prompt completion is present and counted once"
+                                    (promptCompletedCount requestedId afterWait.events) 1
+                                    toString,
+                                  checkEq "returned id3 promptCompleted binds its payload"
+                                    (afterWait.events.filter fun event =>
+                                      match event with
+                                      | .promptCompleted eventId _ =>
+                                          eventId == requestedId
+                                      | _ => false)
+                                    [.promptCompleted requestedId (.result true .completed none)]
+                                    eventsStr,
+                                  checkBool "returned stretch and openers are closed"
+                                    (!afterWait.stretchOpen
+                                      && afterWait.stretchOpeners == [])
+                                    s!"stretchOpen={afterWait.stretchOpen} openers={reprStr afterWait.stretchOpeners}",
+                                  checkBool "returned engine settled flag reflects closure"
+                                    afterWait.engine.settled
+                                    s!"settled={afterWait.engine.settled}",
+                                  checkEq "wait performs exactly one scripted read"
+                                    afterWaitState.log
+                                    (expectedHandshakeLog ++ [.readLine none])
+                                    actionsStr ]
+                              pure (preAssertions ++ postAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS51" st.setupError assertions
+
+private def runSS52 : IO Nat := do
+  let failureBytes ← readBytes "response_prompt_failure_1.jsonl"
+  let failureFrame ← loadFrame "response_prompt_failure_1.jsonl"
+  let requestedId : String := "1"
+  let promptParams := messageParams "rejected"
+  let script : List ScriptEntry :=
+    [ .read (.ok (.line failureBytes)) ]
+  let program : ScriptM (List Assertion) := do
+    match Session.submit SessionDriverState.new (.prompt promptParams) with
+    | .error err =>
+        pure [checkBool "submit active prompt succeeds" false (reprStr err)]
+    | .ok (promptFrame, active) => do
+        let beforeWait ← get
+        let preAssertions : List Assertion :=
+          [ checkEq "submitted prompt frame carries requested id 1"
+              promptFrame (.prompt (some requestedId) promptParams)
+              (fun f => encodeFrame f),
+            checkBool "requested id is the active stretch opener before wait"
+              (active.stretchOpen && active.stretchOpeners == [requestedId])
+              s!"stretchOpen={active.stretchOpen} openers={reprStr active.stretchOpeners}",
+            checkEq "fixture rejection response id binds to requested id"
+              (frameId? failureFrame) (some requestedId) (fun o => reprStr o),
+            checkEq "no hook action before the wait"
+              beforeWait.log ([] : List ScriptAction) actionsStr ]
+        match ← awaitPromptSettlementM requestedId active with
+        | .ok (event, _) => do
+            let afterWait ← get
+            pure (preAssertions ++
+              [ checkBool "rejected active prompt must not return a settlement"
+                  false s!"returned ok({eventsStr [event]}) log={actionsStr afterWait.log}" ])
+        | .error err => do
+            let afterWait ← get
+            let expectedError : SessionError :=
+              .promptRejected requestedId (some "rejected") (some "context_full")
+            let postAssertions : List Assertion :=
+              [ checkEq "rejected active prompt raises typed promptRejected"
+                  err expectedError (fun e => reprStr e),
+                checkEq "rejected prompt wait reads exactly one scripted line"
+                  afterWait.log ([.readLine none] : List ScriptAction) actionsStr,
+                checkEq "rejected prompt wait performs exactly one read"
+                  afterWait.log.length 1 toString ]
+            pure (preAssertions ++ postAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS52" st.setupError assertions
+
+private def runSS53 : IO Nat := do
+  let abort1 ← loadFrame "response_abort_1.jsonl"
+  let requestedId : String := "1"
+  let budget := 5000
+  let predicate : SessionEvent → Bool := fun event =>
+    match event with
+    | .completed eventId _ _ => eventId == requestedId
+    | _ => false
+  let script : List ScriptEntry :=
+    [ .read (.ok .eof),
+      .closeStdin,
+      .read (.ok .eof),
+      .terminate ]
+  let program : ScriptM (List Assertion) := do
+    let eofAssertions ←
+      match ← awaitEventM predicate SessionDriverState.new with
+      | .ok (event, _) => do
+          let afterEof ← get
+          pure
+            [ checkBool "bounded EOF awaitEvent must refuse awaitEndOfStream"
+                false
+                s!"returned ok({eventsStr [event]}) log={actionsStr afterEof.log}" ]
+      | .error err => do
+          let afterEof ← get
+          pure
+            [ checkEq "bounded EOF awaitEvent raises awaitEndOfStream"
+                err (.awaitEndOfStream) (fun e => reprStr e),
+              checkEq "bounded EOF awaitEvent reads exactly one scripted line"
+                afterEof.log ([.readLine none] : List ScriptAction) actionsStr,
+              checkEq "bounded EOF awaitEvent performs exactly one read"
+                afterEof.log.length 1 toString ]
+    match Session.submit SessionDriverState.new .abort with
+    | .error err =>
+        pure (eofAssertions ++
+          [ checkBool "submit abort succeeds" false (reprStr err) ])
+    | .ok (abortFrame, s1) =>
+        match Session.step s1 abort1 with
+        | .error err =>
+            pure (eofAssertions ++
+              [ checkBool "step abort response succeeds" false (reprStr err) ])
+        | .ok firstStep => do
+            let beforeControl ← get
+            let frameAssertions : List Assertion :=
+              [ checkEq "submitted abort frame carries requested id 1"
+                  abortFrame (.abort (some requestedId))
+                  (fun f => encodeFrame f),
+                checkEq "hook action log before affirmative control is the bounded EOF read"
+                  beforeControl.log ([.readLine none] : List ScriptAction) actionsStr ]
+            match ← awaitEventM predicate firstStep.state with
+            | .error err =>
+                pure (eofAssertions ++ frameAssertions ++
+                  [ checkBool "affirmative control awaitEvent returns completed id1"
+                      false (reprStr err) ])
+            | .ok (controlEvent, afterControl) => do
+                let controlLog ← get
+                let controlAssertions : List Assertion :=
+                  [ checkEq "affirmative control returns completed id1"
+                      controlEvent (.completed requestedId "abort" abort1)
+                      (fun event => eventsStr [event]),
+                    checkEq "affirmative control consumes the completed event"
+                      afterControl.events ([] : List SessionEvent) eventsStr,
+                    checkEq "affirmative control calls no hook"
+                      controlLog.log beforeControl.log actionsStr ]
+                match Session.step afterControl abort1 with
+                | .error err =>
+                    pure (eofAssertions ++ frameAssertions ++ controlAssertions ++
+                      [ checkBool "duplicate abort response surfaces stale"
+                          false (reprStr err) ])
+                | .ok staleStep => do
+                    let staleAssertions : List Assertion :=
+                      [ checkEq "duplicate abort response leaves only stale id1"
+                          staleStep.state.events
+                          [.staleCompletion requestedId "abort" abort1]
+                          eventsStr ]
+                    match ← teardownM budget staleStep.state with
+                    | .error err =>
+                        pure (eofAssertions ++ frameAssertions ++ controlAssertions ++
+                          staleAssertions ++
+                          [ checkBool "teardown over scripted EOF succeeds"
+                              false (sessionResultStr (.error err)) ])
+                    | .ok torn => do
+                        let afterTeardown ← get
+                        let teardownAssertions : List Assertion :=
+                          [ checkBool "teardown returns a torn-down state"
+                              (torn.tornDown && !torn.stretchOpen)
+                              (stateBrief torn),
+                            checkEq "teardown action log closes stdin, reads EOF, terminates"
+                              afterTeardown.log
+                              ([ .readLine none,
+                                 .closeStdin,
+                                 .readLine (some budget),
+                                 .terminate ]
+                                : List ScriptAction)
+                              actionsStr,
+                            checkEq "closeStdin called once during teardown"
+                              (closeStdinCount afterTeardown.log) 1 toString,
+                            checkEq "terminate called once during teardown"
+                              (terminateCount afterTeardown.log) 1 toString,
+                            checkEq "stale event remains queued in torn-down state"
+                              torn.events
+                              [.staleCompletion requestedId "abort" abort1]
+                              eventsStr ]
+                        match ← awaitEventM predicate torn with
+                        | .ok (event, _) => do
+                            let afterWait ← get
+                            pure (eofAssertions ++ frameAssertions ++
+                              controlAssertions ++ staleAssertions ++ teardownAssertions ++
+                              [ checkBool "awaitEvent after teardown must refuse typed"
+                                  false
+                                  s!"returned ok({eventsStr [event]}) log={actionsStr afterWait.log}" ])
+                        | .error err => do
+                            let afterWait ← get
+                            let refusalAssertions : List Assertion :=
+                              [ checkEq "awaitEvent after teardown raises awaitAfterTeardown"
+                                  err (.awaitAfterTeardown) (fun e => reprStr e),
+                                checkEq "post-teardown await performs no hook action"
+                                  afterWait.log afterTeardown.log actionsStr,
+                                checkEq "stale event remains queued after refusal"
+                                  torn.events
+                                  [.staleCompletion requestedId "abort" abort1]
+                                  eventsStr ]
+                            pure (eofAssertions ++ frameAssertions ++
+                              controlAssertions ++ staleAssertions ++
+                              teardownAssertions ++ refusalAssertions)
+  let (assertions, st) ← runScript program script
+  report "SS53" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -3029,6 +5103,31 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS27)
   failures := failures + (← runSS28)
   failures := failures + (← runSS29)
+  failures := failures + (← runSS30)
+  failures := failures + (← runSS31)
+  failures := failures + (← runSS32)
+  failures := failures + (← runSS33)
+  failures := failures + (← runSS34)
+  failures := failures + (← runSS35)
+  failures := failures + (← runSS36)
+  failures := failures + (← runSS37)
+  failures := failures + (← runSS38)
+  failures := failures + (← runSS39)
+  failures := failures + (← runSS40)
+  failures := failures + (← runSS41)
+  failures := failures + (← runSS42)
+  failures := failures + (← runSS43)
+  failures := failures + (← runSS44)
+  failures := failures + (← runSS45)
+  failures := failures + (← runSS46)
+  failures := failures + (← runSS47)
+  failures := failures + (← runSS47b)
+  failures := failures + (← runSS48)
+  failures := failures + (← runSS49)
+  failures := failures + (← runSS50)
+  failures := failures + (← runSS51)
+  failures := failures + (← runSS52)
+  failures := failures + (← runSS53)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

@@ -5,7 +5,8 @@ import OmpRpc.Spawn
 
 This module builds the complete environment array handed to
 `LeanIn.Net.Process.spawn` as `env := some ...`, from the parent process environment and
-the delta carried by `OmpRpc.Spawn.render`.
+the env delta carried by a spawn plan: `OmpRpc.Spawn.render`'s overlay for `.omp`, or the
+pair list given verbatim for `.custom`.
 
 ## Scope
 
@@ -21,7 +22,8 @@ present has its value replaced **in place** (position preserved); a new key is a
 at the end in caller order. The last caller pair per key wins. The result is one
 complete environment array, passed as `env := some ...` to `Process.spawn`; executable
 lookup then follows the merged environment (`PATH` included), matching `render`'s
-contract that its `env` is an overlay the caller merges.
+contract that its `env` is an overlay the caller merges and the `.custom` plan's
+same-shaped delta.
 
 ## Refusal
 
@@ -127,10 +129,9 @@ def merge (inherited : List (String × String))
 
 /-- Assemble the complete child environment for `Process.spawn`'s `env := some ...`: read
 the parent environment, refuse with a typed `EnvError` when it cannot be read or is
-malformed, and merge the rendered spawn delta over it. Never produces a partial
-environment. -/
-def childEnv (rendered : RenderedSpawn) :
+malformed, and merge the env delta over it. Never produces a partial environment. -/
+def childEnv (delta : List (String × String)) :
     IO (Except EnvError (Array (String × String))) := do
   match ← readParent with
   | .error err => pure (.error err)
-  | .ok parent => pure (.ok (merge parent rendered.env).toArray)
+  | .ok parent => pure (.ok (merge parent delta).toArray)

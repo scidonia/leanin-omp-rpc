@@ -452,6 +452,14 @@ private def numberedBlocks (content : List AssistantContent) :
     | block :: rest => (i, block) :: go (i + 1) rest
   go 0 content
 
+/-- Rebuild an `AssistantMessageAssembly` from a completed message, numbering its
+content blocks contiguously from zero; the block-index list stays private so the
+accumulator is mutable only through `apply` and `forget`, the invariant the
+message-mismatch observation relies on. -/
+def AssistantMessageAssembly.ofMessage (message : AssistantMessage) :
+    AssistantMessageAssembly :=
+  { message := message, blocks := numberedBlocks message.content }
+
 private def contentAt? (content : List AssistantContent) (idx : Int) :
     Option AssistantContent :=
   if idx < 0 then none else content[idx.toNat]?
@@ -640,6 +648,14 @@ applied for it. -/
 def AssistantMessageAccumulator.assemble? (acc : AssistantMessageAccumulator)
     (messageId : Option String) : Option AssistantMessage :=
   (acc.inFlight.find? (fun entry => entry.1 == messageId)).map (fun entry => entry.2.message)
+
+/-- The in-flight entries of an accumulator as `(messageId, assembled)` pairs in
+first-seen order; the in-flight list stays private so the accumulator is mutable only
+through `apply` and `forget`, the invariant the message-mismatch observation relies
+on. -/
+def AssistantMessageAccumulator.snapshot (acc : AssistantMessageAccumulator) :
+    List (Option String × AssistantMessage) :=
+  acc.inFlight.map (fun entry => (entry.1, entry.2.message))
 
 /-- Drop the in-flight assembly for `messageId`, if one is held. -/
 def AssistantMessageAccumulator.forget (acc : AssistantMessageAccumulator)
