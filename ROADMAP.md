@@ -103,6 +103,9 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P24 | Driver wait combinators | P22 |
 | P25 | Transport shim contract (bidirectional stream) | P24 |
 | P26 | Pluggable spawn plans (sandbox wrappers) | P25 |
+| P27 | leanin 0.20.0 pin bump | P26 |
+| P28 | Trace-harness spike (machine-form census) | P27 |
+| P29 | Machine-form cutover for transport and demos | P28 |
 
 The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer was the
 highest-value gap — every non-prompt command's response arrived as a raw `Frame` inside
@@ -144,6 +147,24 @@ the plan instead of rendering internally. The RPC-mode flag refusals stay availa
 utility a wrapper author may call, not an automatic gate on `.custom`. Composition
 rules: `.custom` composes with P25's stream shim (a remote sandbox wrapper is just
 another frame source) and with P22's attach path; the attach spawn takes the plan too.
+
+The 0.3.1 line adopts leanin 0.20.0's machine line. P27 is the pin bump — verified
+compatibility first: every surface this repository consumes exists unchanged at 0.20.0
+(the D33 renames landed in 0.19.0 and are already applied), the additions are additive
+(ParkedLane.attach, the drain combinator, general handler cancellation), and the one
+deletion is `Pinned.race2`, which we never adopted. P28 is a spike, not delivery code:
+leanin's trace-pairing harness (`tracePair` + `LeanIn.Test.TracePairing`) records a
+child program's trace and replays it byte-exact with arm-count columns, so the spike
+censuses the remaining CPS plumbing in the transport package and demos and decides,
+on the spike's findings, which forms P29 rewrites to compiled machines with typed
+raises. The blockers that shaped earlier decisions are all resolved upstream: the
+raise channel parameterizes (`VMOf ε`, `IntoRaise`/`OutOfRaise` — the driver's
+`SessionError` instances already exist), `async def` visibility modifiers compile,
+completion callbacks compose inside machines, and `race2` is retired in favor of
+`Runtime.select`. P29 is the cutover: machine-form hooks where the census says they
+pay, the demos moved onto the adopted self-stdio contract, the P17 visibility
+workaround deleted. What P29 owns comes from the spike; what it does not own is
+asked for first.
 
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -1027,6 +1048,69 @@ no further than the values it builds arguments from.
         "the RPC-mode refusal utility pinned: applied to a .custom argv containing an @file argument, it refuses"
       ],
       "commit": "feat: add pluggable spawn plans for sandbox wrappers"
+    },
+    {
+      "id": "P27",
+      "title": "leanin 0.20.0 pin bump",
+      "outcome": "Both lake-manifest.json files materialize leanin v0.20.0 (fresh fetch, rev stated in the report), the full gate runs green on the bumped pin including the live TX9 handshake, and both demo targets build. Verified before the bump: the consumed surface (Io.recvRaw, Io.recvTimeoutAfterSubmitWithCompletion, Io.withdrawTicket, Runtime.deadlineCell, Process.withSpawn/Pinned, Runtime.select) exists unchanged at the tag; Pinned.race2 is deleted but never adopted by this repository.",
+      "dependsOn": [
+        "P26"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/lake-manifest.json",
+        "demo/lake-manifest.json"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p27-leanin-020",
+      "evidence": [
+        "both manifests name the v0.20.0 rev with inputRev v0.20.0 and the materialized .lake/packages/leanin HEAD equals it",
+        "tests/gate/run.sh green on the bumped pin including TX9 and the transport stress",
+        "demo builds and both demo binaries run"
+      ],
+      "commit": "chore: bump leanin to v0.20.0"
+    },
+    {
+      "id": "P28",
+      "title": "Trace-harness spike (machine-form census)",
+      "outcome": "A scratch-only investigation: leanin's tracePair harness records one of our transport TX scenarios and replays it byte-exact against a machine-form rewrite, and a census of the transport package and demos names every remaining CPS plumbing form (hand-rolled mirrors, EAsync plumbing, hook CPS callbacks) with a recommendation of which P29 rewrites and which stay. No delivery code, no repository surface changed.",
+      "dependsOn": [
+        "P27"
+      ],
+      "ownedPaths": [],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "ownedPaths": [
+        "ROADMAP.md"
+      ],
+      "branch": "wi/p28-trace-spike",
+      "evidence": [
+        "tracePair records and replays one TX scenario with zero divergence",
+        "the census names each CPS form with its module and line anchors",
+        "the recommendation lists rewrites with their pay justification and non-rewrites with their reason"
+      ],
+      "commit": "spike: census CPS forms against the trace harness"
+    },
+    {
+      "id": "P29",
+      "title": "Machine-form cutover for transport and demos",
+      "outcome": "The forms the spike says pay are compiled to async def machines with typed raises: the transport package's hook plumbing and the demos' hand-rolled mirrors become machine entries or adopted self-stdio contracts, the P17 visibility workaround is deleted, and the full gate plus both demo live runs stay green. Owned paths come from P28's spike; anything outside them is asked for first.",
+      "dependsOn": [
+        "P28"
+      ],
+      "ownedPaths": [],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "ownedPaths": [
+        "packages/transport-leanin/"
+      ],
+      "branch": "wi/p29-machine-cutover",
+      "evidence": [
+        "the spike's recommended rewrites are compiled machines with byte-identical trace replay",
+        "the P17 helper-visibility workaround no longer exists in the source",
+        "the full gate green and both demo live runs green on the cutover tree"
+      ],
+      "commit": "refactor: compile transport and demos to machine form"
     },
     {
       "id": "P9",
