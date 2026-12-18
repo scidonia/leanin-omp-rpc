@@ -20,6 +20,11 @@ private def readBytes (name : String) : IO ByteArray := do
   let text ← readText name
   pure (String.toUTF8 text)
 
+/-- Deliver one scripted transcript line as a newline-terminated raw chunk; the driver's
+framing state strips the delimiter back off. -/
+private def lineRead (bytes : ByteArray) : SessionRead :=
+  .chunk (bytes ++ ByteArray.mk #[0x0A])
+
 private def loadFrame (name : String) : IO Frame := do
   let text ← readText name
   match decodeFrame defaultMaxFrameBytes (String.toUTF8 text) with
@@ -753,14 +758,14 @@ private inductive ScriptEntry where
 private def scriptEntryName : ScriptEntry → String
   | .spawn _ => "spawn"
   | .write _ => "write"
-  | .read _ => "readLine"
+  | .read _ => "readChunk"
   | .closeStdin => "closeStdin"
   | .terminate => "terminate"
 
 private inductive ScriptAction where
   | spawn
   | write (bytes : ByteArray)
-  | readLine (budget : Option Nat)
+  | readChunk (budget : Option Nat)
   | closeStdin
   | terminate
   deriving BEq
@@ -832,13 +837,13 @@ private def scriptInterface (ref : IO.Ref ScriptState) : HookInterface where
           s!"write hook expected a write script entry, got {scriptEntryName entry}"
         pure (.error "script mismatch")
     | none => pure (.error "script exhausted"))
-  readLine := fun budget => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
-    recordActionIO ref (.readLine budget)
-    match ← takeEntryIO ref "readLine" with
+  readChunk := fun budget => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+    recordActionIO ref (.readChunk budget)
+    match ← takeEntryIO ref "readChunk" with
     | some (.read result) => pure result
     | some entry =>
         failSetupIO ref
-          s!"readLine hook expected a read script entry, got {scriptEntryName entry}"
+          s!"readChunk hook expected a read script entry, got {scriptEntryName entry}"
         pure (.ok .eof)
     | none => pure (.ok .eof))
   closeStdin := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
@@ -944,17 +949,17 @@ private def machineSubstrateSmoke : IO Nat := do
   let ref ← IO.mkRef
     ({ pending :=
         [ .spawn (.ok ()),
-          .read (.ok (.line (String.toUTF8 "ok"))) ] } : ScriptState)
+          .read (.ok (lineRead (String.toUTF8 "ok"))) ] } : ScriptState)
   let hooks := scriptInterface ref
   let spawnResult ← invokeScriptHook hooks hooks.spawn
   let spawnOk :=
     match spawnResult with
     | .ok (.ok ()) => true
     | _ => false
-  let readResult ← invokeScriptHook hooks (hooks.readLine none)
+  let readResult ← invokeScriptHook hooks (hooks.readChunk none)
   let readOk :=
     match readResult with
-    | .ok (.ok (.line bytes)) => bytes == String.toUTF8 "ok"
+    | .ok (.ok (.chunk bytes)) => bytes == String.toUTF8 "ok" ++ ByteArray.mk #[0x0A]
     | _ => false
   let (completionResult, finalState) ← machineRun ref hooks
     (fun _ completion => completion.done (7 : Nat))
@@ -962,7 +967,7 @@ private def machineSubstrateSmoke : IO Nat := do
     match completionResult with
     | .ok value => value == 7
     | .error _ => false
-  let logOk := finalState.log == [.spawn, .readLine none]
+  let logOk := finalState.log == [.spawn, .readChunk none]
   let stateOk := finalState.setupError.isNone && finalState.pending.isEmpty
   if spawnOk && readOk && completionOk && logOk && stateOk then
     pure 0
@@ -984,8 +989,8 @@ private def writeBytes (frame : Frame) : ByteArray :=
 private def actionStr : ScriptAction → String
   | .spawn => "spawn"
   | .write bytes => s!"write({reprStr (String.fromUTF8? bytes)})"
-  | .readLine none => "readLine none"
-  | .readLine (some budget) => s!"readLine (some {budget})"
+  | .readChunk none => "readChunk none"
+  | .readChunk (some budget) => s!"readChunk (some {budget})"
   | .closeStdin => "closeStdin"
   | .terminate => "terminate"
 
@@ -1097,17 +1102,17 @@ private def runSS11 : IO Nat := do
   let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)) ]
+      .read (.ok (lineRead negotiateRespBytes)) ]
   let (result, st) ← runScript (handshakeM) script
   let negotiateFrame : Frame :=
     Frame.negotiate_protocol (some "1") { protocolVersion := 2 }
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiateFrame),
-      .readLine none ]
+      .readChunk none ]
   let resultAssertions : List Assertion :=
     match result with
     | .error err =>
@@ -1146,14 +1151,14 @@ private def runSS12 : IO Nat := do
   let steerFrame : Frame := .steer (some "3") steerP
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
+      .read (.ok (lineRead promptAckBytes)),
       .write (.ok ()),
-      .read (.ok (.line steerRespBytes)),
-      .read (.ok (.line promptResultBytes)) ]
+      .read (.ok (lineRead steerRespBytes)),
+      .read (.ok (lineRead promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
@@ -1215,15 +1220,15 @@ private def runSS12 : IO Nat := do
                     checkEq "action log"
                       current.log
                       [ .spawn,
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes (.negotiate_protocol (some "1")
                           { protocolVersion := 2 })),
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes promptFrame),
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes steerFrame),
-                        .readLine none,
-                        .readLine none ]
+                        .readChunk none,
+                        .readChunk none ]
                       actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS12" st.setupError assertions
@@ -1243,14 +1248,14 @@ private def runSS13 : IO Nat := do
   let followFrame : Frame := .follow_up (some "3") followP
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
+      .read (.ok (lineRead promptAckBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptResultBytes)),
-      .read (.ok (.line followRespBytes)) ]
+      .read (.ok (lineRead promptResultBytes)),
+      .read (.ok (lineRead followRespBytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
@@ -1303,15 +1308,15 @@ private def runSS13 : IO Nat := do
                     checkEq "action log"
                       current.log
                       [ .spawn,
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes (.negotiate_protocol (some "1")
                           { protocolVersion := 2 })),
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes promptFrame),
-                        .readLine none,
+                        .readChunk none,
                         .write (writeBytes followFrame),
-                        .readLine none,
-                        .readLine none ]
+                        .readChunk none,
+                        .readChunk none ]
                       actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS13" st.setupError assertions
@@ -1330,15 +1335,15 @@ private def runSS14 : IO Nat := do
   let aapFrame : Frame := .abort_and_prompt (some "3") aapP
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
-      .read (.ok (.line promptResult2Bytes)),
+      .read (.ok (lineRead promptAckBytes)),
+      .read (.ok (lineRead promptResult2Bytes)),
       .write (.ok ()),
-      .read (.ok (.line aapRespBytes)),
-      .read (.ok (.line promptResult3Bytes)) ]
+      .read (.ok (lineRead aapRespBytes)),
+      .read (.ok (lineRead promptResult3Bytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send first prompt succeeds"
@@ -1397,16 +1402,16 @@ private def runSS14 : IO Nat := do
                       checkEq "action log"
                         current.log
                         [ .spawn,
-                          .readLine none,
+                          .readChunk none,
                           .write (writeBytes (.negotiate_protocol (some "1")
                             { protocolVersion := 2 })),
-                          .readLine none,
+                          .readChunk none,
                           .write (writeBytes promptFrame),
-                          .readLine none,
-                          .readLine none,
+                          .readChunk none,
+                          .readChunk none,
                           .write (writeBytes aapFrame),
-                          .readLine none,
-                          .readLine none ]
+                          .readChunk none,
+                          .readChunk none ]
                         actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS14" st.setupError assertions
@@ -1423,14 +1428,14 @@ private def runSS15 : IO Nat := do
   let promptFrame : Frame := .prompt (some "2") promptP
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line malformedBytes)),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead malformedBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line malformedBytes)),
-      .read (.ok (.line promptAckBytes)),
-      .read (.ok (.line promptResultBytes)) ]
+      .read (.ok (lineRead malformedBytes)),
+      .read (.ok (lineRead promptAckBytes)),
+      .read (.ok (lineRead promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake recovers from a parse error" (handshakeM)
       fun s0 =>
@@ -1482,15 +1487,15 @@ private def runSS15 : IO Nat := do
                   checkEq "action log"
                     current.log
                     [ .spawn,
-                      .readLine none,
-                      .readLine none,
+                      .readChunk none,
+                      .readChunk none,
                       .write (writeBytes (.negotiate_protocol (some "1")
                         { protocolVersion := 2 })),
-                      .readLine none,
+                      .readChunk none,
                       .write (writeBytes promptFrame),
-                      .readLine none,
-                      .readLine none,
-                      .readLine none ]
+                      .readChunk none,
+                      .readChunk none,
+                      .readChunk none ]
                     actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS15" st.setupError assertions
@@ -1511,7 +1516,7 @@ private def runSS16 : IO Nat := do
 
   let script2 : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.error "broken pipe") ]
   let (r2, st2) ← runScript (handshakeM) script2
 
@@ -1524,7 +1529,7 @@ private def runSS16 : IO Nat := do
   let script5 : List ScriptEntry := [.read (.ok .eof)]
   let (r5, st5) ← runScript (pumpM SessionDriverState.new) script5
 
-  let script6 : List ScriptEntry := [.read (.ok (.line readyBytes))]
+  let script6 : List ScriptEntry := [.read (.ok (lineRead readyBytes))]
   let (r6, st6) ← runScript (pumpM postReady) script6
 
   let script7 : List ScriptEntry := [.write (.error "pipe closed")]
@@ -1532,7 +1537,7 @@ private def runSS16 : IO Nat := do
     (sendM SessionDriverState.new .get_state) script7
 
   let script8 : List ScriptEntry :=
-    [ .read (.ok (.line readyBytes)),
+    [ .read (.ok (lineRead readyBytes)),
       .write (.error "reply write failed") ]
   let (r8, st8) ← runScript (pumpM SessionDriverState.new) script8
 
@@ -1575,18 +1580,18 @@ private def runSS16 : IO Nat := do
       checkBool "handshake write failure surfaces writeFailed" writeFailureOk
         (sessionResultStr r2),
       checkEq "handshake write failure action log" st2.log
-        [.spawn, .readLine none, .write negotiateBytes] actionsStr,
+        [.spawn, .readChunk none, .write negotiateBytes] actionsStr,
       checkBool "pump read failure surfaces readFailed" readFailureOk
         (pumpResultStr r3),
-      checkEq "pump read failure action log" st3.log [.readLine none] actionsStr,
+      checkEq "pump read failure action log" st3.log [.readChunk none] actionsStr,
       checkBool "pump unarmed timeout surfaces readFailed" timeoutFailureOk
         (pumpResultStr r4),
       checkBool "pump eof returns eof with unchanged state" eofOk
         (pumpResultStr r5),
-      checkEq "pump eof action log" st5.log [.readLine none] actionsStr,
+      checkEq "pump eof action log" st5.log [.readChunk none] actionsStr,
       checkBool "pump fatal engine refusal surfaces engineFailed" engineFailureOk
         (pumpResultStr r6),
-      checkEq "pump engine refusal action log" st6.log [.readLine none] actionsStr,
+      checkEq "pump engine refusal action log" st6.log [.readChunk none] actionsStr,
       checkBool "send write failure surfaces writeFailed" sendWriteFailureOk
         (sessionResultStr r7),
       checkEq "send write failure action log" st7.log
@@ -1594,7 +1599,7 @@ private def runSS16 : IO Nat := do
       checkBool "pump reply write failure surfaces writeFailed" pumpWriteFailureOk
         (pumpResultStr r8),
       checkEq "pump reply write failure action log" st8.log
-        [.readLine none, .write negotiateBytes] actionsStr ]
+        [.readChunk none, .write negotiateBytes] actionsStr ]
   report "SS16" (mergeSetupErrors [st1, st2, st3, st4, st5, st6, st7, st8])
     assertions
 
@@ -1607,15 +1612,15 @@ private def runSS17 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()) ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -1671,31 +1676,31 @@ private def runSS18 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
+      .read (.ok (lineRead promptAckBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptResultBytes)),
+      .read (.ok (lineRead promptResultBytes)),
       .closeStdin,
-      .read (.ok (.line followRespBytes)),
-      .read (.ok (.line malformedBytes)),
+      .read (.ok (lineRead followRespBytes)),
+      .read (.ok (lineRead malformedBytes)),
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes followFrame),
-      .readLine none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
-      .readLine (some budget),
-      .readLine (some budget),
+      .readChunk (some budget),
+      .readChunk (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -1772,25 +1777,25 @@ private def runSS19 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
-      .read (.ok (.line promptResultBytes)),
+      .read (.ok (lineRead promptAckBytes)),
+      .read (.ok (lineRead promptResultBytes)),
       .closeStdin,
       .read (.ok .timedOut),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame),
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -1832,9 +1837,9 @@ private def runSS20 : IO Nat := do
 
   let scriptA : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .closeStdin,
       .read (.error "read broke"),
       .terminate ]
@@ -1854,7 +1859,7 @@ private def runSS20 : IO Nat := do
 
   let scriptB : List ScriptEntry :=
     [ .closeStdin,
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.error "reply write failed"),
       .terminate ]
   let programB : ScriptM (List Assertion) := do
@@ -1876,7 +1881,7 @@ private def runSS20 : IO Nat := do
     | .error _ => SessionDriverState.new
   let scriptC : List ScriptEntry :=
     [ .closeStdin,
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .terminate ]
   let programC : ScriptM (List Assertion) := do
     match ← teardownM budget postReady with
@@ -1893,20 +1898,20 @@ private def runSS20 : IO Nat := do
 
   let logA : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write negotiateBytes,
-      .readLine none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let logB : List ScriptAction :=
     [ .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .write negotiateBytes,
       .terminate ]
   let logC : List ScriptAction :=
     [ .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   report "SS20" (mergeSetupErrors [stA, stB, stC])
     (assertionsA ++ assertionsB ++ assertionsC ++
@@ -1927,25 +1932,25 @@ private def runSS21 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptFailureBytes)),
+      .read (.ok (lineRead promptFailureBytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let prefixLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame) ]
   let finalLog : List ScriptAction :=
     prefixLog ++
-      [ .readLine none,
+      [ .readChunk none,
         .closeStdin,
-        .readLine (some budget),
+        .readChunk (some budget),
         .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2020,31 +2025,31 @@ private def runSS22 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line promptFailure3Bytes)),
+      .read (.ok (lineRead promptFailure3Bytes)),
       .write (.ok ()),
-      .read (.ok (.line steerFailure4Bytes)),
-      .read (.ok (.line promptFailure2Bytes)),
+      .read (.ok (lineRead steerFailure4Bytes)),
+      .read (.ok (lineRead promptFailure2Bytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptAFrame),
       .write (writeBytes promptBFrame),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes steerFrame),
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2160,35 +2165,35 @@ private def runSS23 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAck2Bytes)),
+      .read (.ok (lineRead promptAck2Bytes)),
       .write (.ok ()),
-      .read (.ok (.line abortRespBytes)),
-      .read (.ok (.line abortedSettledBytes)),
+      .read (.ok (lineRead abortRespBytes)),
+      .read (.ok (lineRead abortedSettledBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAck4Bytes)),
-      .read (.ok (.line promptResult4Bytes)),
+      .read (.ok (lineRead promptAck4Bytes)),
+      .read (.ok (lineRead promptResult4Bytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame2),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes abortFrame3),
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
       .write (writeBytes promptFrame4),
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2307,33 +2312,33 @@ private def runSS24 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line abortBashRespBytes)),
-      .read (.ok (.line bashRespBytes)),
-      .read (.ok (.line bashRespBytes)),
+      .read (.ok (lineRead abortBashRespBytes)),
+      .read (.ok (lineRead bashRespBytes)),
+      .read (.ok (lineRead bashRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line getStateRespBytes)),
+      .read (.ok (lineRead getStateRespBytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes bashFrame),
       .write (writeBytes abortBashFrame),
-      .readLine none,
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
       .write (writeBytes getStateFrame),
-      .readLine none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2429,33 +2434,33 @@ private def runSS25 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line cancelRespBytes)),
-      .read (.ok (.line restoreRespBytes)),
-      .read (.ok (.line deliverRespBytes)),
-      .read (.ok (.line restoreRespBytes)),
+      .read (.ok (lineRead cancelRespBytes)),
+      .read (.ok (lineRead restoreRespBytes)),
+      .read (.ok (lineRead deliverRespBytes)),
+      .read (.ok (lineRead restoreRespBytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes restoreFrame),
       .write (writeBytes deliverFrame),
       .write (writeBytes cancelFrame),
-      .readLine none,
-      .readLine none,
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2553,35 +2558,35 @@ private def runSS26 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAck2Bytes)),
+      .read (.ok (lineRead promptAck2Bytes)),
       .write (.ok ()),
-      .read (.ok (.line abortRespBytes)),
-      .read (.ok (.line abortedBytes)),
-      .read (.ok (.line sessionSettledBytes)),
+      .read (.ok (lineRead abortRespBytes)),
+      .read (.ok (lineRead abortedBytes)),
+      .read (.ok (lineRead sessionSettledBytes)),
       .write (.ok ()),
-      .read (.ok (.line getStateRespBytes)),
+      .read (.ok (lineRead getStateRespBytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame2),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes abortFrame3),
-      .readLine none,
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
       .write (writeBytes getStateFrame4),
-      .readLine none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2678,33 +2683,33 @@ private def runSS27 : IO Nat := do
   let budget := 5000
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAck2Bytes)),
-      .read (.ok (.line promptResult2Bytes)),
+      .read (.ok (lineRead promptAck2Bytes)),
+      .read (.ok (lineRead promptResult2Bytes)),
       .write (.ok ()),
-      .read (.ok (.line sessionSettledBytes)),
-      .read (.ok (.line promptAck3Bytes)),
-      .read (.ok (.line promptResult3Bytes)),
+      .read (.ok (lineRead sessionSettledBytes)),
+      .read (.ok (lineRead promptAck3Bytes)),
+      .read (.ok (lineRead promptResult3Bytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1") { protocolVersion := 2 })),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame2),
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
       .write (writeBytes promptFrame3),
-      .readLine none,
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
@@ -2832,16 +2837,16 @@ private def runSS28 : IO Nat := do
   let endFrame : Frame := .message_end (.assistant endMessage) (some "msg-1")
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
-      .read (.ok (.line (lineBytes startFrame))),
-      .read (.ok (.line (lineBytes updateHel))),
-      .read (.ok (.line (lineBytes updateLoWorld))),
-      .read (.ok (.line (lineBytes endFrame))),
-      .read (.ok (.line promptResultBytes)) ]
+      .read (.ok (lineRead promptAckBytes)),
+      .read (.ok (lineRead (lineBytes startFrame))),
+      .read (.ok (lineRead (lineBytes updateHel))),
+      .read (.ok (lineRead (lineBytes updateLoWorld))),
+      .read (.ok (lineRead (lineBytes endFrame))),
+      .read (.ok (lineRead promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
@@ -2903,17 +2908,17 @@ private def runSS28 : IO Nat := do
                         checkEq "action log"
                           current.log
                           [ .spawn,
-                            .readLine none,
+                            .readChunk none,
                             .write (writeBytes (.negotiate_protocol (some "1")
                               { protocolVersion := 2 })),
-                            .readLine none,
+                            .readChunk none,
                             .write (writeBytes promptFrame),
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none ]
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none ]
                           actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS28" st.setupError assertions
@@ -2945,16 +2950,16 @@ private def runSS29 : IO Nat := do
   let assembled := streamMessage "hello world" 0 none
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
+      .read (.ok (lineRead negotiateRespBytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAckBytes)),
-      .read (.ok (.line (lineBytes startFrame))),
-      .read (.ok (.line (lineBytes updateHel))),
-      .read (.ok (.line (lineBytes updateLoWorld))),
-      .read (.ok (.line (lineBytes endFrame))),
-      .read (.ok (.line promptResultBytes)) ]
+      .read (.ok (lineRead promptAckBytes)),
+      .read (.ok (lineRead (lineBytes startFrame))),
+      .read (.ok (lineRead (lineBytes updateHel))),
+      .read (.ok (lineRead (lineBytes updateLoWorld))),
+      .read (.ok (lineRead (lineBytes endFrame))),
+      .read (.ok (lineRead promptResultBytes)) ]
   let program : ScriptM (List Assertion) :=
     withOk "handshake succeeds" (handshakeM) fun s0 =>
       withOk "send prompt succeeds"
@@ -3016,17 +3021,17 @@ private def runSS29 : IO Nat := do
                         checkEq "action log"
                           current.log
                           [ .spawn,
-                            .readLine none,
+                            .readChunk none,
                             .write (writeBytes (.negotiate_protocol (some "1")
                               { protocolVersion := 2 })),
-                            .readLine none,
+                            .readChunk none,
                             .write (writeBytes promptFrame),
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none,
-                            .readLine none ]
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none,
+                            .readChunk none ]
                           actionsStr ]
   let (assertions, st) ← runScript program script
   report "SS29" st.setupError assertions
@@ -3871,37 +3876,37 @@ private def runSS44 : IO Nat := do
         provider := none, modelId := none }
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiate1Bytes)),
+      .read (.ok (lineRead negotiate1Bytes)),
       .write (.ok ()),
       .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line negotiate3Bytes)),
-      .read (.ok (.line open4Bytes)),
-      .read (.ok (.line steer2Bytes)) ]
+      .read (.ok (lineRead negotiate3Bytes)),
+      .read (.ok (lineRead open4Bytes)),
+      .read (.ok (lineRead steer2Bytes)) ]
   let expectedFullLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate1Frame),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes steerFrame),
       .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate3Frame),
       .write (writeBytes bindFrame),
-      .readLine none,
-      .readLine none,
-      .readLine none ]
+      .readChunk none,
+      .readChunk none,
+      .readChunk none ]
   let expectedAttachStage : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate3Frame),
       .write (writeBytes bindFrame),
-      .readLine none,
-      .readLine none ]
+      .readChunk none,
+      .readChunk none ]
   let optionStatusStr : Option SubmissionState → String
     | some status => statusStr status
     | none => "none"
@@ -4007,35 +4012,35 @@ private def runSS45 : IO Nat := do
         provider := none, modelId := none }
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiate1Bytes)),
+      .read (.ok (lineRead negotiate1Bytes)),
       .write (.ok ()),
       .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line negotiate3Bytes)),
-      .read (.ok (.line openOtherBytes)) ]
+      .read (.ok (lineRead negotiate3Bytes)),
+      .read (.ok (lineRead openOtherBytes)) ]
   let expectedFullLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate1Frame),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes steerFrame),
       .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate3Frame),
       .write (writeBytes bindFrame),
-      .readLine none,
-      .readLine none ]
+      .readChunk none,
+      .readChunk none ]
   let expectedAttachStage : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate3Frame),
       .write (writeBytes bindFrame),
-      .readLine none,
-      .readLine none ]
+      .readChunk none,
+      .readChunk none ]
   let isWrite : ScriptAction → Bool
     | .write _ => true
     | _ => false
@@ -4103,37 +4108,37 @@ private def runSS46 : IO Nat := do
         provider := none, modelId := none }
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiate1Bytes)),
+      .read (.ok (lineRead negotiate1Bytes)),
       .write (.ok ()),
-      .read (.ok (.line promptAck2Bytes)),
+      .read (.ok (lineRead promptAck2Bytes)),
       .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
       .write (.ok ()),
-      .read (.ok (.line negotiate3Bytes)),
-      .read (.ok (.line open4Bytes)),
-      .read (.ok (.line promptResultBytes)),
+      .read (.ok (lineRead negotiate3Bytes)),
+      .read (.ok (lineRead open4Bytes)),
+      .read (.ok (lineRead promptResultBytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
   let expectedFullLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate1Frame),
-      .readLine none,
+      .readChunk none,
       .write (writeBytes promptFrame),
-      .readLine none,
+      .readChunk none,
       .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes negotiate3Frame),
       .write (writeBytes bindFrame),
-      .readLine none,
-      .readLine none,
-      .readLine none,
+      .readChunk none,
+      .readChunk none,
+      .readChunk none,
       .closeStdin,
-      .readLine (some budget),
+      .readChunk (some budget),
       .terminate ]
   let expectedAttachedEvents : List SessionEvent :=
     [ .completed "1" "negotiate_protocol" negotiate1Resp,
@@ -4230,7 +4235,7 @@ private def runSS46 : IO Nat := do
                   let teardownChecks : List Assertion :=
                     [ checkEq "teardown action log closes stdin, drains armed, terminates"
                         teardownStage
-                        [.closeStdin, .readLine (some budget), .terminate]
+                        [.closeStdin, .readChunk (some budget), .terminate]
                         actionsStr,
                       checkEq "full action log"
                         afterTeardown.log expectedFullLog actionsStr,
@@ -4363,6 +4368,25 @@ private def runSS47 : IO Nat := do
                   ([] : List SessionEvent) eventsStr,
                 checkEq "projected parse errors are empty" projected.parseErrors
                   ([] : List WireError) (fun e => reprStr e) ]
+      let framedState : SessionDriverState :=
+        { st with
+          framing :=
+            { chunks := [String.toUTF8 "tail", String.toUTF8 "head\n"]
+              buffered := 9
+              scanned := 4 } }
+      let framedProjected : SessionDriverState :=
+        { framedState with events := [], parseErrors := [] }
+      let framingAssertions : List Assertion :=
+        match Session.restore (Session.snapshot framedState) with
+        | .error err =>
+            [ checkBool "framing snapshot restores to ok" false
+                s!"error={reprStr err}" ]
+        | .ok restoredFramed =>
+            [ checkBool "framing snapshot preserves buffered chunks and scan cursor"
+                (restoredFramed.framing == framedState.framing)
+                s!"restored={reprStr restoredFramed.framing.buffered}/{restoredFramed.framing.chunks.length}/{restoredFramed.framing.scanned} expected={framedState.framing.buffered}/{framedState.framing.chunks.length}/{framedState.framing.scanned}",
+              checkEq "framing snapshot full-state BEq round-trip" restoredFramed
+                framedProjected stateBrief ]
       let missingNextId : Lean.Json :=
         match originalSnapshot with
         | .obj o =>
@@ -4440,7 +4464,7 @@ private def runSS47 : IO Nat := do
                       (!(caveatRestored == caveatProjected))
                       s!"restored={stateBrief caveatRestored} projected={stateBrief caveatProjected}" ]
       report "SS47" none
-        (honestAssertions ++ refusalAssertions ++ caveatAssertions)
+        (honestAssertions ++ framingAssertions ++ refusalAssertions ++ caveatAssertions)
 
 private def runSS47b : IO Nat := do
   let advertisedLimit : Int := 2097152
@@ -4503,11 +4527,11 @@ private def runSS48 : IO Nat := do
   let budget := 5000
   let setupScript : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiate1Bytes)),
+      .read (.ok (lineRead negotiate1Bytes)),
       .write (.ok ()),
-      .read (.ok (.line getState2Bytes)),
+      .read (.ok (lineRead getState2Bytes)),
       .closeStdin,
       .read (.ok .eof),
       .terminate ]
@@ -4540,7 +4564,7 @@ private def runSS48 : IO Nat := do
                        some torn)
   let attachScript : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()) ]
   let ((setupAssertions, tornState), setupSt) ← runScript setupProgram setupScript
   match tornState with
@@ -4592,7 +4616,7 @@ private def runSS49 : IO Nat := do
   let requestedId : String := "1"
   let promptP := messageParams "await-completion"
   let script : List ScriptEntry :=
-    [ .read (.ok (.line promptResultBytes)) ]
+    [ .read (.ok (lineRead promptResultBytes)) ]
   let program : ScriptM (List Assertion) := do
     match Session.submit SessionDriverState.new (.prompt promptP) with
     | .error error =>
@@ -4637,7 +4661,7 @@ private def runSS49 : IO Nat := do
                       (fun event => eventsStr [event]),
                     checkEq "second awaitCompletion reads exactly one scripted line"
                       afterSecond.log
-                      ([.readLine none] : List ScriptAction) actionsStr ]
+                      ([.readChunk none] : List ScriptAction) actionsStr ]
                 match ← awaitCompletionM requestedId afterResult with
                 | .ok (event, _) => do
                     let afterThird ← get
@@ -4798,16 +4822,16 @@ private def runSS51 : IO Nat := do
   let aapParams : AbortAndPromptParams := { message := "second", images := none }
   let expectedHandshakeLog : List ScriptAction :=
     [ .spawn,
-      .readLine none,
+      .readChunk none,
       .write (writeBytes (.negotiate_protocol (some "1")
         { protocolVersion := 2 })),
-      .readLine none ]
+      .readChunk none ]
   let script : List ScriptEntry :=
     [ .spawn (.ok ()),
-      .read (.ok (.line readyBytes)),
+      .read (.ok (lineRead readyBytes)),
       .write (.ok ()),
-      .read (.ok (.line negotiateRespBytes)),
-      .read (.ok (.line promptResult3Bytes)) ]
+      .read (.ok (lineRead negotiateRespBytes)),
+      .read (.ok (lineRead promptResult3Bytes)) ]
   let program : ScriptM (List Assertion) := do
     withOk "handshake succeeds" (handshakeM) fun s0 => do
       match Session.submit s0 (.prompt promptParams) with
@@ -4903,7 +4927,7 @@ private def runSS51 : IO Nat := do
                                     s!"settled={afterWait.engine.settled}",
                                   checkEq "wait performs exactly one scripted read"
                                     afterWaitState.log
-                                    (expectedHandshakeLog ++ [.readLine none])
+                                    (expectedHandshakeLog ++ [.readChunk none])
                                     actionsStr ]
                               pure (preAssertions ++ postAssertions)
   let (assertions, st) ← runScript program script
@@ -4915,7 +4939,7 @@ private def runSS52 : IO Nat := do
   let requestedId : String := "1"
   let promptParams := messageParams "rejected"
   let script : List ScriptEntry :=
-    [ .read (.ok (.line failureBytes)) ]
+    [ .read (.ok (lineRead failureBytes)) ]
   let program : ScriptM (List Assertion) := do
     match Session.submit SessionDriverState.new (.prompt promptParams) with
     | .error err =>
@@ -4947,7 +4971,7 @@ private def runSS52 : IO Nat := do
               [ checkEq "rejected active prompt raises typed promptRejected"
                   err expectedError (fun e => reprStr e),
                 checkEq "rejected prompt wait reads exactly one scripted line"
-                  afterWait.log ([.readLine none] : List ScriptAction) actionsStr,
+                  afterWait.log ([.readChunk none] : List ScriptAction) actionsStr,
                 checkEq "rejected prompt wait performs exactly one read"
                   afterWait.log.length 1 toString ]
             pure (preAssertions ++ postAssertions)
@@ -4982,7 +5006,7 @@ private def runSS53 : IO Nat := do
             [ checkEq "bounded EOF awaitEvent raises awaitEndOfStream"
                 err (.awaitEndOfStream) (fun e => reprStr e),
               checkEq "bounded EOF awaitEvent reads exactly one scripted line"
-                afterEof.log ([.readLine none] : List ScriptAction) actionsStr,
+                afterEof.log ([.readChunk none] : List ScriptAction) actionsStr,
               checkEq "bounded EOF awaitEvent performs exactly one read"
                 afterEof.log.length 1 toString ]
     match Session.submit SessionDriverState.new .abort with
@@ -5001,7 +5025,7 @@ private def runSS53 : IO Nat := do
                   abortFrame (.abort (some requestedId))
                   (fun f => encodeFrame f),
                 checkEq "hook action log before affirmative control is the bounded EOF read"
-                  beforeControl.log ([.readLine none] : List ScriptAction) actionsStr ]
+                  beforeControl.log ([.readChunk none] : List ScriptAction) actionsStr ]
             match ← awaitEventM predicate firstStep.state with
             | .error err =>
                 pure (eofAssertions ++ frameAssertions ++
@@ -5042,9 +5066,9 @@ private def runSS53 : IO Nat := do
                               (stateBrief torn),
                             checkEq "teardown action log closes stdin, reads EOF, terminates"
                               afterTeardown.log
-                              ([ .readLine none,
+                              ([ .readChunk none,
                                  .closeStdin,
-                                 .readLine (some budget),
+                                 .readChunk (some budget),
                                  .terminate ]
                                 : List ScriptAction)
                               actionsStr,

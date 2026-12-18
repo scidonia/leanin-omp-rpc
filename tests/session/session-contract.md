@@ -115,10 +115,14 @@ base are run records, not recorded here.
   `run ops args (completion : LeanIn.Async.CompletionOf SessionError R)`, delivering its
   result or typed raise into `IO.Ref` cells with no executor, and the final state is
   read back from the `IO.Ref`. The mock records spawn, every write with its exact bytes,
-  and every read with its armed budget (always `none` in SS11–SS16); closeStdin and
-  terminate are scripted and recorded once the teardown scenarios landed. No real
-  child, network, model, or clock; the hook entries are served synchronously by the
-  scripted mock.
+  and every `readChunk` with its armed budget through the `readChunk` action entry
+  (always `none` in SS11–SS16); each scripted read entry delivers a raw byte chunk
+  whose bytes are the newline-terminated line (`lineRead` appends the delimiter), so
+  line framing, cap refusal, CRLF handling, suffix retention and the lenient EOF
+  remainder live in `SessionDriverState.framing` rather than in the hook (the P36
+  amendment below). closeStdin and terminate are scripted and recorded once the
+  teardown scenarios landed. No real child, network, model, or clock; the hook entries
+  are served synchronously by the scripted mock.
 - **Relational assertions (extends the pure-core forms):** the action log asserts exact
   order
   and exact write bytes — `String.toUTF8 (encodeFrame <expected frame> ++ "\n")` — so
@@ -369,6 +373,12 @@ base are run records, not recorded here.
   `HookInterface` entries and drives the generated `run` synchronously with a
   `CompletionOf SessionError` completion into cells (no executor). Exhausted script
   remains a loud setup failure.
+- **Byte-stream read revision (P36):** the machine-form boundary is unchanged, while
+  scripted read entries now deliver `SessionRead.chunk` payloads through
+  `HookInterface.readChunk` and the recorded action is `readChunk`; the scripts feed
+  newline-terminated raw line chunks and the driver owns line framing, the 1 MiB cap,
+  suffix retention, CRLF/bare-CR stripping and EOF-remainder delivery (see the P36
+  amendment below).
 - **`hookFailed` fence:** `SessionError.hookFailed` is unpinned — the scripted hooks
   never invoke the outer failure continuation, so no scenario observes it; it exists for
   `IntoRaise` totality and honest labelling of raw machine-level hook failures.
@@ -647,9 +657,9 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   (the negotiate reply correlated and was consumed), `nextId == 2` (the first caller id
   is minted after the handshake), `submissions` is empty, `stretchOpen` is false,
   `events` is exactly `[.completed "1" "negotiate_protocol" <decoded frame>]`,
-  `parseErrors` is empty; the action log is exactly spawn; readLine none; write
+  `parseErrors` is empty; the action log is exactly spawn; readChunk none; write
   `String.toUTF8 (encodeFrame (.negotiate_protocol (some "1") { protocolVersion := 2 })
-  ++ "\n")`; readLine none.
+  ++ "\n")`; readChunk none.
 - **Why:** the handshake walks once, writes the engine's reply immediately, correlates
   its own command, opens no stretch, and registers no caller submission; the exhausted
   script fails loudly if the loop walked a second time.
@@ -749,7 +759,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   failure is exactly `.error (.readFailed "read broke")`; the unarmed timeout is
   exactly `.error (.readFailed <unarmed-read detail>)`; pump EOF is
   `.ok (.eof, <state unchanged>)`; the duplicate ready through the pump is exactly
-  `.error (.engineFailed .duplicateReady)` with log `[readLine none]` and no write; the
+  `.error (.engineFailed .duplicateReady)` with log `[readChunk none]` and no write; the
   send write failure is exactly `.error (.writeFailed "pipe closed")` with log
   `[write get_state bytes]`; the pump reply-write failure is exactly
   `.error (.writeFailed "reply write failed")` after the negotiate write.
@@ -790,7 +800,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   response so its completion lands exactly once (`completedCount "3" == 1`) after the
   settle — the ruling's "teardown at settle cannot interrupt queued work"; the drain
   parse error is accumulated; the action log is exactly: (handshake and caller writes as
-  scripted) closeStdin; readLine (some 5000) ×3; terminate — `closeStdinCount == 1`,
+  scripted) closeStdin; readChunk (some 5000) ×3; terminate — `closeStdinCount == 1`,
   `terminateCount == 1`; after it, `Session.submit` and `Session.send` both refuse
   exactly `.error .submissionAfterTeardown` and a second teardown refuses exactly
   `.error .teardownAfterTeardown` — each with the action log unchanged by the refusal.
@@ -805,7 +815,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
   with budget 5000 over a drain script whose first armed read returns `timedOut`.
 - **When:** `Session.teardown 5000 <settled state>` over the scripted hooks.
 - **Then:** the result is exactly `.error .shutdownDeadlineExpired`; the action log is
-  exactly: (handshake and caller writes) closeStdin; readLine (some 5000); terminate —
+  exactly: (handshake and caller writes) closeStdin; readChunk (some 5000); terminate —
   `terminateCount == 1` and no read after the timed-out one; the caller-held state is
   unchanged: settled, stretch closed, `tornDown` false (the failed attempt is retryable
   from the caller's state).
@@ -847,7 +857,7 @@ the defect-state base is the final teardown-succeeds assertion.
   produces exactly `[.promptNotAccepted "2" (some "rejected") (some "context_full")]`
   (no generic `failed` event) and closes the stretch — `stretchOpen == false`,
   `stretchOpeners == []`, `engine.settled == false`; the second teardown succeeds:
-  `.ok` with `tornDown == true`, action log exactly closeStdin; readLine (some 5000);
+  `.ok` with `tornDown == true`, action log exactly closeStdin; readChunk (some 5000);
   terminate, `closeStdinCount == 1`, `terminateCount == 1`; post-teardown `submit`
   refuses exactly `.error .submissionAfterTeardown`.
 - **Why:** the rejected prompt's stretch can never settle, so it closes on the failure
@@ -1684,10 +1694,10 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `completedCount "3" == 1` —
   `engine.pendingCommands` is exactly `[("2", "steer")]`, `engine.pendingPrompts` is empty,
   `stretchOpen` is false, `engine.nextId` is 5, `parseErrors` is empty; the attach-stage action log
-  is exactly spawn; readLine none; write `String.toUTF8 (encodeFrame (.negotiate_protocol (some
+  is exactly spawn; readChunk none; write `String.toUTF8 (encodeFrame (.negotiate_protocol (some
   "3") { protocolVersion := 2 }) ++ "\n")`; write `String.toUTF8 (encodeFrame (.open_session (some
   "4") { sessionDir := none, sessionId := some "sess-1", provider := none, modelId := none })
-  ++ "\n")`; readLine none; readLine none — two writes total, the steer frame among none of them;
+  ++ "\n")`; readChunk none; readChunk none — two writes total, the steer frame among none of them;
   the pump result is exactly `.line [.completed "2" "steer" <decoded steer frame>] []` and the
   accumulated queue counts `completedCount "3"`, `completedCount "4"`, and `completedCount "2"`
   all exactly 1, with the steer registry entry now `finished`.
@@ -1750,9 +1760,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **When:** `Session.attach` over the scripted hooks with session id `"sess-1"`.
 - **Then:** `.error (.attachSessionUnknown "sess-1")` — the constructor exact and its payload the
   requested session id, never the child's reported id; no driver state returned; the full action
-  log is exactly spawn; readLine none; write negotiate id "1" bytes; readLine none; write steer id
-  "2" bytes; spawn; readLine none; write negotiate id "3" bytes; write bind id "4" bytes; readLine
-  none; readLine none — the log ends at the read that carried the refusal, with no closeStdin, no
+  log is exactly spawn; readChunk none; write negotiate id "1" bytes; readChunk none; write steer id
+  "2" bytes; spawn; readChunk none; write negotiate id "3" bytes; write bind id "4" bytes; readChunk
+  none; readChunk none — the log ends at the read that carried the refusal, with no closeStdin, no
   terminate, and no further hook.
 - **Why:** a child that has never seen the session id cannot be bound silently: the bind
   verification compares the decoded `openSession` payload's session id against the requested id
@@ -1863,7 +1873,8 @@ absence asserted here is a detected absence, not a detector that matches nothing
   public snapshot equals the original entry list `[(messageId, assembled)]` with
   `assemble?`-equal messages, messageId and assembled message each bound) AND the full-state BEq
   round-trip (`restore (snapshot st) == .ok { st with events := [], parseErrors := [] }`, every
-  serialized field carried at once, contiguous `contentIndex` construction); ephemeral emptiness
+  serialized field carried at once including a nonempty framing buffer with its chunk
+  boundaries and scan cursor, contiguous `contentIndex` construction); ephemeral emptiness
   is asserted against a non-empty source queue; a malformed snapshot (missing field; embedded
   frame decoding to a non-assistant payload) refuses with an error naming the `"session snapshot"`
   context; and the documented non-contiguous caveat is pinned as observable behavior — a
@@ -1872,6 +1883,8 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **Snapshot fence (restated):** a snapshot is valid only between complete intakes — the chunk
   assembler must be idle, because the snapshot records only its public reassembly cap
   (`ChunkAssembler.pending` is private); restore resets the assembler idle at the recorded cap.
+  `SessionDriverState.framing` is serialized in the `framing` field as hex-encoded raw chunks
+  (newest-first) plus `scanned` and restores with identical chunk boundaries and cursor.
   `events` and `parseErrors` are ephemeral and restore empty.
 - **Repository paths:** subject `OmpRpc/Message.lean` (the granted pair) and `OmpRpc/Session.lean`
   (the snapshot/restore section); check source, record, fixtures, runner, and package files as the
@@ -1893,7 +1906,8 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `Session.step` of an inline `message_start` seeding the assembly for `"msg-1"` and an inline
   `message_update` (`textStart` contentIndex 0, `textDelta` 0) advancing it — the state's queued
   events are non-empty. A second construction varies only the assembly's `contentIndex` to 1 for
-  the caveat assertion.
+  the caveat assertion. A third construction carries buffered framing chunks
+  (`["tail", "head\n"]` newest first, `buffered := 9`, `scanned := 4`).
 - **When:** `Session.snapshot` of both states; `Session.restore` of each JSON object, of a
   field-removed tamper, and of a tampered `messageAssemblies` entry whose embedded frame decodes
   to a non-assistant payload.
@@ -1902,8 +1916,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `restored == { original with events := [], parseErrors := [] }` by BEq for the contiguous
   construction; the restored event queue and parse errors are empty while the original's are not;
   both tampered snapshots restore to `.error` with messages carrying the `"session snapshot"`
-  context; the contentIndex-1 construction restores `assemble?`-equal per entry but is not BEq
-  equal to its projected original.
+  context; the framed construction's restored `framing` equals the original chunks and scan
+  cursor and restores BEq-equal to its projected original; the contentIndex-1 construction
+  restores `assemble?`-equal per entry but is not BEq equal to its projected original.
 - **Why:** the rehydratable fields of a mid-flight driver state — pending tables, registry,
   stretch bookkeeping, teardown flag, engine limits and flags, the in-flight message assemblies —
   survive a serialize/restore round-trip faithfully enough to BEq, the ephemeral queues reset, a
@@ -2046,7 +2061,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
   raised `SessionError` are compared as typed constructors with their embedded correlation
   ids bound to the requested correlation id (also bound to the submitted prompt frame's id),
   never by rendered tokens alone; the hook-action log binds the second call's exactly-one
-  scripted read (`[.readLine none]`) and the third call's zero additional reads (log
+  scripted chunk read (`[.readChunk none]`) and the third call's zero additional reads (log
   unchanged), and no private helper or implementation field is pinned.
 - **Repository paths:** subject `OmpRpc/Session.lean` (the await-completion combinators);
   check source, record, fixtures, runner, and package files as the first record section
@@ -2199,7 +2214,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
   first read.
 - **When:** call `Session.awaitPromptSettlement "1"`.
 - **Then:** exactly `.error .promptRejected "1" (some "rejected") (some "context_full")`
-  is raised after exactly one scripted read (`[.readLine none]`); the wait does not return
+  is raised after exactly one scripted read (`[.readChunk none]`); the wait does not return
   a settlement and does not keep waiting; the requested ID is the active opener and equals
   the fixture response ID.
 - **Why:** a prompt rejected while its settlement is awaited terminates the wait typed
@@ -2223,13 +2238,44 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **When:** call `Session.awaitEvent` with the same predicate first on the fresh state
   against the bounded scripted `.eof`, then on the torn-down state.
 - **Then:** the bounded EOF call raises exactly `.error .awaitEndOfStream` after exactly
-  one scripted unarmed read (`[.readLine none]`); the post-teardown call raises exactly
+  one scripted unarmed read (`[.readChunk none]`); the post-teardown call raises exactly
   `.error .awaitAfterTeardown`, not a stale-completion or end-of-stream error, and performs
   no hook action after teardown: the hook-action log is unchanged from the teardown log
-  (`[.readLine none, .closeStdin, .readLine (some budget), .terminate]`), and the stale
+  (`[.readChunk none, .closeStdin, .readChunk (some budget), .terminate]`), and the stale
   ID1 event remains queued in the torn-down state.
 - **Why:** a never-matching wait refuses typed at end of stream without re-reading and on
   a torn-down state refuses typed immediately without reading another hook, and the same
   predicate that matched a queued event before teardown proves the refusal is the teardown
   guard rather than a broken predicate.
+
+## Decision record amendment — byte-stream intake machine (P36)
+
+- **Mechanism:** `HookInterface.readChunk` yields raw nonempty child-stdout byte chunks
+  through `SessionRead.chunk` (or `.eof` / armed `.timedOut`), with no line cap, suffix
+  retention, newline stripping or EOF-remainder handling in the hook. `SessionRead.line`,
+  `HookInterface.readLine` and `HookOp.readLine` are deleted; `HookOp.readChunk` routes
+  through `Machine.awaitOp ops.push`.
+- **Driver ownership:** `SessionDriverState.framing` (public plain data: newest-first raw
+  chunk rope, buffered byte count, scan cursor) owns line framing under the mandatory
+  `defaultMaxFrameBytes` cap including the delimiter, suffix retention across chunks and
+  intakes, `\n` removal with at most one immediately preceding `\r` stripped (bare `\r`
+  and the extra `\r` of `\r\r\n` preserved), and the lenient byte-for-byte EOF remainder
+  delivered once before a later `.eof`. A capped line without a newline refuses as typed
+  `SessionError.readFailed` carrying `exceeded the read cap` and the cap value `1048576`
+  with accepted chunks retained and no partial line delivered. One shared
+  framing+decode+step+write intake routine serves handshake, pump, await loops, drain
+  and attach; buffered complete lines are consumed before another hook read, each pump
+  returns one framed outcome, and an EOF pump leaves the state unchanged. `SessionPump`,
+  the public machine signatures, typed `SessionError` constructors and parse-error
+  recovery are unchanged.
+- **Scripted substrate and snapshots:** each scripted read entry in `SessionCheck` now
+  delivers a newline-terminated raw chunk (`lineRead`) through `readChunk` and the
+  recorded action is `readChunk none` / `readChunk (some budget)`; scenario ids and
+  event/typed-error/write/state assertions are preserved. `Session.snapshot`/`restore`
+  serialize `SessionDriverState.framing` as the `framing` object (hex chunks and scan
+  cursor) and restore it exactly; the SS47 framed round-trip asserts chunk boundaries,
+  cursor and full-state BEq equality, while `events`/`parseErrors` stay ephemeral and
+  the chunk assembler stays idle-at-recorded-cap between complete intakes.
+- **Historical quotes:** earlier Reachability and Base-observation quotes above remain
+  byte-unchanged; this amendment records the current mechanism they predate.
 
