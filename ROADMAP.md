@@ -657,6 +657,38 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#proposal",
+      "reason": "P36 read hook yields byte chunks; Stream.lean's makeStreamHooks is the second HookInterface constructor and must migrate to compile",
+      "changes": [
+        {
+          "item": "P36",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+            "tests/transport",
+            "tests/session",
+            "tests/chunk",
+            "tests/engine",
+            "tests/message"
+          ],
+          "to": [
+            "OmpRpc",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean",
+            "tests/transport",
+            "tests/session",
+            "tests/chunk",
+            "tests/engine",
+            "tests/message"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1497,8 +1529,9 @@ no further than the values it builds arguments from.
         "P34"
       ],
       "ownedPaths": [
-        "OmpRpc/",
+        "OmpRpc",
         "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean",
         "tests/transport",
         "tests/session",
         "tests/chunk",
