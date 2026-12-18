@@ -7,6 +7,7 @@ lake build fake_child
 lake build fake_wrapper
 lake build transport_trace
 lake build transport_race_trace
+lake build hook_trace
 (cd ../../.lake/packages/leanin && lake build tracePair)
 fake_child="$PWD/.lake/build/bin/fake_child"
 fake_wrapper="$PWD/.lake/build/bin/fake_wrapper"
@@ -89,6 +90,10 @@ base="18772ee9a189f7ac2947d955759571a2beda7852"
 run_pair_check "openChild race base record" records/openchild-race-base-cps.trace \
 	"trace-pair|verdict=match|scenario=p32-openchild-race-base-cps|base=$base" \
 	.lake/build/bin/transport_race_trace .lake/build/bin/fake_child
+base="421e4c7ef6e3c239a9bd5c4096ba37aef3767394"
+run_pair_check "hooks pre-flip CPS record" records/hooks-preflip-cps.trace \
+	"trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=$base" \
+	.lake/build/bin/hook_trace .lake/build/bin/fake_child
 
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the

@@ -35,3 +35,6 @@ lean_exe transport_trace where
 
 lean_exe transport_race_trace where
   root := `RaceTraceDriver
+
+lean_exe hook_trace where
+  root := `HookTraceDriver
