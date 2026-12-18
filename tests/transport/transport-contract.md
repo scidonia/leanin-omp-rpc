@@ -16,16 +16,28 @@ with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stre
 (`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
 SX1 drives the returned entries directly, and SX2–SX4 drive the session machines over
 the stream hooks with the hand-written fixture transcripts (and an inline oversize
-transcript). TX3 is retired with the hand-rolled JSONL
+transcript). SR1–SR2 pin the byte-split-boundary outcome: `tests/transport/SplitTraceDriver.lean`
+(`lean_exe split_trace`) drives `fixtures/canonical_stream.jsonl` and an inline oversize
+transcript through `makeStreamHooks` and the public `Session` machines, producing the
+canonical trace paired byte-exact against the immutable baseline record
+`records/p36-line-behaviour.trace`, and
+`tests/transport/SplitReplayDriver.lean` (`lean_exe split_replay`) replays the canonical
+stream under deterministic raw-chunk split schedules against that record and drives
+`runSession` over `fake_child --split` with `fixtures/split_pipe_stream.jsonl`. TX3 is
+retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, the
-seven-scenario `transport_race_trace` driver, the ten-scenario `hook_trace` driver, and
+seven-scenario `transport_race_trace` driver, the ten-scenario `hook_trace` driver, the
+two-scenario `split_trace` baseline driver, the `split_replay` split-boundary driver
+(built and run through `split_replay_check.sh`), and
 leanin's `tracePair` harness, runs the affirmative-controlled CPS-finalizer census, the
 affirmative-controlled deleted-shim census and `HookInterface` structural check, and the
-committed-record `tracePair` pairings (see "runSession compiled-finalizer record",
-"openChild delivery-versus-bracket race record", and "Machine-typed hook interface and
-hook trace record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+committed-record `tracePair` pairings including the byte-stream baseline record (see
+"runSession compiled-finalizer record",
+"openChild delivery-versus-bracket race record", "Machine-typed hook interface and
+hook trace record", and "Decision record amendment — byte-split-boundary replay (P36,
+SR1/SR2)" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
 `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
@@ -1588,10 +1600,10 @@ revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394`.
   The baseline record `tests/transport/records/p36-line-behaviour.trace`, captured from
   the line-shaped read path, remains byte-immutable and pairs `match` through `split_trace`
   over the converted pipeline.
-- **Out-of-path prose:** `packages/transport-leanin/OmpRpcTransport/LeanIn.lean`
-  module prose still names `readLine`/`BufReader.readLine` line scan and cap and is
-  left unchanged; owned child/stream/session module
-  contracts state the new raw-chunk and driver-framing ownership.
+- **Module prose:** `packages/transport-leanin/OmpRpcTransport/LeanIn.lean` describes raw
+  chunk reads and `OmpRpc.Session`-owned line framing, the per-line byte cap, CR-LF
+  handling, suffix retention and the end-of-stream remainder; the owned child, stream, and
+  session module contracts state the same raw-chunk and driver-framing ownership.
 
 ## Decision record amendment — byte-split-boundary replay (P36, SR1/SR2)
 

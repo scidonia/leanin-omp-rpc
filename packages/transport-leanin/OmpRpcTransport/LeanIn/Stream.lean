@@ -83,7 +83,7 @@ inductive StreamEvent where
 structure StreamState where
   /-- Unconsumed transcript bytes retained across reads. -/
   pending : ByteArray := ByteArray.empty
-  /-- Whether end of stream was reached and its remainder handled. -/
+  /-- Whether end of stream was reached. -/
   eofReached : Bool := false
   /-- Whether the frame source has been spawned. -/
   spawned : Bool := false
@@ -125,8 +125,8 @@ private def readStreamChunk (state : IO.Ref StreamState) (st : StreamState) :
     pure (.ok (.chunk chunk))
 
 /-- Build a `HookInterface` over a scripted bidirectional stream initialized with the raw
-transcript bytes. The read side consumes the `\n`-delimited transcript, the write side
-records accepted writes, and close/terminate calls are recorded as lifecycle events. -/
+transcript bytes. The read side serves the raw transcript bytes in bounded chunks, the write
+side records accepted writes, and close/terminate calls are recorded as lifecycle events. -/
 def makeStreamHooks (transcript : ByteArray) : IO StreamHooks := do
   let state ← IO.mkRef ({ pending := transcript } : StreamState)
   let hooks : HookInterface :=

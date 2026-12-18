@@ -102,7 +102,7 @@ including its trailing newline, to the stream verbatim.
 An unarmed `readChunk none` reads one raw stdout chunk, mapping stream end to `.eof` (recorded
 with `eofReached` so later reads report `.eof` without another underlying read) and a read error
 to the detail string `stdout read failed: …`; an empty chunk is treated as stream end (the
-buffered-reader zero-chunk stop rule). An armed `readChunk (some budget)` wraps the **whole**
+zero-chunk stop rule). An armed `readChunk (some budget)` wraps the **whole**
 single chunk wait — one `readChunkOnce` `ConnectedStream.read` call — in one
 `LeanIn.Runtime.timeoutRaw` race on the live clock with that budget, so the deadline covers
 the entire chunk wait rather than restarting per carrier refill. The race outcomes map as
@@ -166,8 +166,8 @@ private abbrev BracketOutcome :=
   Except IO.Error (Except LeanIn.Net.Process.SpawnError Unit)
 
 /-- The mutable state shared by one session's hooks: the child handle, the scoped-spawn
-bracket task and its finish semaphore, the buffered stdout reader, and whether stdout reached
-EOF. -/
+bracket task and its finish semaphore, the captured stdout connection, and whether stdout
+reached EOF. -/
 private structure ChildState where
   /-- The spawned child, once the spawn hook succeeded. -/
   process : Option LeanIn.Net.Process.Process := none
