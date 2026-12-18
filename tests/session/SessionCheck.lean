@@ -4371,9 +4371,9 @@ private def runSS47 : IO Nat := do
       let framedState : SessionDriverState :=
         { st with
           framing :=
-            { chunks := [String.toUTF8 "tail", String.toUTF8 "head\n"]
-              buffered := 9
-              scanned := 4 } }
+            { ready := [String.toUTF8 "head", String.toUTF8 "line"]
+              chunks := [String.toUTF8 "tail", String.toUTF8 "par"]
+              buffered := 7 } }
       let framedProjected : SessionDriverState :=
         { framedState with events := [], parseErrors := [] }
       let framingAssertions : List Assertion :=
@@ -4382,9 +4382,9 @@ private def runSS47 : IO Nat := do
             [ checkBool "framing snapshot restores to ok" false
                 s!"error={reprStr err}" ]
         | .ok restoredFramed =>
-            [ checkBool "framing snapshot preserves buffered chunks and scan cursor"
+            [ checkBool "framing snapshot preserves ready lines and partial chunks"
                 (restoredFramed.framing == framedState.framing)
-                s!"restored={reprStr restoredFramed.framing.buffered}/{restoredFramed.framing.chunks.length}/{restoredFramed.framing.scanned} expected={framedState.framing.buffered}/{framedState.framing.chunks.length}/{framedState.framing.scanned}",
+                s!"restored={reprStr restoredFramed.framing.buffered}/{restoredFramed.framing.ready.length}/{restoredFramed.framing.chunks.length} expected={framedState.framing.buffered}/{framedState.framing.ready.length}/{framedState.framing.chunks.length}",
               checkEq "framing snapshot full-state BEq round-trip" restoredFramed
                 framedProjected stateBrief ]
       let missingNextId : Lean.Json :=

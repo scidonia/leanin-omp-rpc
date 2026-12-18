@@ -711,8 +711,9 @@ private def runTX13 (fakeChild : String) : IO Nat := do
                   | _ => false))
                 (eventsStr finalState.events),
               checkBool "tail EOF remainder clears the driver framing buffer"
-                (finalState.framing.buffered == 0 && finalState.framing.chunks.isEmpty)
-                s!"buffered={finalState.framing.buffered} chunks={finalState.framing.chunks.length}",
+                (finalState.framing.buffered == 0 && finalState.framing.chunks.isEmpty &&
+                  finalState.framing.ready.isEmpty)
+                s!"buffered={finalState.framing.buffered} chunks={finalState.framing.chunks.length} ready={finalState.framing.ready.length}",
               checkEq "tail session accumulates no parse errors" finalState.parseErrors
                 ([] : List WireError) (fun errs => reprStr errs),
               checkBool "tail session tears down cleanly"

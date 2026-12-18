@@ -1873,8 +1873,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
   public snapshot equals the original entry list `[(messageId, assembled)]` with
   `assemble?`-equal messages, messageId and assembled message each bound) AND the full-state BEq
   round-trip (`restore (snapshot st) == .ok { st with events := [], parseErrors := [] }`, every
-  serialized field carried at once including a nonempty framing buffer with its chunk
-  boundaries and scan cursor, contiguous `contentIndex` construction); ephemeral emptiness
+  serialized field carried at once including a nonempty framing state with its queued
+  lines, partial-line chunk boundaries and buffered count, contiguous `contentIndex`
+  construction); ephemeral emptiness
   is asserted against a non-empty source queue; a malformed snapshot (missing field; embedded
   frame decoding to a non-assistant payload) refuses with an error naming the `"session snapshot"`
   context; and the documented non-contiguous caveat is pinned as observable behavior — a
@@ -1883,8 +1884,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **Snapshot fence (restated):** a snapshot is valid only between complete intakes — the chunk
   assembler must be idle, because the snapshot records only its public reassembly cap
   (`ChunkAssembler.pending` is private); restore resets the assembler idle at the recorded cap.
-  `SessionDriverState.framing` is serialized in the `framing` field as hex-encoded raw chunks
-  (newest-first) plus `scanned` and restores with identical chunk boundaries and cursor.
+  `SessionDriverState.framing` is serialized in the `framing` field as hex-encoded ready
+  lines (stream order), hex-encoded partial-line chunks (newest-first) and the buffered
+  byte count, and restores with identical line queue, chunk boundaries and count.
   `events` and `parseErrors` are ephemeral and restore empty.
 - **Repository paths:** subject `OmpRpc/Message.lean` (the granted pair) and `OmpRpc/Session.lean`
   (the snapshot/restore section); check source, record, fixtures, runner, and package files as the
@@ -1906,8 +1908,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `Session.step` of an inline `message_start` seeding the assembly for `"msg-1"` and an inline
   `message_update` (`textStart` contentIndex 0, `textDelta` 0) advancing it — the state's queued
   events are non-empty. A second construction varies only the assembly's `contentIndex` to 1 for
-  the caveat assertion. A third construction carries buffered framing chunks
-  (`["tail", "head\n"]` newest first, `buffered := 9`, `scanned := 4`).
+  the caveat assertion. A third construction carries framing state with queued ready lines
+  `["head", "line"]` and partial-line chunks `["tail", "par"]` newest first
+  (`buffered := 7`).
 - **When:** `Session.snapshot` of both states; `Session.restore` of each JSON object, of a
   field-removed tamper, and of a tampered `messageAssemblies` entry whose embedded frame decodes
   to a non-assistant payload.
@@ -1916,8 +1919,9 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `restored == { original with events := [], parseErrors := [] }` by BEq for the contiguous
   construction; the restored event queue and parse errors are empty while the original's are not;
   both tampered snapshots restore to `.error` with messages carrying the `"session snapshot"`
-  context; the framed construction's restored `framing` equals the original chunks and scan
-  cursor and restores BEq-equal to its projected original; the contentIndex-1 construction
+  context; the framed construction's restored `framing` equals the original ready lines,
+  partial-line chunks and buffered count and restores BEq-equal to its projected original;
+  the contentIndex-1 construction
   restores `assemble?`-equal per entry but is not BEq equal to its projected original.
 - **Why:** the rehydratable fields of a mid-flight driver state — pending tables, registry,
   stretch bookkeeping, teardown flag, engine limits and flags, the in-flight message assemblies —
@@ -2255,16 +2259,20 @@ absence asserted here is a detected absence, not a detector that matches nothing
   retention, newline stripping or EOF-remainder handling in the hook. `SessionRead.line`,
   `HookInterface.readLine` and `HookOp.readLine` are deleted; `HookOp.readChunk` routes
   through `Machine.awaitOp ops.push`.
-- **Driver ownership:** `SessionDriverState.framing` (public plain data: newest-first raw
-  chunk rope, buffered byte count, scan cursor) owns line framing under the mandatory
+- **Driver ownership:** `SessionDriverState.framing` (public plain data: complete framed
+  lines queued in stream order, the current incomplete line's raw chunks newest-first,
+  and their buffered byte count) owns line framing under the mandatory
   `defaultMaxFrameBytes` cap including the delimiter, suffix retention across chunks and
   intakes, `\n` removal with at most one immediately preceding `\r` stripped (bare `\r`
   and the extra `\r` of `\r\r\n` preserved), and the lenient byte-for-byte EOF remainder
-  delivered once before a later `.eof`. A capped line without a newline refuses as typed
+  delivered once before a later `.eof`. Each arriving raw chunk is scanned once and split
+  into queued complete lines plus a trailing partial line, so framing is amortized linear
+  for both byte-by-byte long lines and multi-line single chunks with no remaining-suffix
+  copy or rescan per line. A capped line without a newline refuses as typed
   `SessionError.readFailed` carrying `exceeded the read cap` and the cap value `1048576`
   with accepted chunks retained and no partial line delivered. One shared
   framing+decode+step+write intake routine serves handshake, pump, await loops, drain
-  and attach; buffered complete lines are consumed before another hook read, each pump
+  and attach; queued complete lines are consumed before another hook read, each pump
   returns one framed outcome, and an EOF pump leaves the state unchanged. `SessionPump`,
   the public machine signatures, typed `SessionError` constructors and parse-error
   recovery are unchanged.
@@ -2272,10 +2280,11 @@ absence asserted here is a detected absence, not a detector that matches nothing
   delivers a newline-terminated raw chunk (`lineRead`) through `readChunk` and the
   recorded action is `readChunk none` / `readChunk (some budget)`; scenario ids and
   event/typed-error/write/state assertions are preserved. `Session.snapshot`/`restore`
-  serialize `SessionDriverState.framing` as the `framing` object (hex chunks and scan
-  cursor) and restore it exactly; the SS47 framed round-trip asserts chunk boundaries,
-  cursor and full-state BEq equality, while `events`/`parseErrors` stay ephemeral and
-  the chunk assembler stays idle-at-recorded-cap between complete intakes.
+  serialize `SessionDriverState.framing` as the `framing` object (hex ready lines, hex
+  partial-line chunks and the buffered byte count) and restore it exactly; the SS47
+  framed round-trip asserts the queued lines, partial-line chunk boundaries, buffered
+  count and full-state BEq equality, while `events`/`parseErrors` stay ephemeral and the
+  chunk assembler stays idle-at-recorded-cap between complete intakes.
 - **Historical quotes:** earlier Reachability and Base-observation quotes above remain
   byte-unchanged; this amendment records the current mechanism they predate.
 

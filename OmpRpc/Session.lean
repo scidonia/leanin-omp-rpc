@@ -85,12 +85,14 @@ Over the injected `HookInterface` entries the machine driver spawns a frame sour
 and walks the ready/negotiate handshake once (`Session.handshake`), writes bytes for
 caller commands non-blockingly (`Session.send`), and admits one incoming framed line per
 caller-driven `Session.pump` call. The hook yields raw child-stdout byte chunks; line
-framing under the mandatory byte cap (`defaultMaxFrameBytes`), suffix retention, newline
-handling, and the lenient EOF remainder live in `SessionDriverState.framing` and one
-shared framing-and-intake routine serves handshake, pump, waits, drain and attach. Each
-framed line is decoded under the state's advertised frame limit and stepped through
-`Session.step`; engine replies are written immediately as one encoded JSONL line
-including its trailing newline, recoverable decode failures accumulate in
+framing under the mandatory byte cap (`defaultMaxFrameBytes`), newline handling, and the
+lenient EOF remainder live in `SessionDriverState.framing`: each incoming chunk is
+scanned once on arrival into a queue of complete lines plus the current incomplete
+line's raw chunks, so both byte-by-byte long lines and multi-line chunks frame in
+amortized linear time. One shared framing-and-intake routine serves handshake, pump,
+waits, drain and attach. Each framed line is decoded under the state's advertised frame
+limit and stepped through `Session.step`; engine replies are written immediately as one
+encoded JSONL line including its trailing newline, recoverable decode failures accumulate in
 `SessionDriverState.parseErrors`, and engine refusals surface typed as a raised
 `SessionError`.
 
@@ -123,10 +125,10 @@ and `Session.restore` rebuilds the state from that JSON: the engine's frame limi
 correlation id, pending command and prompt tables, negotiated/capability/settled flags,
 the assembler's reassembly cap, the in-flight message assemblies, the driver-side
 submission registry, the settlement stretch and openers, the teardown flag, and the
-unconsumed framing buffer with its scan cursor. Each in-flight assistant message
-travels as the wire encoding of a `message_end` frame and is recovered through the
-public frame codec. A snapshot is valid only between complete intakes: a state whose
-chunk assembler holds a pending sequence cannot be captured faithfully
+framing state (queued complete lines and the current incomplete line's chunks). Each
+in-flight assistant message travels as the wire encoding of a `message_end` frame and
+is recovered through the public frame codec. A snapshot is valid only between complete
+intakes: a state whose chunk assembler holds a pending sequence cannot be captured faithfully
 (`ChunkAssembler.pending` is private), so restore resets the assembler to idle at the
 recorded reassembly cap. The queued observation events and typed parse errors are
 ephemeral and restore empty; the accumulator is rebuilt from the recorded message
@@ -495,25 +497,28 @@ inductive SessionRequest where
   | get_messages_page (params : GetMessagesPageParams)
   deriving BEq, Inhabited
 
-/-- Driver-owned line-framing state: unconsumed raw stream bytes held as a newest-first
-chunk rope, the total buffered byte count, and the number of leading bytes already
-scanned inside the cap without finding a newline. It is plain immutable data and is
-serialized by `Session.snapshot`/`Session.restore`. -/
+/-- Driver-owned line-framing state: complete framed lines queued for delivery and the
+current incomplete line's raw byte chunks. Each arriving raw chunk is scanned once and
+split into ready lines plus a trailing partial line, so both byte-by-byte long lines and
+multi-line chunks frame in amortized linear time with no remaining-suffix copy or rescan
+per line. It is plain immutable data and is serialized by `Session.snapshot`/
+`Session.restore`. -/
 structure SessionFraming where
-  /-- Unconsumed raw byte chunks, newest first; stream order is the reverse of this
-  list. Appending a chunk is one cons, so byte-by-byte splits stay linear. -/
+  /-- Complete framed lines ready for delivery in stream order; the head is next. -/
+  ready : List ByteArray := []
+  /-- Chunks of the current incomplete line, newest first; stream order is the reverse
+  of this list. The line's first `min buffered defaultMaxFrameBytes` bytes contain no
+  newline. -/
   chunks : List ByteArray := []
-  /-- Total unconsumed byte count across `chunks`. -/
+  /-- Total byte count of the current incomplete line across `chunks`. -/
   buffered : Nat := 0
-  /-- Leading bytes already scanned for a newline within the cap without finding one. -/
-  scanned : Nat := 0
   deriving BEq, Inhabited
 
 /-- The session driver's running state, a plain public data record. -/
 structure SessionDriverState where
   /-- The wrapped pure engine state. -/
   engine : EngineState := EngineState.new
-  /-- Unconsumed raw stream bytes awaiting line framing; empty by default. -/
+  /-- Queued complete lines and the current incomplete line's chunks; empty by default. -/
   framing : SessionFraming := {}
   /-- Driver-side completion registry: correlation id to the submitted command and its
   completion lifecycle. -/
@@ -1209,68 +1214,57 @@ private partial def findNewlineFrom (bytes : ByteArray) (i stop : Nat) : Option 
   else
     findNewlineFrom bytes (i + 1) stop
 
-/-- Find the first `\n` in stream-order `chunks` at an absolute byte index in
-`[startByte, limit)`. -/
-private partial def findNewlineInChunks (chunks : List ByteArray)
-    (base startByte limit : Nat) : Option Nat :=
-  if base >= limit then
-    none
+private def stripLineCR (rawLine : ByteArray) : ByteArray :=
+  if rawLine.size > 0 && rawLine.get! (rawLine.size - 1) == 0x0D then
+    rawLine.extract 0 (rawLine.size - 1)
   else
-    match chunks with
-    | [] => none
-    | chunk :: rest =>
-        let chunkEnd := base + chunk.size
-        if chunkEnd <= startByte then
-          findNewlineInChunks rest chunkEnd startByte limit
-        else
-          let localStart := if startByte <= base then 0 else startByte - base
-          let stop := min chunk.size (limit - base)
-          match findNewlineFrom chunk localStart stop with
-          | some index => some (base + index)
-          | none => findNewlineInChunks rest chunkEnd startByte limit
+    rawLine
 
-/-- Split stream-order chunks at the newline index: the bytes before the newline (the
-candidate line) and the chunks after it (the retained suffix). -/
-private partial def splitAtNewline (chunks : List ByteArray) (index : Nat)
-    (prefixRev : List ByteArray) : ByteArray × List ByteArray :=
-  match chunks with
-  | [] => (concatChunks prefixRev.reverse, [])
-  | chunk :: rest =>
-      if index < chunk.size then
-        let before := chunk.extract 0 index
-        let suffix := chunk.extract (index + 1) chunk.size
-        let lineChunks :=
-          prefixRev.reverse ++ (if before.isEmpty then [] else [before])
-        let suffixChunks := (if suffix.isEmpty then [] else [suffix]) ++ rest
-        (concatChunks lineChunks, suffixChunks)
-      else
-        splitAtNewline rest (index - chunk.size) (chunk :: prefixRev)
-
-private def framingFromSuffix (suffixChunks : List ByteArray) (suffixSize : Nat) :
+/-- Scan one arriving raw chunk left to right once and split it into complete framed
+lines (newest-first in `linesRev` while collecting) plus a trailing incomplete line's
+chunks. `pos` advances past each newline; each line's bytes are sliced once and the
+remaining suffix is never copied or rescanned per line. Scanning a line stops once its
+first `cap` bytes contain no newline, retaining the rest of the chunk for the cap
+refusal. -/
+private partial def frameChunkFrom (cap : Nat) (bytes : ByteArray) (pos : Nat)
+    (partialChunks : List ByteArray) (buffered : Nat) (linesRev : List ByteArray) :
     SessionFraming :=
-  { chunks := suffixChunks.reverse, buffered := suffixSize, scanned := 0 }
+  if pos >= bytes.size then
+    { ready := linesRev.reverse, chunks := partialChunks, buffered := buffered }
+  else
+    let room := cap - buffered
+    let localStop := min (bytes.size - pos) room
+    match findNewlineFrom bytes pos (pos + localStop) with
+    | some nl =>
+        let headPart := bytes.extract pos nl
+        let rawLine :=
+          if partialChunks.isEmpty then
+            headPart
+          else
+            let lineChunks :=
+              partialChunks.reverse ++ (if headPart.isEmpty then [] else [headPart])
+            concatChunks lineChunks
+        frameChunkFrom cap bytes (nl + 1) [] 0 (stripLineCR rawLine :: linesRev)
+    | none =>
+        let remaining := if pos == 0 then bytes else bytes.extract pos bytes.size
+        { ready := linesRev.reverse
+          chunks := remaining :: partialChunks
+          buffered := buffered + remaining.size }
 
-/-- Consume the framed line through the newline at absolute index `index`: strip the
-`\n` and at most one immediately preceding `\r`, and retain the suffix. -/
-private def consumeFramedLine (state : SessionDriverState) (index : Nat) :
-    ByteArray × SessionDriverState :=
-  let framing := state.framing
-  let chronological := framing.chunks.reverse
-  let (rawLine, suffixChunks) := splitAtNewline chronological index []
-  let line :=
-    if rawLine.size > 0 && rawLine.get! (rawLine.size - 1) == 0x0D then
-      rawLine.extract 0 (rawLine.size - 1)
-    else
-      rawLine
-  let nextFraming := framingFromSuffix suffixChunks (framing.buffered - (index + 1))
-  (line, { state with framing := nextFraming })
+/-- Split one incoming raw chunk into the framing state's queued complete lines and
+trailing incomplete line. Called only while `framing.ready` is empty, as `frameNext`
+drains queued lines before reading a hook chunk. -/
+private def frameChunk (cap : Nat) (framing : SessionFraming) (bytes : ByteArray) :
+    SessionFraming :=
+  frameChunkFrom cap bytes 0 framing.chunks framing.buffered []
 
-/-- Take the whole buffered remainder byte-for-byte as the final line at end of stream
-and clear the framing buffer. -/
+/-- Take the whole partial-line remainder byte-for-byte as the final line at end of
+stream and clear the partial-line buffer. -/
 private def takeRemainderLine (state : SessionDriverState) :
     ByteArray × SessionDriverState :=
   let bytes := concatChunks state.framing.chunks.reverse
-  (bytes, { state with framing := {} })
+  (bytes, { state with framing :=
+    { ready := state.framing.ready, chunks := [], buffered := 0 } })
 
 /-- One line-framing outcome: a framed line's bytes, end of stream, or an expired armed
 deadline. -/
@@ -1279,32 +1273,19 @@ private inductive FrameRead where
   | eof
   | timedOut
 
-/-- Frame the next line from the state's unconsumed raw-byte buffer, reading raw chunks
-through the hook only when no complete line is buffered. Buffered complete lines are
-always consumed before another hook read. -/
+/-- Frame the next line from the state's framing queue, reading raw chunks through the
+hook only when no complete line is queued. Queued complete lines are always consumed
+before another hook read; each new chunk is scanned once on arrival into queued lines
+plus a trailing incomplete line buffered for later chunks or EOF. -/
 private async def frameNext (ops : HookInterface) (budget : Option Nat)
     (state : SessionDriverState) : FrameRead × SessionDriverState raises SessionError := do
   let cap := defaultMaxFrameBytes
-  let framing := state.framing
-  let scanLimit := min framing.buffered cap
-  let pendingLine : Option Nat :=
-    if framing.scanned < scanLimit then
-      findNewlineInChunks framing.chunks.reverse 0 framing.scanned scanLimit
-    else
-      none
-  match pendingLine with
-  | some index =>
-      let consumed := consumeFramedLine state index
-      return (.line consumed.1, consumed.2)
-  | none =>
-      let framing :=
-        if framing.scanned < scanLimit then
-          { framing with scanned := scanLimit }
-        else
-          framing
-      let state := { state with framing := framing }
-      if framing.buffered >= cap then
-        throw (.readFailed (capFailureDetail framing.buffered))
+  match state.framing.ready with
+  | line :: rest =>
+      return (.line line, { state with framing := { state.framing with ready := rest } })
+  | [] =>
+      if state.framing.buffered >= cap then
+        throw (.readFailed (capFailureDetail state.framing.buffered))
       else
         let r : Except String SessionRead :=
           await (LeanIn.Async.Machine.awaitOp ops (HookOp.readChunk budget))
@@ -1325,36 +1306,9 @@ private async def frameNext (ops : HookInterface) (budget : Option Nat)
               let state := { state with framing := state.framing }
               recurse
             else
-              let oldSize := state.framing.buffered
-              let localStop := min bytes.size (cap - oldSize)
-              match findNewlineFrom bytes 0 localStop with
-              | some index =>
-                  let oldChunks := state.framing.chunks.reverse
-                  let headPart := bytes.extract 0 index
-                  let lineChunks :=
-                    oldChunks ++ (if headPart.isEmpty then [] else [headPart])
-                  let rawLine := concatChunks lineChunks
-                  let line :=
-                    if rawLine.size > 0 && rawLine.get! (rawLine.size - 1) == 0x0D then
-                      rawLine.extract 0 (rawLine.size - 1)
-                    else
-                      rawLine
-                  let suffix := bytes.extract (index + 1) bytes.size
-                  let nextFraming : SessionFraming :=
-                    { chunks := if suffix.isEmpty then [] else [suffix]
-                      buffered := suffix.size
-                      scanned := 0 }
-                  return (.line line, { state with framing := nextFraming })
-              | none =>
-                  let appended : SessionFraming :=
-                    { chunks := bytes :: state.framing.chunks
-                      buffered := oldSize + bytes.size
-                      scanned := oldSize + localStop }
-                  let state := { state with framing := appended }
-                  if appended.buffered >= cap then
-                    throw (.readFailed (capFailureDetail appended.buffered))
-                  else
-                    recurse
+              let framing := frameChunk cap state.framing bytes
+              let state := { state with framing := framing }
+              recurse
 
 /-- Write encoded frames one at a time, one complete JSONL line including its trailing
 newline per hook write, stopping at the first failure by raising
@@ -1817,8 +1771,9 @@ private def decodeHexChunk (ctx : String) (s : String) : Except String ByteArray
 
 private def encodeFraming (framing : SessionFraming) : Lean.Json :=
   Lean.Json.mkObj [
+    ("ready", jsonArray (fun bytes => jsonStr (encodeHex bytes)) framing.ready),
     ("chunks", jsonArray (fun bytes => jsonStr (encodeHex bytes)) framing.chunks),
-    ("scanned", jsonNat framing.scanned)
+    ("buffered", jsonNat framing.buffered)
   ]
 
 private def encodeSubmissionState : SubmissionState → String
@@ -1947,12 +1902,14 @@ private def decodeMessageAssembly (ctx : String) (maxFrameBytes : Nat)
 
 private def decodeFraming (ctx : String) (j : Lean.Json) : Except String SessionFraming := do
   let o ← decodeSnapshotObj ctx j
+  let readyStrings ← decodeSnapshotField ctx o "ready"
+    (decodeSnapshotList decodeSnapshotString)
+  let ready ← readyStrings.mapM (decodeHexChunk s!"{ctx}.ready")
   let chunkStrings ← decodeSnapshotField ctx o "chunks"
     (decodeSnapshotList decodeSnapshotString)
   let chunks ← chunkStrings.mapM (decodeHexChunk s!"{ctx}.chunks")
-  let scanned ← decodeSnapshotField ctx o "scanned" decodeSnapshotNat
-  let buffered := chunks.foldl (fun n chunk => n + chunk.size) 0
-  pure { chunks := chunks, buffered := buffered, scanned := scanned }
+  let buffered ← decodeSnapshotField ctx o "buffered" decodeSnapshotNat
+  pure { ready := ready, chunks := chunks, buffered := buffered }
 
 /-- Serialize the rehydratable fields of a driver state to a JSON object: the engine's
 `maxFrameBytes`, `nextId`, `pendingCommands`, `pendingPrompts`, `negotiated`,
@@ -1960,8 +1917,10 @@ private def decodeFraming (ctx : String) (j : Lean.Json) : Except String Session
 `maxReassembledBytes` cap; the in-flight message assemblies (`messageId` and a
 `message_end` wire encoding of each assembled `AssistantMessage`); `submissions`
 (command and status); `stretchOpen`, `stretchOpeners` and `tornDown`; and the framing
-buffer (`framing.chunks` as hex-encoded raw chunks in newest-first order plus
-`framing.scanned`), restored with identical chunk boundaries and scan cursor.
+state (`framing.ready` complete lines in stream order as hex-encoded bytes,
+`framing.chunks` as hex-encoded partial-line chunks in newest-first order, and
+`framing.buffered`), restored with identical queued lines, chunk boundaries and byte
+count.
 
 A snapshot is valid only between complete intakes: the chunk assembler must be idle
 (no pending chunk sequence), because `ChunkAssembler.pending` is private and the
@@ -1997,10 +1956,10 @@ def snapshot (state : SessionDriverState) : Lean.Json :=
 
 /-- Rebuild a driver state from the JSON object `Session.snapshot` produces. Every
 serialized field is restored in order (pending tables, submissions, message
-assemblies, stretch bookkeeping, teardown flag), each assistant message payload is
-recovered by decoding its embedded `message_end` frame under the snapshot's recorded
-`maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply` over
-`.done` events carrying the decoded messages so entry order is preserved.
+assemblies, framing state, stretch bookkeeping, teardown flag), each assistant message
+payload is recovered by decoding its embedded `message_end` frame under the snapshot's
+recorded `maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply`
+over `.done` events carrying the decoded messages so entry order is preserved.
 
 The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
 chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a

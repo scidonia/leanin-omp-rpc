@@ -330,9 +330,10 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Then:** `.error .shutdownDeadlineExpired` — the first armed drain read's deadline
   wins against a stream that provably produces no data (deterministic), and the run
   ends typed after the close.
-- **Why:** pins the `timedOut` → `shutdownDeadlineExpired` route and that ONE deadline
-  covers the whole armed assembly (a per-chunk deadline would restart and could
-  assemble forever; the silent stream makes the timeout the only possible outcome).
+- **Why:** pins the `timedOut` → `shutdownDeadlineExpired` route and that each armed
+  chunk read wraps its single chunk wait in one deadline; against a provably silent
+  stream the first armed drain read expires deterministically, so the timeout is the
+  only possible outcome.
 
 ### TX8 — hooks driven directly: armed success, post-close drain, write refusals
 
@@ -1287,14 +1288,16 @@ chunk reads returning before their deadlines, and TX12 pins the cap refusal with
 
 (b) **Cap-exceeded typed outcome.** The mandatory cap `defaultMaxFrameBytes` (1048576,
 `OmpRpc/Wire.lean:29`) including the terminating newline is enforced by
-`SessionDriverState.framing` over accepted chunks: the first `min buffered
-defaultMaxFrameBytes` bytes are scanned for `\n`, a newline at index `< cap` completes
-the line, and reaching the cap without a newline refuses as
-`SessionError.readFailed` with detail containing `exceeded the read cap` and the cap
-value `1048576`, leaving accepted chunks buffered and delivering no partial line.
-Suffix bytes past a completed line stay in the framing buffer for subsequent reads and
-pumps without another hook read. TX12 and SX4 pin the refusal through `runSession` and
-the stream lifecycle; SX1 pins bounded raw hook slices and suffix retention.
+`SessionDriverState.framing` over accepted chunks: each arriving chunk is scanned once
+into queued complete lines plus the current incomplete line's chunks and buffered byte
+count, and queued lines are consumed before another hook read. A `\n` within a line's
+first `defaultMaxFrameBytes` bytes completes that line; a line reaching the cap without
+a newline refuses as `SessionError.readFailed` with detail containing `exceeded the
+read cap` and the cap value `1048576`, retaining accepted incomplete-line chunks and
+delivering no partial line. Bytes after a completed delimiter stay queued for later
+reads and pumps without another hook read. TX12 and SX4 pin the refusal through
+`runSession` and the stream lifecycle; SX1 pins bounded raw hook slices and suffix
+retention.
 
 (c) **EOF policy.** A hook `.eof` (from `none` or an empty chunk, recorded in
 `ChildState.eofReached` so later reads report `.eof` without another underlying read)
@@ -1570,8 +1573,8 @@ revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394`.
   lines are consumed before another hook read, each `Session.pump` call returns one
   framed outcome, and an EOF pump leaves the state unchanged. `SessionPump`, public
   machine signatures, typed `SessionError` outcomes and parse-error recovery are
-  unchanged; `Session.snapshot`/`restore` serialize the framing buffer and scan cursor in
-  the `framing` field.
+  unchanged; `Session.snapshot`/`restore` serialize the framing state (queued ready
+  lines, partial-line chunks and buffered byte count) in the `framing` field.
 - **Stream hooks:** `makeStreamHooks`'s `readChunk` yields bounded raw slices of
   `StreamState.pending` (4096 bytes), retaining the suffix and reporting `.eof` once
   exhausted; unspawned reads still refuse `"frame source is not spawned"`, armed budgets
