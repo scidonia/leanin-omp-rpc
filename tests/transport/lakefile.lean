@@ -41,3 +41,6 @@ lean_exe hook_trace where
 
 lean_exe split_trace where
   root := `SplitTraceDriver
+
+lean_exe split_replay where
+  root := `SplitReplayDriver

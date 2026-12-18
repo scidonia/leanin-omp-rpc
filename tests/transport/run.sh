@@ -165,6 +165,8 @@ run_pair_check "line-shaped byte-stream baseline record" records/p36-line-behavi
 	"trace-pair|verdict=match|scenario=p36-line-behaviour|base=$base" \
 	.lake/build/bin/split_trace
 
+bash split_replay_check.sh
+
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the
 	# fake-child scenarios and omits TX9. The skip is stated, never silent.
