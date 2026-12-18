@@ -105,11 +105,13 @@ private def observe (scenario : String) (config : SessionRunConfig)
   IO.println s!"trace-summary|scenario={scenario}|arms=1"
   pure { scenario := scenario, ok := judgedOk && cleanRelease }
 
-/-- Capture an async computation's raise channel as a value, so a raise is returned as a
-typed result instead of aborting the sequence. -/
-private def captureRaiseError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync IO.Error (Except ε α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+/-- Await only the hook record's terminate entry through the executor route and return its
+typed outcome as a value. -/
+private async def terminateBeforeSpawnProgram (hooks : HookInterface) :
+    Except IO.Error Unit := do
+  let outcome : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp hooks.push hooks.terminate)
+  return outcome
 
 /-- Build the hook record over the plan in a LeanIn executor and drive only `terminate`
 before any spawn, observing a silent completion and clean loop release. -/
@@ -120,8 +122,7 @@ private def observeTerminateBeforeSpawn (scenario : String) (fakeChild : String)
       let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
       let push := LeanIn.Runtime.sharedPush executor
       let hooks ← makeHooks push (.omp { program := fakeChild })
-      LeanIn.Runtime.run executor
-        (captureRaiseError hooks.terminate)
+      LeanIn.Runtime.run executor (terminateBeforeSpawnProgram hooks)
     catch e =>
       pure (.error e)
   let (fields, judgedOk) : String × Bool :=
