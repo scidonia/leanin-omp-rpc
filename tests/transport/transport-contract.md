@@ -903,8 +903,8 @@ actor, boundary, given, when, and observable outcome.
   assertion failure.
 - **Repository paths:** subject `OmpRpc/Session.lean` (unchanged) and
   `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
-  `tests/transport/TransportCheck.lean` (TX17, plus the generalised `captureRaiseError`
-  helper with its callers updated); fixture
+  `tests/transport/TransportCheck.lean` (TX17; the check drivers are compiled machine-form
+  programs — the `EAsync do` helpers and `captureRaiseError` are gone); fixture
   `tests/transport/fixtures/fake_attach.jsonl`; scenario record
   `tests/transport/transport-contract.md`; runner `tests/transport/run.sh` unchanged
   (the `fake_wrapper` path is already passed).
@@ -1491,8 +1491,8 @@ The `tests/transport/run.sh` census after the existing CPS-finalizer census is
 affirmative-controlled. Its deleted-shim detector pattern
 `hookEAsync|runHookAction|ioAct|captureError` (word-bounded `grep -E`) matches all four
 tokens in a same-detector control file (count 4/4) and scans `packages/transport-leanin`
-and `demo` (excluding `.lake`) expecting grep status 1 (zero matches); the P35
-harness-form census over the test drivers remains a separate gate. The `HookInterface`
+and `demo` (excluding `.lake`) expecting grep status 1 (zero matches); the transport
+check drivers are compiled machine-form programs with zero `EAsync do` drivers. The `HookInterface`
 structural check extracts the `structure HookInterface where` block from
 `OmpRpc/Session.lean` and asserts zero matches for the CPS continuation pattern
 `IO\.Error → IO Unit` and zero old field names
