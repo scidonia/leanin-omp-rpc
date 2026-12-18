@@ -1746,7 +1746,7 @@ private def runSX3 : IO Nat := do
               (.prompt (promptParams "hello")) completion)
           let stateAfterSend ← stream.state.get
           let assertions : List Assertion :=
-            [ checkIoUnitOk "explicit closeStdinFn closes the write side" closeResult,
+            [ checkIoUnitOk "explicit closeStdin closes the write side" closeResult,
               checkEq
                 "writeLog holds exactly the handshake negotiate write before the prompt"
                 stateAfterClose.writeLog [negotiateWrite] byteListStr,
