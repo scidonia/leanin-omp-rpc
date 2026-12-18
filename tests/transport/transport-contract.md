@@ -1496,7 +1496,7 @@ TX11–TX17, and SX1–SX4 scenario assertions. The outer-teardown-error fence i
 from P31/P32: a bracket settlement carrying an outer `IO.Error` is not deterministically
 injectable through the public surface, and its surfacing branch is pinned by the module
 contract in `OmpRpcTransport.LeanIn.Child`'s Close and termination section together with
-review verification rather than by an executable scenario; the outer launch-failure
+source inspection of the surfacing branch rather than by an executable scenario; the outer launch-failure
 `.error ioErr` race branch remains fenced the same way. The transport adopts leanin#225
 (ordinary-completion failure sink for a bracket teardown failure) and leanin#226 (the
 `args → Task.EAsync ε R` consumer awaitable route shape) at leanin v0.22.1, the base
