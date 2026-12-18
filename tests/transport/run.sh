@@ -8,6 +8,7 @@ lake build fake_wrapper
 lake build transport_trace
 lake build transport_race_trace
 lake build hook_trace
+lake build split_trace
 (cd ../../.lake/packages/leanin && lake build tracePair)
 fake_child="$PWD/.lake/build/bin/fake_child"
 fake_wrapper="$PWD/.lake/build/bin/fake_wrapper"
@@ -159,6 +160,10 @@ base="421e4c7ef6e3c239a9bd5c4096ba37aef3767394"
 run_pair_check "hooks pre-flip CPS record" records/hooks-preflip-cps.trace \
 	"trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=$base" \
 	.lake/build/bin/hook_trace .lake/build/bin/fake_child
+base="74200a761c72f7ae703ecb09c567488a4000e8d8"
+run_pair_check "line-shaped byte-stream baseline record" records/p36-line-behaviour.trace \
+	"trace-pair|verdict=match|scenario=p36-line-behaviour|base=$base" \
+	.lake/build/bin/split_trace
 
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the
