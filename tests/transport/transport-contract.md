@@ -31,6 +31,26 @@ hook trace record" below), resolves `omp`, and exits nonzero on any mismatch or 
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
+`OmpRpcTransport.LeanIn.Runner` is the package's shared executable scaffold:
+`runExecutable (plan : SpawnPlan) (drive : HookInterface → (LeanIn.Task.Item →
+BaseIO Unit) → LeanIn.Task.EAsync SessionError UInt32) : IO UInt32` builds the hooks with
+`makeHooks`, creates the single-worker executor and shared push route, runs `drive` on the
+carrier loop with a terminate finalizer awaiting `ops.terminate` on every exit path (a
+terminate failure surfaces as an outer `IO.Error` that wins over the body result), reports
+a typed `SessionError` or outer `IO.Error` to stderr with exit status 1, and otherwise
+returns the exit code `drive` produced unchanged.
+
+The transport suite is not the harness for the executable scaffold: no gate-pinned
+scenario for `runExecutable` exists in `tests/transport/`. Its focused behavior evidence is
+`nix develop "path:$PWD" -c bash demo/repl_check/run.sh` from the repository root, which
+builds both demo executables and drives the `repl` main through `runExecutable` over pipes
+against the scripted fake `omp` child with no model call; the command exits 0 and reports
+PASS for RA, REOF, RM, and RD1–RD3 (record: `demo/repl_check/repl-contract.md`).
+`session_demo`'s main uses the same entry and is build-checked only, since executing it
+drives a live model. Live-model demo runs are outside the gate. The direct stderr
+diagnostic destination and the outer `IO.Error` branch of `runExecutable` are stated in
+`Runner.lean`'s module contract rather than pinned by a gate scenario.
+
 ## Hooks-surface note
 
 The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` entry record:
