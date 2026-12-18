@@ -602,6 +602,35 @@ no further than the values it builds arguments from.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 14,
+      "source": "#proposal",
+      "reason": "P34's HookInterface type change compiles through the two remaining constructors outside its set: the stream shim makeStreamHooks and the session check scriptInterface; both are retyped minimally with unchanged behavior",
+      "changes": [
+        {
+          "item": "P34",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "OmpRpc/Session.lean",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean",
+            "tests/transport"
+          ],
+          "to": [
+            "OmpRpc/Session.lean",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean",
+            "tests/transport",
+            "tests/session/SessionCheck.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1396,9 +1425,11 @@ no further than the values it builds arguments from.
       "ownedPaths": [
         "OmpRpc/Session.lean",
         "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean",
         "demo/Repl.lean",
         "demo/SessionDemo.lean",
-        "tests/transport"
+        "tests/transport",
+        "tests/session/SessionCheck.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
