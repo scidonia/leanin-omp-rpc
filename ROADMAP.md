@@ -632,6 +632,31 @@ no further than the values it builds arguments from.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 15,
+      "source": "#proposal",
+      "reason": "P37 adds the public Runner.runExecutable module; the transport root module's import list/module inventory and the transport contract's surface inventory go stale in the same change and are reconciled in-item",
+      "changes": [
+        {
+          "item": "P37",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Runner.lean",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/OmpRpcTransport/LeanIn/Runner.lean",
+            "packages/transport-leanin/OmpRpcTransport/LeanIn.lean",
+            "demo/Repl.lean",
+            "demo/SessionDemo.lean",
+            "tests/transport/transport-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0-1-0",
@@ -1499,8 +1524,10 @@ no further than the values it builds arguments from.
       ],
       "ownedPaths": [
         "packages/transport-leanin/OmpRpcTransport/LeanIn/Runner.lean",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn.lean",
         "demo/Repl.lean",
-        "demo/SessionDemo.lean"
+        "demo/SessionDemo.lean",
+        "tests/transport/transport-contract.md"
       ],
       "profile": "Focused",
       "workflow": "build-first",
