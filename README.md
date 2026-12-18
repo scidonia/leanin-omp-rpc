@@ -1,4 +1,4 @@
-# sc-omp-rpc-lean
+# leanin-omp-rpc
 
 A Lean 4 library for driving omp sessions over `omp --mode rpc`: a pure model of the
 protocol — the frame values, the wire codecs, and the session engine — and a concrete
