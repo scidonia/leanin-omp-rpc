@@ -9,8 +9,9 @@ in-memory bidirectional stream: no LeanIn executor, no live clock, and no proces
 The read side consumes a scripted transcript of JSONL lines, byte-format identical to
 the fake-child fixtures under `tests/transport/fixtures/`; the write side appends each
 accepted frame to a recorded write log; `closeStdin` and `terminate` are recorded as
-lifecycle events. The callbacks deliver their continuations synchronously from plain
-`IO`.
+lifecycle events. Each entry completes synchronously from plain `IO` through
+`Task.EAsync.ofAsync`; the record's `push` route is a non-scheduling stub because no entry
+schedules work.
 
 ## Public names
 
@@ -31,18 +32,18 @@ lifecycle events. The callbacks deliver their continuations synchronously from p
 
 ## State and refusal routes
 
-A fresh hooks record is not spawned: `writeFn` and `readLineFn` before `spawnFn` are
-refused with the typed detail `"frame source is not spawned"`, while `closeStdinFn`
-and `terminateFn` before spawn change no stream state (their lifecycle events are still
-logged, like every accepted call). A successful `spawnFn` marks the source spawned and
+A fresh hooks record is not spawned: `write` and `readLine` before `spawn` are
+refused with the typed detail `"frame source is not spawned"`, while `closeStdin`
+and `terminate` before spawn change no stream state (their lifecycle events are still
+logged, like every accepted call). A successful `spawn` marks the source spawned and
 logs a `spawn` event; a repeated spawn before termination succeeds without starting
 anything new, and a spawn after termination is refused with the typed detail
 `"frame source is terminated"`.
 
-An accepted `writeFn` appends the bytes verbatim to `writeLog` and succeeds; once
-`closeStdinFn` closes the write side, a later `writeFn` is refused with the typed
-detail `"frame sink is closed"`. `closeStdinFn` does not disturb the read side, so the
-remaining transcript can still drain after close. `terminateFn` clears the spawned
+An accepted `write` appends the bytes verbatim to `writeLog` and succeeds; once
+`closeStdin` closes the write side, a later `write` is refused with the typed
+detail `"frame sink is closed"`. `closeStdin` does not disturb the read side, so the
+remaining transcript can still drain after close. `terminate` clears the spawned
 state and marks the source terminated (later writes and reads are refused as not
 spawned); repeating it changes no stream state (the repeat is still logged), and a
 terminate before spawn leaves the source unspawned so a later spawn still succeeds.
@@ -50,7 +51,7 @@ Every accepted close and terminate call is appended to `events`.
 
 ## Read contract
 
-`readLineFn` implements the `HookInterface` contract over the transcript bytes:
+`readLine` implements the `HookInterface` contract over the transcript bytes:
 
 - Mandatory cap: reads use the cap `defaultMaxFrameBytes`, the wire protocol's default
   maximum frame size. A line that reaches the cap without a newline is refused with the
@@ -69,8 +70,8 @@ Every accepted close and terminate call is appended to `events`.
 - Typed failures: read failures are detail strings in `Except`, never a `SessionRead`
   value.
 
-The outer `IO.Error` failure continuation of every callback is unused: the scripted
-stream operations cannot fail outside the typed value channel.
+The outer `IO.Error` failure channel of every entry is unused: the scripted stream
+operations cannot fail outside the typed value channel.
 -/
 
 /-- One recorded lifecycle hook call on a scripted stream. -/
@@ -103,7 +104,7 @@ structure StreamState where
 
 /-- A scripted stream's hook record together with the ref holding its state. -/
 structure StreamHooks where
-  /-- The `HookInterface` callbacks over the scripted stream. -/
+  /-- The `HookInterface` entries over the scripted stream. -/
   hooks : HookInterface
   /-- The ref holding the consumed transcript and recorded outcomes. -/
   state : IO.Ref StreamState
@@ -162,43 +163,44 @@ records accepted writes, and close/terminate calls are recorded as lifecycle eve
 def makeStreamHooks (transcript : ByteArray) : IO StreamHooks := do
   let state ← IO.mkRef ({ pending := transcript } : StreamState)
   let hooks : HookInterface :=
-    { spawnFn := fun resume _fail => do
+    { push := fun _ => pure ()
+    , spawn := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.terminated then
-          resume (.error "frame source is terminated")
+          pure (.error "frame source is terminated")
         else
           state.set { st with spawned := true, events := st.events ++ [.spawn] }
-          resume (.ok ())
-    , writeFn := fun bytes resume _fail => do
+          pure (.ok ()))
+    , write := fun bytes => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if !st.spawned then
-          resume (.error "frame source is not spawned")
+          pure (.error "frame source is not spawned")
         else if st.closed then
-          resume (.error "frame sink is closed")
+          pure (.error "frame sink is closed")
         else
           state.set { st with writeLog := st.writeLog ++ [bytes] }
-          resume (.ok ())
-    , readLineFn := fun _budget resume _fail => do
+          pure (.ok ()))
+    , readLine := fun _budget => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if !st.spawned then
-          resume (.error "frame source is not spawned")
+          pure (.error "frame source is not spawned")
         else do
           let result ← readStreamLine state st
-          resume result
-    , closeStdinFn := fun resume _fail => do
+          pure result)
+    , closeStdin := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.spawned then
           state.set { st with closed := true, events := st.events ++ [.closeStdin] }
         else
           state.set { st with events := st.events ++ [.closeStdin] }
-        resume ()
-    , terminateFn := fun resume _fail => do
+        pure ())
+    , terminate := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.spawned then
           let next := { st with spawned := false, terminated := true, closed := true, events := st.events ++ [.terminate] }
           state.set next
         else
           state.set { st with events := st.events ++ [.terminate] }
-        resume ()
+        pure ())
     }
   pure { hooks := hooks, state := state }

@@ -33,17 +33,6 @@ as a default target of the demo package; its execution is not. Its prompt-and-tr
 stdout contract over a fake child is pinned by `repl_check/run.sh`.
 -/
 
-/-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. Own mirror of the
-private helper in `OmpRpcTransport.LeanIn.Child`. -/
-private def ioAct {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
-
-/-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
-outer channel. Own mirror — the transport's helper is private, so the demo keeps its own. -/
-private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync IO.Error (Except ε α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
   String.join (message.content.filterMap fun
@@ -269,14 +258,6 @@ private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseI
             await (Session.teardown.run ops 10000 settled)
           return 0
 
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
-
 /-- Build the hooks over spawn options carrying the optional model argument, run the drive
 machine under a carrier loop on a single-worker executor, and exit 0 on success or nonzero
 with a diagnostic on any typed failure or outer `IO.Error`. -/
@@ -285,14 +266,16 @@ def main (args : List String) : IO UInt32 := do
   let push := LeanIn.Runtime.sharedPush executor
   let hooks ← makeHooks push (.omp { model := args.head? })
   let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
-    let result ← captureError (drive hooks push)
+    let captured : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
+      ⟨fun k ctx => (drive hooks push).step (fun r ctx' => k (.ok r) ctx') ctx⟩
+    let result ← captured
     match result with
     | .ok code => pure code
     | .error err =>
-        let _ ← ioAct (IO.eprintln s!"error: {repr err}")
-        match ← captureError (hookEAsync hooks.terminateFn) with
-        | .ok () => pure 1
-        | .error reapErr => throw reapErr
+        let _ : Unit ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (IO.eprintln s!"error: {repr err}"))
+        let _ : Unit ← hooks.terminate
+        pure 1
   match ← LeanIn.Runtime.withCarrierLoop fun lp =>
       LeanIn.Runtime.runOn lp executor prog with
   | .ok code => pure code

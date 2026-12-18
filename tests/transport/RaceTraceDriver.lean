@@ -14,7 +14,7 @@ runs a fixed ordered scenario set over it and the hand-written JSONL fixtures:
 - `custom-spawn-failure` — a missing `.custom` child program surfaces the same typed markers.
 - `render-refusal` — an `@blocked` extra argument is refused by the spawn renderer.
 - `empty-argv` — an empty `.custom` argv is refused before any bracket starts.
-- `terminate-before-spawn` — driving only the hook record's terminate callback before any spawn
+- `terminate-before-spawn` — driving only the hook record's terminate entry before any spawn
   completes silently with a clean release.
 
 Every session scenario runs inside a try/catch that records an outer `IO.Error` as a canonical
@@ -105,21 +105,13 @@ private def observe (scenario : String) (config : SessionRunConfig)
   IO.println s!"trace-summary|scenario={scenario}|arms=1"
   pure { scenario := scenario, ok := judgedOk && cleanRelease }
 
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
-
 /-- Capture an async computation's raise channel as a value, so a raise is returned as a
 typed result instead of aborting the sequence. -/
 private def captureRaiseError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
-/-- Build the hook record over the plan in a LeanIn executor and drive only `terminateFn`
+/-- Build the hook record over the plan in a LeanIn executor and drive only `terminate`
 before any spawn, observing a silent completion and clean loop release. -/
 private def observeTerminateBeforeSpawn (scenario : String) (fakeChild : String) :
     IO ScenarioResult := do
@@ -129,7 +121,7 @@ private def observeTerminateBeforeSpawn (scenario : String) (fakeChild : String)
       let push := LeanIn.Runtime.sharedPush executor
       let hooks ← makeHooks push (.omp { program := fakeChild })
       LeanIn.Runtime.run executor
-        (captureRaiseError (hookEAsync hooks.terminateFn))
+        (captureRaiseError hooks.terminate)
     catch e =>
       pure (.error e)
   let (fields, judgedOk) : String × Bool :=

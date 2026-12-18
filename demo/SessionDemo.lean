@@ -20,12 +20,6 @@ The demo is not a gate member because running it drives a live model. It lives o
 `tests/` and outside the default build target; only its build is checked.
 -/
 
-/-- Capture an async computation's typed failure as a value, keeping only `IO.Error` in the
-outer channel. Own mirror — the transport's helper is private, so the demo keeps its own. -/
-private def captureError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync IO.Error (Except ε α) :=
-  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
-
 /-- The text of an assistant message's `.text` content blocks, in list order. -/
 private def assistantText (message : AssistantMessage) : String :=
   String.join (message.content.filterMap fun
@@ -108,14 +102,6 @@ private def questionTwo : String :=
 private def questionThree : String :=
   "What do the previous two questions have in common? Answer in one short sentence."
 
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
-
 /-- One child, one session: adopt this process's own stdout under the carrier machinery,
 handshake, three prompts in sequence (the third only answerable because the session
 carried the first two), clean drain and teardown. -/
@@ -149,9 +135,9 @@ def main (args : List String) : IO UInt32 := do
   let push := LeanIn.Runtime.sharedPush executor
   let hooks ← makeHooks push (.omp { model := args.head? })
   let sessionProg : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
-    captureError (drive hooks push)
+    ⟨fun k ctx => (drive hooks push).step (fun r ctx' => k (.ok r) ctx') ctx⟩
   let terminateFinalizer : LeanIn.Task.Async Unit :=
-    ⟨fun k ctx => (hookEAsync hooks.terminateFn).step (fun r ctx' =>
+    ⟨fun k ctx => hooks.terminate.step (fun r ctx' =>
       match r with
       | .ok () => k () ctx'
       | .error ioErr => throw ioErr) ctx⟩

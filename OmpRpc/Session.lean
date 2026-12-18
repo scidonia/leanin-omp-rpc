@@ -81,7 +81,7 @@ opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 exactly-once correlation, and a cancelled `bash` submission completes once without
 disturbing the session.
 
-Over the injected `HookInterface` callbacks the machine driver spawns a frame source
+Over the injected `HookInterface` entries the machine driver spawns a frame source
 and walks the ready/negotiate handshake once (`Session.handshake`), writes bytes for
 caller commands non-blockingly (`Session.send`), and admits one incoming line per
 caller-driven `Session.pump` call. Every incoming line is read through the hook's
@@ -164,23 +164,32 @@ inductive SessionRead where
   | timedOut
   deriving BEq, Inhabited
 
-/-- The machine route's injected hook callbacks, each an IO-grounded CPS operation over a
-value continuation and an outer IO failure continuation. A `HookInterface`
-implementation supplies the transport shim contract — whatever carries the frames —
-through five operations:
+/-- The machine route's injected hook entries plus the push route that starts them. A
+`HookInterface` implementation supplies the transport contract — whatever carries the
+frames — through five machine-typed entries and a route field:
 
-- `spawnFn` spawns a frame source (or binds an already-created one) and reports
+- `push` is the executor route (`LeanIn.Task.Item → BaseIO Unit`) the guarded
+  `Task.Async` awaitable uses to start each entry; a synchronous implementation whose
+  entries complete inline supplies a non-scheduling route.
+- `spawn` spawns a frame source (or binds an already-created one) and reports
   `Except String Unit`; a refusal detail surfaces as `SessionError.spawnFailed`.
-- `writeFn` writes the given bytes verbatim to the frame sink, including a frame's
+- `write` writes the given bytes verbatim to the frame sink, including a frame's
   trailing newline, and reports `Except String Unit`; a refusal detail surfaces as
   `SessionError.writeFailed`.
-- `readLineFn` reads one capped line under the optional armed budget and reports
+- `readLine` reads one capped line under the optional armed budget and reports
   `Except String SessionRead`; a read-failure detail surfaces as
   `SessionError.readFailed`.
-- `closeStdinFn` closes the write side so no further bytes are written.
-- `terminateFn` tears down the frame source.
+- `closeStdin` closes the write side so no further bytes are written.
+- `terminate` tears down the frame source.
 
-Every implementation must satisfy the `readLineFn` contract:
+Every entry is a `LeanIn.Task.EAsync IO.Error` computation: its value payload carries the
+typed result or typed refusal, and its failure channel carries a raw `IO.Error` from the
+entry's step or from an item it pushes. The `HookOp` operation type and the private
+`Awaitable` instance below route each consumer operation through
+`LeanIn.Async.Machine.awaitOp ops.push`, mapping an entry's `.error ioErr` to the
+machine's failure channel and resuming with the value on `.ok`.
+
+Every implementation must satisfy the `readLine` contract:
 
 - Mandatory cap: every implementation reads under the mandatory cap `defaultMaxFrameBytes`,
   the wire protocol's default maximum frame size; a line that reaches the cap without a
@@ -199,16 +208,15 @@ Every implementation must satisfy the `readLineFn` contract:
 - Typed failures: a read failure is the `Except` error's detail string, never a
   `SessionRead` value.
 
-The callbacks are called sequentially by the driver; no concurrent per-direction
-operation is required or observable. -/
+The entries are invoked sequentially by the driver; no concurrent per-direction operation
+is required or observable. -/
 structure HookInterface where
-  spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  writeFn :
-    ByteArray → (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  readLineFn :
-    Option Nat → (Except String SessionRead → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  closeStdinFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  terminateFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  push : LeanIn.Task.Item → BaseIO Unit
+  spawn : LeanIn.Task.EAsync IO.Error (Except String Unit)
+  write : ByteArray → LeanIn.Task.EAsync IO.Error (Except String Unit)
+  readLine : Option Nat → LeanIn.Task.EAsync IO.Error (Except String SessionRead)
+  closeStdin : LeanIn.Task.EAsync IO.Error Unit
+  terminate : LeanIn.Task.EAsync IO.Error Unit
 
 /-- The typed operation GADT for `HookInterface`; each constructor carries its hook's
 value-channel result type. -/
@@ -219,15 +227,29 @@ private inductive HookOp : Type → Type where
   | closeStdin : HookOp Unit
   | terminate : HookOp Unit
 
+/-- Route one hook entry through the guarded LeanIn `Task.Async` awaitable on `push`,
+resuming the machine with the entry's value and delivering a raw `IO.Error` from the
+entry's failure channel to the machine failure channel. -/
+private def awaitHook {R : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (task : LeanIn.Task.EAsync IO.Error R)
+    (resume : R → IO Unit) (fail : IO.Error → IO Unit) : IO Unit :=
+  LeanIn.Async.Machine.awaitOp push task
+    (fun result =>
+      match result with
+      | .ok value => resume value
+      | .error ioErr => fail ioErr)
+    fail
+
 /-- Awaitable classification for the hook operations, routing each `HookOp` to its
-callback on the injected `HookInterface`. -/
+entry on the injected `HookInterface` through the guarded `Task.Async` awaitable. -/
 private instance : LeanIn.Async.Machine.Awaitable HookInterface (HookOp α) α where
   await
-    | ops, .spawn, resume, fail => ops.spawnFn resume fail
-    | ops, .write bytes, resume, fail => ops.writeFn bytes resume fail
-    | ops, .readLine budget, resume, fail => ops.readLineFn budget resume fail
-    | ops, .closeStdin, resume, fail => ops.closeStdinFn resume fail
-    | ops, .terminate, resume, fail => ops.terminateFn resume fail
+    | ops, .spawn, resume, fail => awaitHook ops.push ops.spawn resume fail
+    | ops, .write bytes, resume, fail => awaitHook ops.push (ops.write bytes) resume fail
+    | ops, .readLine budget, resume, fail =>
+        awaitHook ops.push (ops.readLine budget) resume fail
+    | ops, .closeStdin, resume, fail => awaitHook ops.push ops.closeStdin resume fail
+    | ops, .terminate, resume, fail => awaitHook ops.push ops.terminate resume fail
 
 /-- Lifecycle of one submission in the driver-side completion registry. -/
 inductive SubmissionState where

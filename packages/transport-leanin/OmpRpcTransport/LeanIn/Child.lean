@@ -15,20 +15,21 @@ import LeanIn.Task.Sync
 
 The concrete `HookInterface` over a child process launched through `LeanIn.Net.Process.withSpawn`,
 and the top-level runner that drives the `OmpRpc.Session` handshake, send, pump, and teardown
-machines over those callbacks inside one LeanIn program.
+machines over those machine-typed hook entries inside one LeanIn program.
 
 ## Public names
 
 - `makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
-  IO HookInterface` — builds the hook callback record for one session. The spawn hook
-  launches the child described by `plan`: `.omp` renders its `SpawnOptions` through
-  `OmpRpc.Spawn.render`, and `.custom` passes its argv and environment delta verbatim. Each
-  callback schedules its existing `EAsync IO.Error` hook action through `push` and delivers
-  the action's value to
-  the machine's value continuation (`.ok x`, or the `Except String ...` result for the
-  Except-carrying hooks) and an outer `IO.Error` to its failure continuation. The callbacks own
-  a mutable child handle, stdout line reader, and the live clock; they are called sequentially
-  by the session machines (or directly by a check such as the live handshake).
+  IO HookInterface` — builds the hook entry record for one session. The `push` field carries
+  the executor route the guarded `Task.Async` awaitable uses to start each entry. Each hook
+  is a compiled `async def` entry (`openChild`, `hookWrite`, `hookReadLine`, `hookCloseStdin`,
+  `terminateChild`) that drives its action through `push` and returns its typed result
+  (`.ok x`, or the `Except String ...` result for the Except-carrying hooks) or a raw
+  `IO.Error` on its failure channel. The spawn entry launches the child described by `plan`:
+  `.omp` renders its `SpawnOptions` through `OmpRpc.Spawn.render`, and `.custom` passes its
+  argv and environment delta verbatim. The entries own a mutable child handle, stdout line
+  reader, and the live clock; they are driven sequentially by the session machines (or
+  directly by a check such as the live handshake).
 - `SessionRunConfig` — transport-local configuration for one runner invocation: the spawn
   plan (`spawn : SpawnPlan`, defaulting to `.omp` with all-default `SpawnOptions`), the
   single prompt, and the shutdown deadline budget in milliseconds.
@@ -124,8 +125,8 @@ after the finish signal, a body channel error, and task cancellation — the bra
 child with signal 9 and awaits its reap before it settles, tolerating the already-terminated
 ESRCH refusal beside a terminated child and delivering a launch failure as the typed
 `SpawnError` value. `terminate` clears the child handle, releases the finish semaphore, awaits
-the bracket's settlement, and surfaces a teardown failure on the `EAsync IO.Error` channel;
-otherwise it returns silently (normal settlement, launch-failure settlement, and an
+the bracket's settlement, and surfaces a teardown failure on the entry's `IO.Error` failure
+channel; otherwise it returns silently (normal settlement, launch-failure settlement, and an
 already-reaped child all keep the silent completion). Repeating `terminate` is a no-op: the
 second release is an extra permit and awaiting a settled bracket handle is immediate. A
 `terminate` before any spawn is a no-op. The P9-era caller-side reap routine — the kill →
@@ -140,10 +141,6 @@ releases; a reap failure surfaces on the program's outer `IO.Error` channel, win
 body result, and is rethrown at the `IO` boundary, while a successful termination preserves
 the body result.
 -/
-
-/-- Lift a plain `IO` action into the `IO.Error` failing-as-value monad. -/
-private def ioAct {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
 /-- Map a spawn-render refusal to the detail string `SessionError.spawnFailed` carries. -/
 private def renderErrorDetail : SpawnError → String
@@ -263,19 +260,24 @@ private async def openChild (push : LeanIn.Task.Item → BaseIO Unit)
                   (LeanIn.Task.Async.spawn
                     (LeanIn.Net.Process.withSpawn file args.toArray "" (some env)
                       (body := fun process => do
-                        let st ← ioAct state.get
+                        let st ← LeanIn.Task.EAsync.ofAsync
+                          (LeanIn.Task.Async.ofIO state.get)
                         let reader ←
                           match LeanIn.Net.Process.stdout process with
                           | some stdout =>
-                              let created ← ioAct
-                                ((LeanIn.Net.BufReader.create LeanIn.Net.Pipe.connectedStream
-                                  stdout).toIO)
+                              let created ← LeanIn.Task.EAsync.ofAsync
+                                (LeanIn.Task.Async.ofIO
+                                  ((LeanIn.Net.BufReader.create
+                                    LeanIn.Net.Pipe.connectedStream stdout).toIO))
                               pure (some created)
                           | none => pure none
-                        ioAct (state.set
-                          { st with process := some process, reader := reader })
+                        LeanIn.Task.EAsync.ofAsync
+                          (LeanIn.Task.Async.ofIO
+                            (state.set
+                              { st with process := some process, reader := reader }))
                         let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
-                        ioAct (delivery.release push)
+                        LeanIn.Task.EAsync.ofAsync
+                          (LeanIn.Task.Async.ofIO (delivery.release push))
                         LeanIn.Task.EAsync.ofAsync finish.acquire))))
               let st : ChildState :=
                 await (LeanIn.Async.awaitOp push
@@ -345,38 +347,32 @@ private async def readLineOnce
     (reader : LeanIn.Net.BufReader IO.Error LeanIn.Runtime.Conn)
     (push : LeanIn.Task.Item → BaseIO Unit) :
     Except String SessionRead := do
-  let current : Except IO.Error Bool :=
+  let reached : Bool :=
     await (LeanIn.Async.awaitOp push
-      (ioAct (do let st ← state.get; pure st.eofReached)))
-  match current with
-  | .error ioErr => throw ioErr
-  | .ok reached =>
-      if reached then
-        return .ok .eof
-      else
-        let result : Except IO.Error LeanIn.Net.RecvUntilResult :=
+      (LeanIn.Task.Async.ofIO (do let st ← state.get; pure st.eofReached)))
+  if reached then
+    return .ok .eof
+  else
+    let result : Except IO.Error LeanIn.Net.RecvUntilResult :=
+      await (LeanIn.Async.awaitOp push
+        (LeanIn.Net.BufReader.readLine reader readLineCap))
+    match result with
+    | .error ioErr => return .error s!"stdout read failed: {ioErr}"
+    | .ok .capped =>
+        return .error
+          s!"stdout line exceeded the read cap of {readLineCap} bytes"
+    | .ok (.found bytes) => return .ok (.line bytes)
+    | .ok (.eof bytes) =>
+        let payload : ByteArray := bytes
+        let _marked : Unit :=
           await (LeanIn.Async.awaitOp push
-            (LeanIn.Net.BufReader.readLine reader readLineCap))
-        match result with
-        | .error ioErr => return .error s!"stdout read failed: {ioErr}"
-        | .ok .capped =>
-            return .error
-              s!"stdout line exceeded the read cap of {readLineCap} bytes"
-        | .ok (.found bytes) => return .ok (.line bytes)
-        | .ok (.eof bytes) =>
-            let payload : ByteArray := bytes
-            let marked : Except IO.Error Unit :=
-              await (LeanIn.Async.awaitOp push
-                (ioAct (do
-                  let st ← state.get
-                  state.set { st with eofReached := true })))
-            match marked with
-            | .error ioErr => throw ioErr
-            | .ok () =>
-                if payload.isEmpty then
-                  return .ok .eof
-                else
-                  return .ok (.line payload)
+            (LeanIn.Task.Async.ofIO (do
+              let st ← state.get
+              state.set { st with eofReached := true })))
+        if payload.isEmpty then
+          return .ok .eof
+        else
+          return .ok (.line payload)
 
 /-- Race one stdout line read against a live-clock deadline given in milliseconds: the
 deadline covers the whole single read, a deadline win is `SessionRead.timedOut`, a completed
@@ -399,47 +395,111 @@ private async def readLineArmed
 
 /-- Terminate the child through its scoped-spawn bracket: clear the child handle, release the
 finish semaphore so the bracket body returns, and await the bracket settlement (which kills
-and reaps the child before it settles). A teardown failure is surfaced on the outer
-`IO.Error` channel; normal, launch-failure, and already-reaped settlements stay silent. A
-missing bracket is a no-op, and a repeated terminate is a no-op. -/
-private def terminateChild (state : IO.Ref ChildState) : LeanIn.Task.EAsync IO.Error Unit := do
-  let st ← ioAct state.get
+and reaps the child before it settles). A teardown failure is surfaced on the entry's
+`IO.Error` failure channel; normal, launch-failure, and already-reaped settlements stay
+silent. A missing bracket is a no-op, and a repeated terminate is a no-op. -/
+private async def terminateChild (push : LeanIn.Task.Item → BaseIO Unit)
+    (state : IO.Ref ChildState) : Unit := do
+  let st : ChildState :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO state.get))
   match st.bracket with
-  | none => pure ()
-  | some bracketTask => do
-      ioAct (state.set { st with process := none })
-      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  | none => return ()
+  | some pendingBracket => do
+      let bracketTask : LeanIn.Task.Task BracketOutcome := pendingBracket
+      let _cleared : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (state.set { st with process := none })))
       match st.finish with
-      | some finish => ioAct (finish.release push)
+      | some finish =>
+          let _released : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (finish.release push)))
+          pure ()
       | none => pure ()
-      let settled ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await bracketTask)
+      let settled : BracketOutcome :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await bracketTask))
       match settled with
-      | .ok (.ok ()) => pure ()
-      | .ok (.error _) => pure ()
+      | .ok (.ok ()) => return ()
+      | .ok (.error _) => return ()
       | .error ioErr => throw ioErr
 
-/-- Schedule one existing `EAsync IO.Error` hook action through the executor's inject and
-deliver its value to `resume` (or its outer `IO.Error` to `fail`). -/
-private def runHookAction {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
-    (action : LeanIn.Task.EAsync IO.Error α)
-    (resume : α → IO Unit) (fail : IO.Error → IO Unit) : IO Unit :=
-  LeanIn.Async.awaitOp push action (fun result =>
-    match result with
-    | .ok value => resume value
-    | .error ioErr => fail ioErr)
+/-- Child write entry: read the child state, refuse a missing child or stdin end with the
+typed detail, and otherwise write the whole buffer through `writeAll`. -/
+private async def hookWrite
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn)
+    (state : IO.Ref ChildState) (bytes : ByteArray) :
+    Except String Unit := do
+  let st : ChildState :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO state.get))
+  match st.process with
+  | none => return .error "child is not spawned"
+  | some process =>
+      match LeanIn.Net.Process.stdin process with
+      | some conn =>
+          let outcome : Except String Unit :=
+            await (writeAll.run stream conn bytes 0 1024 push)
+          return outcome
+      | none =>
+          return .error
+            "child stdin is not available (inherited descriptor without a managed pipe end)"
 
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
+/-- Child read entry: read the child state, refuse a missing child, stdout end, or reader
+with the typed detail, and otherwise await the unarmed or armed line read directly. -/
+private async def hookReadLine
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (state : IO.Ref ChildState)
+    (clock : LeanIn.Runtime.Clock) (budget : Option Nat) :
+    Except String SessionRead := do
+  let st : ChildState :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO state.get))
+  match st.process with
+  | none => return .error "child is not spawned"
+  | some process =>
+      match LeanIn.Net.Process.stdout process with
+      | none =>
+          return .error
+            "child stdout is not available (inherited descriptor without a managed pipe end)"
+      | some _ =>
+          match st.reader with
+          | none => return .error "child stdout reader is not available"
+          | some reader =>
+              match budget with
+              | none =>
+                  let result : Except String SessionRead :=
+                    await (readLineOnce.run state reader push)
+                  return result
+              | some ms =>
+                  let result : Except String SessionRead :=
+                    await (readLineArmed.run state reader clock ms push)
+                  return result
 
-/-- Build the `HookInterface` over a child launched from `plan`. Each hook callback schedules
-its existing `EAsync` action through `push` and delivers the action's value or outer
-`IO.Error`; the callbacks own the mutable child state and are meant to be driven by one
-session program on a LeanIn executor. -/
+/-- Close the child's stdin through `ConnectedStream.close`; a missing child process or
+missing stdin end is a silent no-op, and a close failure is thrown on the `IO.Error`
+failure channel. -/
+private async def hookCloseStdin
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn)
+    (state : IO.Ref ChildState) : Unit := do
+  let st : ChildState :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO state.get))
+  match st.process with
+  | none => return ()
+  | some process =>
+      match LeanIn.Net.Process.stdin process with
+      | some conn =>
+          let outcome : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp push (stream.close conn))
+          match outcome with
+          | .ok () => return ()
+          | .error ioErr => throw ioErr
+      | none => return ()
+
+/-- Build the `HookInterface` over a child launched from `plan`. The `push` field carries
+the executor route the guarded `Task.Async` awaitable uses; each hook is a compiled
+`async def` entry that drives its action through `push` and returns its typed result or a
+raw `IO.Error` on its failure channel; the entries own the mutable child state and are
+meant to be driven by one session program on a LeanIn executor. -/
 def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
     IO HookInterface := do
   let runtimeHooks ← LeanIn.Runtime.Hooks.new
@@ -448,59 +508,12 @@ def makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) :
   let stream : LeanIn.Net.ConnectedStream IO.Error LeanIn.Runtime.Conn :=
     LeanIn.Net.Pipe.connectedStream
   pure
-    { spawnFn := fun resume fail =>
-        runHookAction push (openChild push plan state) resume fail
-    , writeFn := fun bytes resume fail =>
-        runHookAction push (do
-          let st ← ioAct state.get
-          match st.process with
-          | none => pure (.error "child is not spawned")
-          | some process =>
-              match LeanIn.Net.Process.stdin process with
-              | some conn =>
-                  hookEAsync (fun done failed =>
-                    writeAll.spawnAwait push stream conn bytes 0 1024 push
-                      { done := done, fail := failed })
-              | none =>
-                  pure (.error
-                    "child stdin is not available (inherited descriptor without a managed pipe end)"))
-          resume fail
-    , readLineFn := fun budget resume fail =>
-        runHookAction push (do
-          let st ← ioAct state.get
-          match st.process with
-          | none => pure (.error "child is not spawned")
-          | some process =>
-              match LeanIn.Net.Process.stdout process with
-              | none =>
-                  pure (.error
-                    "child stdout is not available (inherited descriptor without a managed pipe end)")
-              | some _ =>
-                  match st.reader with
-                  | none => pure (.error "child stdout reader is not available")
-                  | some reader =>
-                      match budget with
-                      | none =>
-                          hookEAsync (fun done failed =>
-                            readLineOnce.spawnAwait push state reader push
-                              { done := done, fail := failed })
-                      | some ms =>
-                          hookEAsync (fun done failed =>
-                            readLineArmed.spawnAwait push state reader clock ms push
-                              { done := done, fail := failed }))
-          resume fail
-    , closeStdinFn := fun resume fail =>
-        runHookAction push (do
-          let st ← ioAct state.get
-          match st.process with
-          | none => pure ()
-          | some process =>
-              match LeanIn.Net.Process.stdin process with
-              | some conn => stream.close conn
-              | none => pure ())
-          resume fail
-    , terminateFn := fun resume fail =>
-        runHookAction push (terminateChild state) resume fail
+    { push := push
+    , spawn := openChild push plan state
+    , write := hookWrite push stream state
+    , readLine := hookReadLine push state clock
+    , closeStdin := hookCloseStdin push stream state
+    , terminate := terminateChild push state
     }
 
 /-- Configuration for one transport runner invocation: the spawn plan that launches the
@@ -551,15 +564,15 @@ private async def driveSession (ops : HookInterface) (config : SessionRunConfig)
   return torn
 
 /-- The session program as a compiled `async def` machine: its first top-level item is the
-single `finally do` terminate finalizer, which awaits `terminate` through `hookEAsync` and
-surfaces an `IO.Error` reap failure by throwing; the body awaits the `driveSession` machine
-and returns its typed result as `Except SessionError SessionDriverState`. -/
+single `finally do` terminate finalizer, which awaits `ops.terminate` through `awaitOp push`
+and surfaces an `IO.Error` reap failure by throwing; the body awaits the `driveSession`
+machine and returns its typed result as `Except SessionError SessionDriverState`. -/
 private async def sessionProgram (ops : HookInterface)
     (push : LeanIn.Task.Item → BaseIO Unit) (config : SessionRunConfig) :
     Except SessionError SessionDriverState := do
   finally do
     let outcome : Except IO.Error Unit :=
-      await (LeanIn.Async.awaitOp push (hookEAsync ops.terminateFn))
+      await (LeanIn.Async.awaitOp push ops.terminate)
     match outcome with
     | .ok () => return ()
     | .error ioErr => throw ioErr

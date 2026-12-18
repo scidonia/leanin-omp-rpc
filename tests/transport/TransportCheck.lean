@@ -253,14 +253,6 @@ private def captureRaiseError {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync IO.Error (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
-/-- Lift one `HookInterface` callback into the `IO.Error`-failing-as-value task layer. -/
-private def hookEAsync {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => register
-    (fun v => k (.ok v) ctx)
-    (fun e => k (.error e) ctx)⟩
-
 private def checkIoUnitOk (label : String) (actual : Except IO.Error Unit) : Assertion :=
   match actual with
   | .ok () => { label := label, ok := true, detail := "actual=ok(())" }
@@ -367,15 +359,15 @@ private structure HookRunResults where
 
 private def hookSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error HookRunResults := do
-  let spawn ← hookEAsync hooks.spawnFn
-  let readReady ← hookEAsync (hooks.readLineFn none)
-  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
-  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
-  let _ ← hookEAsync hooks.closeStdinFn
-  let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
-  let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let writeLate ← hookEAsync (hooks.writeFn (utf8 "late\n"))
-  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readDrainResult ← hooks.readLine (some 5000)
+  let readDrainEof ← hooks.readLine (some 5000)
+  let writeLate ← hooks.write (utf8 "late\n")
+  let terminate ← captureRaiseError hooks.terminate
   pure
     { spawn := spawn
       readReady := readReady
@@ -392,8 +384,8 @@ private structure RefusalResults where
 
 private def refusalSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error RefusalResults := do
-  let writeBeforeSpawn ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
-  let readBeforeSpawn ← hookEAsync (hooks.readLineFn none)
+  let writeBeforeSpawn ← hooks.write (utf8 "trigger\n")
+  let readBeforeSpawn ← hooks.readLine none
   pure
     { writeBeforeSpawn := writeBeforeSpawn
       readBeforeSpawn := readBeforeSpawn }
@@ -475,14 +467,14 @@ private structure TeardownCycleResults where
 
 private def teardownCycle (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error TeardownCycleResults := do
-  let spawn ← hookEAsync hooks.spawnFn
-  let readReady ← hookEAsync (hooks.readLineFn none)
-  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
-  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
-  let _ ← hookEAsync hooks.closeStdinFn
-  let readDrainResult ← hookEAsync (hooks.readLineFn (some 5000))
-  let readDrainEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readDrainResult ← hooks.readLine (some 5000)
+  let readDrainEof ← hooks.readLine (some 5000)
+  let terminate ← captureRaiseError hooks.terminate
   pure
     { spawn := spawn
       readReady := readReady
@@ -618,14 +610,14 @@ private structure TailSequenceResults where
 
 private def tailSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error TailSequenceResults := do
-  let spawn ← hookEAsync hooks.spawnFn
-  let readReady ← hookEAsync (hooks.readLineFn none)
-  let writeTrigger ← hookEAsync (hooks.writeFn (utf8 "trigger\n"))
-  let readNegotiate ← hookEAsync (hooks.readLineFn (some 5000))
-  let _ ← hookEAsync hooks.closeStdinFn
-  let readTail ← hookEAsync (hooks.readLineFn (some 5000))
-  let readEof ← hookEAsync (hooks.readLineFn (some 5000))
-  let terminate ← captureRaiseError (hookEAsync hooks.terminateFn)
+  let spawn ← hooks.spawn
+  let readReady ← hooks.readLine none
+  let writeTrigger ← hooks.write (utf8 "trigger\n")
+  let readNegotiate ← hooks.readLine (some 5000)
+  let _ ← hooks.closeStdin
+  let readTail ← hooks.readLine (some 5000)
+  let readEof ← hooks.readLine (some 5000)
+  let terminate ← captureRaiseError hooks.terminate
   pure
     { spawn := spawn
       readReady := readReady
@@ -961,7 +953,7 @@ private def attachProgram (sessionId : String) (state : SessionDriverState)
     LeanIn.Task.EAsync IO.Error
       (Except SessionError SessionDriverState × Except IO.Error Unit) := do
   let attached ← captureRaiseError (attachSession hooks sessionId state)
-  let terminated ← captureRaiseError (hookEAsync hooks.terminateFn)
+  let terminated ← captureRaiseError hooks.terminate
   pure (attached, terminated)
 
 /-- Build a rehydrated driver state holding one in-flight steer under id "1" by submitting
@@ -1221,7 +1213,7 @@ private def recordWrite (hooks : HookInterface)
     (writes : IO.Ref (List ByteArray)) (bytes : ByteArray) :
     LeanIn.Task.EAsync IO.Error (Except String Unit) := do
   let _ ← ioLift (writes.modify (fun existing => existing ++ [bytes]))
-  hookEAsync (hooks.writeFn bytes)
+  hooks.write bytes
 
 private partial def readLiveUntil
     (hooks : HookInterface)
@@ -1231,7 +1223,7 @@ private partial def readLiveUntil
   | 0, skipped, _ =>
       pure (.error s!"no matching frame after {skipped} skipped line(s)")
   | fuel + 1, skipped, labels => do
-      match ← hookEAsync (hooks.readLineFn budget) with
+      match ← hooks.readLine budget with
       | .error detail => pure (.error s!"readLine failed: {detail}")
       | .ok .eof =>
           pure (.error s!"eof before matching frame after {skipped} skipped line(s)")
@@ -1256,7 +1248,7 @@ private partial def drainLiveToEof
   | 0, skipped, _ =>
       pure (.error s!"drain did not reach eof after {skipped} line(s)")
   | fuel + 1, skipped, labels => do
-      match ← hookEAsync (hooks.readLineFn (some budget)) with
+      match ← hooks.readLine (some budget) with
       | .error detail =>
           pure (.error s!"drain readLine failed after {skipped} line(s): {detail}")
       | .ok .eof => pure (.ok (skipped, labels))
@@ -1272,7 +1264,7 @@ private partial def drainLiveToEof
 private def liveSequence (hooks : HookInterface) :
     LeanIn.Task.EAsync IO.Error LiveResults := do
   let writesRef ← ioLift (IO.mkRef ([] : List ByteArray))
-  let spawn ← hookEAsync hooks.spawnFn
+  let spawn ← hooks.spawn
   let ready ←
     match spawn with
     | .error detail => pure (.error s!"spawn failed: {detail}")
@@ -1304,12 +1296,12 @@ private def liveSequence (hooks : HookInterface) :
     match writeGarbage with
     | .error detail => pure (.error s!"write garbage line failed: {detail}")
     | .ok () => readLiveUntil hooks none isParseFailure 16 0 []
-  let _ ← hookEAsync hooks.closeStdinFn
+  let _ ← hooks.closeStdin
   let drain ←
     match parseFailure with
     | .error _ => pure (.error "drain not reached")
     | .ok _ => drainLiveToEof hooks 10000 16 0 []
-  let _ ← hookEAsync hooks.terminateFn
+  let _ ← hooks.terminate
   let writes ← ioLift writesRef.get
   pure
     { spawn := spawn
@@ -1434,17 +1426,18 @@ private def runTX9 (ompPath : String) : IO Nat := do
           writesAssertion ]
 
 private def invokeHook {α : Type}
-    (register : (α → IO Unit) → (IO.Error → IO Unit) → IO Unit) :
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (entry : LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let result ← IO.mkRef (none : Option (Except IO.Error α))
-  register
-    (fun value => result.set (some (.ok value)))
+  LeanIn.Async.Machine.awaitOp push entry
+    (fun value => result.set (some value))
     (fun error => result.set (some (.error error)))
   match ← result.get with
   | some outcome => pure outcome
   | none =>
       pure (.error
-        (IO.userError "hook callback returned without resuming its continuation"))
+        (IO.userError "hook entry returned without completing synchronously"))
 
 private def checkHookTyped [BEq ε] [BEq α] (label : String)
     (actual : Except IO.Error (Except ε α)) (expected : Except ε α)
@@ -1495,16 +1488,16 @@ private def runSX1 : IO Nat := do
     [tailReady, tailNegotiate, tailPrompt] =>
       let drainTranscript := utf8 (String.intercalate "\n" drainLines ++ "\n")
       let drain ← makeStreamHooks drainTranscript
-      let spawn ← invokeHook drain.hooks.spawnFn
-      let readReady ← invokeHook (drain.hooks.readLineFn none)
-      let writeTrigger ← invokeHook (drain.hooks.writeFn (utf8 "trigger\n"))
-      let readNegotiate ← invokeHook (drain.hooks.readLineFn (some 5000))
-      let closeStdin ← invokeHook drain.hooks.closeStdinFn
-      let readDrainResult ← invokeHook (drain.hooks.readLineFn (some 5000))
-      let readDrainEof ← invokeHook (drain.hooks.readLineFn (some 5000))
-      let writeLate ← invokeHook (drain.hooks.writeFn (utf8 "late\n"))
-      let terminate ← invokeHook drain.hooks.terminateFn
-      let spawnAfterTerminate ← invokeHook drain.hooks.spawnFn
+      let spawn ← invokeHook drain.hooks.push drain.hooks.spawn
+      let readReady ← invokeHook drain.hooks.push (drain.hooks.readLine none)
+      let writeTrigger ← invokeHook drain.hooks.push (drain.hooks.write (utf8 "trigger\n"))
+      let readNegotiate ← invokeHook drain.hooks.push (drain.hooks.readLine (some 5000))
+      let closeStdin ← invokeHook drain.hooks.push drain.hooks.closeStdin
+      let readDrainResult ← invokeHook drain.hooks.push (drain.hooks.readLine (some 5000))
+      let readDrainEof ← invokeHook drain.hooks.push (drain.hooks.readLine (some 5000))
+      let writeLate ← invokeHook drain.hooks.push (drain.hooks.write (utf8 "late\n"))
+      let terminate ← invokeHook drain.hooks.push drain.hooks.terminate
+      let spawnAfterTerminate ← invokeHook drain.hooks.push drain.hooks.spawn
       let drainState ← drain.state.get
       let mainAssertions : List Assertion :=
         [ checkHookTyped "spawn succeeds" spawn (.ok ()) exceptUnitStr,
@@ -1535,8 +1528,9 @@ private def runSX1 : IO Nat := do
 
       let preSpawnTranscript := utf8 "pending\n"
       let preSpawn ← makeStreamHooks preSpawnTranscript
-      let preWrite ← invokeHook (preSpawn.hooks.writeFn (utf8 "early\n"))
-      let preRead ← invokeHook (preSpawn.hooks.readLineFn none)
+      let preWrite ← invokeHook preSpawn.hooks.push
+        (preSpawn.hooks.write (utf8 "early\n"))
+      let preRead ← invokeHook preSpawn.hooks.push (preSpawn.hooks.readLine none)
       let preState ← preSpawn.state.get
       let preSpawnAssertions : List Assertion :=
         [ checkHookTyped "write before spawn refused as frame source not spawned"
@@ -1553,12 +1547,12 @@ private def runSX1 : IO Nat := do
 
       let crTranscript := utf8 "first\r\nsecond\rthird\nfourth\r"
       let cr ← makeStreamHooks crTranscript
-      let crSpawn ← invokeHook cr.hooks.spawnFn
-      let crFirst ← invokeHook (cr.hooks.readLineFn none)
-      let crSecond ← invokeHook (cr.hooks.readLineFn none)
-      let crThird ← invokeHook (cr.hooks.readLineFn none)
-      let crEof ← invokeHook (cr.hooks.readLineFn none)
-      let crTerminate ← invokeHook cr.hooks.terminateFn
+      let crSpawn ← invokeHook cr.hooks.push cr.hooks.spawn
+      let crFirst ← invokeHook cr.hooks.push (cr.hooks.readLine none)
+      let crSecond ← invokeHook cr.hooks.push (cr.hooks.readLine none)
+      let crThird ← invokeHook cr.hooks.push (cr.hooks.readLine none)
+      let crEof ← invokeHook cr.hooks.push (cr.hooks.readLine none)
+      let crTerminate ← invokeHook cr.hooks.push cr.hooks.terminate
       let crAssertions : List Assertion :=
         [ checkHookTyped "CRLF transcript spawn succeeds" crSpawn (.ok ())
             exceptUnitStr,
@@ -1581,9 +1575,9 @@ private def runSX1 : IO Nat := do
             oversizeTranscript.size == 2097152)
           s!"defaultMaxFrameBytes={defaultMaxFrameBytes} oversizeBytes={oversizeTranscript.size}"
       let oversize ← makeStreamHooks oversizeTranscript
-      let capSpawn ← invokeHook oversize.hooks.spawnFn
-      let capRead ← invokeHook (oversize.hooks.readLineFn none)
-      let capReadAgain ← invokeHook (oversize.hooks.readLineFn (some 5000))
+      let capSpawn ← invokeHook oversize.hooks.push oversize.hooks.spawn
+      let capRead ← invokeHook oversize.hooks.push (oversize.hooks.readLine none)
+      let capReadAgain ← invokeHook oversize.hooks.push (oversize.hooks.readLine (some 5000))
       let capState ← oversize.state.get
       let capAssertions : List Assertion :=
         [ capPrecondition,
@@ -1601,14 +1595,14 @@ private def runSX1 : IO Nat := do
 
       let tailTranscript := utf8 (String.intercalate "\n" tailLines)
       let tail ← makeStreamHooks tailTranscript
-      let tailSpawn ← invokeHook tail.hooks.spawnFn
-      let tailReadReady ← invokeHook (tail.hooks.readLineFn none)
-      let tailWriteTrigger ← invokeHook (tail.hooks.writeFn (utf8 "trigger\n"))
-      let tailReadNegotiate ← invokeHook (tail.hooks.readLineFn (some 5000))
-      let tailClose ← invokeHook tail.hooks.closeStdinFn
-      let tailReadFinal ← invokeHook (tail.hooks.readLineFn (some 5000))
-      let tailReadEof ← invokeHook (tail.hooks.readLineFn (some 5000))
-      let tailTerminate ← invokeHook tail.hooks.terminateFn
+      let tailSpawn ← invokeHook tail.hooks.push tail.hooks.spawn
+      let tailReadReady ← invokeHook tail.hooks.push (tail.hooks.readLine none)
+      let tailWriteTrigger ← invokeHook tail.hooks.push (tail.hooks.write (utf8 "trigger\n"))
+      let tailReadNegotiate ← invokeHook tail.hooks.push (tail.hooks.readLine (some 5000))
+      let tailClose ← invokeHook tail.hooks.push tail.hooks.closeStdin
+      let tailReadFinal ← invokeHook tail.hooks.push (tail.hooks.readLine (some 5000))
+      let tailReadEof ← invokeHook tail.hooks.push (tail.hooks.readLine (some 5000))
+      let tailTerminate ← invokeHook tail.hooks.push tail.hooks.terminate
       let tailAssertions : List Assertion :=
         [ checkHookTyped "tail transcript spawn succeeds" tailSpawn (.ok ())
             exceptUnitStr,
@@ -1745,7 +1739,7 @@ private def runSX3 : IO Nat := do
             [ checkBool "handshake returns ok state" false
                 s!"got error({reprStr err})" ]
       | .ok (.ok handshakeState) =>
-          let closeResult ← invokeHook stream.hooks.closeStdinFn
+          let closeResult ← invokeHook stream.hooks.push stream.hooks.closeStdin
           let stateAfterClose ← stream.state.get
           let sendOutcome ← runMachineIO (fun completion =>
             Session.send.run stream.hooks handshakeState
