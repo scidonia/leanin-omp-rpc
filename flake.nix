@@ -1,5 +1,5 @@
 {
-  description = "sc-omp-rpc-lean — a model of the omp session RPC protocol for Lean 4";
+  description = "leanin-omp-rpc — a model of the omp session RPC protocol for Lean 4";
 
   inputs = {
     # nixpkgs tracks `nixos-unstable`; no revision is written here. flake.lock records the
@@ -89,7 +89,7 @@
           # LeanIn transport package under `packages/`: LeanIn's `netuv.c` includes `uv.h` and
           # links `-luv`, so a `lake build` of that package needs them present.
           devShells.default = pkgs.mkShell {
-            name = "sc-omp-rpc";
+            name = "leanin-omp-rpc";
 
             packages = [
               lean4
@@ -107,7 +107,7 @@
             ];
 
             shellHook = ''
-              printf 'sc-omp-rpc: %s\n' "$(lean --version)"
+              printf 'leanin-omp-rpc: %s\n' "$(lean --version)"
             '';
           };
         };

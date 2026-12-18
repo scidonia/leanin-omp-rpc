@@ -1,10 +1,9 @@
 import OmpRpc.Session
 import OmpRpc.Spawn
 import OmpRpc.Wire
-import OmpRpcTransport.LeanIn.Child
+import OmpRpcTransport.LeanIn.Runner
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
-import LeanIn.Sched.Executor
 import LeanIn.Net.BufReader
 import LeanIn.Net.Pipe
 import LeanIn.Net.SelfStdio
@@ -258,27 +257,9 @@ private async def drive (ops : HookInterface) (push : LeanIn.Task.Item → BaseI
             await (Session.teardown.run ops 10000 settled)
           return 0
 
-/-- Build the hooks over spawn options carrying the optional model argument, run the drive
-machine under a carrier loop on a single-worker executor, and exit 0 on success or nonzero
-with a diagnostic on any typed failure or outer `IO.Error`. -/
-def main (args : List String) : IO UInt32 := do
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let push := LeanIn.Runtime.sharedPush executor
-  let hooks ← makeHooks push (.omp { model := args.head? })
-  let prog : LeanIn.Task.EAsync IO.Error UInt32 := do
-    let captured : LeanIn.Task.EAsync IO.Error (Except SessionError UInt32) :=
-      ⟨fun k ctx => (drive hooks push).step (fun r ctx' => k (.ok r) ctx') ctx⟩
-    let result ← captured
-    match result with
-    | .ok code => pure code
-    | .error err =>
-        let _ : Unit ← LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Task.Async.ofIO (IO.eprintln s!"error: {repr err}"))
-        let _ : Unit ← hooks.terminate
-        pure 1
-  match ← LeanIn.Runtime.withCarrierLoop fun lp =>
-      LeanIn.Runtime.runOn lp executor prog with
-  | .ok code => pure code
-  | .error ioErr =>
-      IO.eprintln s!"error: {ioErr}"
-      pure 1
+/-- Run the drive machine through the shared executable scaffold over spawn options
+carrying the optional model argument: the scaffold owns executor and carrier-loop setup,
+error reporting on stderr, and child finalization, and its exit status is this
+executable's status. -/
+def main (args : List String) : IO UInt32 :=
+  runExecutable (.omp { model := args.head? }) drive
