@@ -81,13 +81,18 @@ opener's terminal `prompt_result` is settlement-capable. `abort_bash`, the
 exactly-once correlation, and a cancelled `bash` submission completes once without
 disturbing the session.
 
-Over the injected `HookInterface` callbacks the machine driver spawns a frame source
+Over the injected `HookInterface` entries the machine driver spawns a frame source
 and walks the ready/negotiate handshake once (`Session.handshake`), writes bytes for
-caller commands non-blockingly (`Session.send`), and admits one incoming line per
-caller-driven `Session.pump` call. Every incoming line is read through the hook's
-mandatory line cap, decoded under the state's advertised frame limit, and stepped
-through `Session.step`; engine replies are written immediately as one encoded JSONL line
-including its trailing newline, recoverable decode failures accumulate in
+caller commands non-blockingly (`Session.send`), and admits one incoming framed line per
+caller-driven `Session.pump` call. The hook yields raw child-stdout byte chunks; line
+framing under the mandatory byte cap (`defaultMaxFrameBytes`), newline handling, and the
+lenient EOF remainder live in `SessionDriverState.framing`: each incoming chunk is
+scanned once on arrival into a queue of complete lines plus the current incomplete
+line's raw chunks, so both byte-by-byte long lines and multi-line chunks frame in
+amortized linear time. One shared framing-and-intake routine serves handshake, pump,
+waits, drain and attach. Each framed line is decoded under the state's advertised frame
+limit and stepped through `Session.step`; engine replies are written immediately as one
+encoded JSONL line including its trailing newline, recoverable decode failures accumulate in
 `SessionDriverState.parseErrors`, and engine refusals surface typed as a raised
 `SessionError`.
 
@@ -119,14 +124,15 @@ while the constructor is the submission path's own refusal.
 and `Session.restore` rebuilds the state from that JSON: the engine's frame limit, next
 correlation id, pending command and prompt tables, negotiated/capability/settled flags,
 the assembler's reassembly cap, the in-flight message assemblies, the driver-side
-submission registry, the settlement stretch and openers, and the teardown flag. Each
-in-flight assistant message travels as the wire encoding of a `message_end` frame and is
-recovered through the public frame codec. A snapshot is valid only between complete
-intakes: a state whose chunk assembler holds a pending sequence cannot be captured
-faithfully (`ChunkAssembler.pending` is private), so restore resets the assembler to
-idle at the recorded reassembly cap. The queued observation events and typed parse
-errors are ephemeral and restore empty; the accumulator is rebuilt from the recorded
-message assemblies through `apply` over `.done` events, preserving entry order.
+submission registry, the settlement stretch and openers, the teardown flag, and the
+framing state (queued complete lines and the current incomplete line's chunks). Each
+in-flight assistant message travels as the wire encoding of a `message_end` frame and
+is recovered through the public frame codec. A snapshot is valid only between complete
+intakes: a state whose chunk assembler holds a pending sequence cannot be captured faithfully
+(`ChunkAssembler.pending` is private), so restore resets the assembler to idle at the
+recorded reassembly cap. The queued observation events and typed parse errors are
+ephemeral and restore empty; the accumulator is rebuilt from the recorded message
+assemblies through `apply` over `.done` events, preserving entry order.
 Rebuilding through `.done` renumbers each restored assembly's content blocks from
 zero, so if the original stream used non-contiguous `contentIndex` values, subsequent
 deltas for that message target the renumbered blocks and the rebuilt assembly diverges;
@@ -149,85 +155,100 @@ The driver layer compiles to `async def` machines over the injected hook interfa
 a typed raise channel whose raise type is `SessionError`.
 -/
 
-/-- One result of a hook read: one capped line's bytes without its trailing newline, end
-of stream, or an expired armed deadline. -/
+/-- One result of a hook read: raw stream bytes, end of stream, or an expired armed
+deadline. -/
 inductive SessionRead where
-  /-- One line's bytes with its trailing newline stripped: a terminating `\n` and at
-  most one `\r` immediately before it are removed, while a bare `\r` stays line
-  content. -/
-  | line (bytes : ByteArray)
-  /-- The stream reached end of file, with any nonempty remainder already delivered as
-  a final line. -/
+  /-- One nonempty raw byte chunk in stream order, with no framing, cap, newline, or
+  suffix handling applied. -/
+  | chunk (bytes : ByteArray)
+  /-- The stream reached end of file. -/
   | eof
-  /-- An armed read's deadline expired before a line arrived; the deadline wraps the
-  whole single read. -/
+  /-- An armed read's deadline expired before a chunk arrived; the deadline wraps the
+  whole single chunk wait. -/
   | timedOut
   deriving BEq, Inhabited
 
-/-- The machine route's injected hook callbacks, each an IO-grounded CPS operation over a
-value continuation and an outer IO failure continuation. A `HookInterface`
-implementation supplies the transport shim contract — whatever carries the frames —
-through five operations:
+/-- The machine route's injected hook entries plus the push route that starts them. A
+`HookInterface` implementation supplies the transport contract — whatever carries the
+frames — through five machine-typed entries and a route field:
 
-- `spawnFn` spawns a frame source (or binds an already-created one) and reports
+- `push` is the executor route (`LeanIn.Task.Item → BaseIO Unit`) the guarded
+  `Task.Async` awaitable uses to start each entry; a synchronous implementation whose
+  entries complete inline supplies a non-scheduling route.
+- `spawn` spawns a frame source (or binds an already-created one) and reports
   `Except String Unit`; a refusal detail surfaces as `SessionError.spawnFailed`.
-- `writeFn` writes the given bytes verbatim to the frame sink, including a frame's
+- `write` writes the given bytes verbatim to the frame sink, including a frame's
   trailing newline, and reports `Except String Unit`; a refusal detail surfaces as
   `SessionError.writeFailed`.
-- `readLineFn` reads one capped line under the optional armed budget and reports
+- `readChunk` reads the next raw byte chunk under the optional armed budget and reports
   `Except String SessionRead`; a read-failure detail surfaces as
   `SessionError.readFailed`.
-- `closeStdinFn` closes the write side so no further bytes are written.
-- `terminateFn` tears down the frame source.
+- `closeStdin` closes the write side so no further bytes are written.
+- `terminate` tears down the frame source.
 
-Every implementation must satisfy the `readLineFn` contract:
+Every entry is a `LeanIn.Task.EAsync IO.Error` computation: its value payload carries the
+typed result or typed refusal, and its failure channel carries a raw `IO.Error` from the
+entry's step or from an item it pushes. The `HookOp` operation type and the private
+`Awaitable` instance below route each consumer operation through
+`LeanIn.Async.Machine.awaitOp ops.push`, mapping an entry's `.error ioErr` to the
+machine's failure channel and resuming with the value on `.ok`.
 
-- Mandatory cap: every implementation reads under the mandatory cap `defaultMaxFrameBytes`,
-  the wire protocol's default maximum frame size; a line that reaches the cap without a
-  newline is refused as a typed read failure and never retried.
-- Suffix retention: the implementation owns suffix retention across reads, so bytes
-  delivered past a line terminator belong to the next read without a separate line
-  buffer or pending list.
-- Trailing newline: the returned line's bytes exclude its trailing newline; a `\r\n`
-  terminator has both bytes stripped while a bare `\r` is preserved as line content.
-- End of stream (lenient policy): at end of stream a nonempty remainder is delivered as
-  one final line, byte-for-byte, and subsequent reads report `eof`; an empty remainder
-  reports `eof` directly.
-- Armed budget: an armed read's budget wraps the whole single read — not each refill —
-  in one deadline, and expiry before a line arrives yields `SessionRead.timedOut`; an
-  unarmed read has no deadline.
+Every implementation must satisfy the `readChunk` contract:
+
+- Raw chunk delivery: each call yields the next nonempty raw byte chunk in stream order;
+  an implementation has no line buffer, no newline stripping, no suffix retention, and no
+  read cap. An empty chunk is no progress and is re-read.
+- End of stream: at stream end the hook reports `eof`, and subsequent reads report `eof`
+  again. Any buffered unterminated remainder is delivered by the driver's framing state
+  byte-for-byte as a final line before a later read observes `eof`.
+- Armed budget: an armed read's budget wraps the whole single wait for the next chunk
+  (one hook call, not each underlying carrier refill) in one deadline, and expiry before
+  a chunk arrives yields `SessionRead.timedOut`; an unarmed read has no deadline.
 - Typed failures: a read failure is the `Except` error's detail string, never a
   `SessionRead` value.
 
-The callbacks are called sequentially by the driver; no concurrent per-direction
-operation is required or observable. -/
+The entries are invoked sequentially by the driver; no concurrent per-direction operation
+is required or observable. -/
 structure HookInterface where
-  spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  writeFn :
-    ByteArray → (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  readLineFn :
-    Option Nat → (Except String SessionRead → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  closeStdinFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
-  terminateFn : (Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit
+  push : LeanIn.Task.Item → BaseIO Unit
+  spawn : LeanIn.Task.EAsync IO.Error (Except String Unit)
+  write : ByteArray → LeanIn.Task.EAsync IO.Error (Except String Unit)
+  readChunk : Option Nat → LeanIn.Task.EAsync IO.Error (Except String SessionRead)
+  closeStdin : LeanIn.Task.EAsync IO.Error Unit
+  terminate : LeanIn.Task.EAsync IO.Error Unit
 
 /-- The typed operation GADT for `HookInterface`; each constructor carries its hook's
 value-channel result type. -/
 private inductive HookOp : Type → Type where
   | spawn : HookOp (Except String Unit)
   | write : ByteArray → HookOp (Except String Unit)
-  | readLine : Option Nat → HookOp (Except String SessionRead)
+  | readChunk : Option Nat → HookOp (Except String SessionRead)
   | closeStdin : HookOp Unit
   | terminate : HookOp Unit
 
+/-- Route one hook entry through the guarded LeanIn `Task.Async` awaitable on `push`,
+resuming the machine with the entry's value and delivering a raw `IO.Error` from the
+entry's failure channel to the machine failure channel. -/
+private def awaitHook {R : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (task : LeanIn.Task.EAsync IO.Error R)
+    (resume : R → IO Unit) (fail : IO.Error → IO Unit) : IO Unit :=
+  LeanIn.Async.Machine.awaitOp push task
+    (fun result =>
+      match result with
+      | .ok value => resume value
+      | .error ioErr => fail ioErr)
+    fail
+
 /-- Awaitable classification for the hook operations, routing each `HookOp` to its
-callback on the injected `HookInterface`. -/
+entry on the injected `HookInterface` through the guarded `Task.Async` awaitable. -/
 private instance : LeanIn.Async.Machine.Awaitable HookInterface (HookOp α) α where
   await
-    | ops, .spawn, resume, fail => ops.spawnFn resume fail
-    | ops, .write bytes, resume, fail => ops.writeFn bytes resume fail
-    | ops, .readLine budget, resume, fail => ops.readLineFn budget resume fail
-    | ops, .closeStdin, resume, fail => ops.closeStdinFn resume fail
-    | ops, .terminate, resume, fail => ops.terminateFn resume fail
+    | ops, .spawn, resume, fail => awaitHook ops.push ops.spawn resume fail
+    | ops, .write bytes, resume, fail => awaitHook ops.push (ops.write bytes) resume fail
+    | ops, .readChunk budget, resume, fail =>
+        awaitHook ops.push (ops.readChunk budget) resume fail
+    | ops, .closeStdin, resume, fail => awaitHook ops.push ops.closeStdin resume fail
+    | ops, .terminate, resume, fail => awaitHook ops.push ops.terminate resume fail
 
 /-- Lifecycle of one submission in the driver-side completion registry. -/
 inductive SubmissionState where
@@ -476,10 +497,29 @@ inductive SessionRequest where
   | get_messages_page (params : GetMessagesPageParams)
   deriving BEq, Inhabited
 
+/-- Driver-owned line-framing state: complete framed lines queued for delivery and the
+current incomplete line's raw byte chunks. Each arriving raw chunk is scanned once and
+split into ready lines plus a trailing partial line, so both byte-by-byte long lines and
+multi-line chunks frame in amortized linear time with no remaining-suffix copy or rescan
+per line. It is plain immutable data and is serialized by `Session.snapshot`/
+`Session.restore`. -/
+structure SessionFraming where
+  /-- Complete framed lines ready for delivery in stream order; the head is next. -/
+  ready : List ByteArray := []
+  /-- Chunks of the current incomplete line, newest first; stream order is the reverse
+  of this list. The line's first `min buffered defaultMaxFrameBytes` bytes contain no
+  newline. -/
+  chunks : List ByteArray := []
+  /-- Total byte count of the current incomplete line across `chunks`. -/
+  buffered : Nat := 0
+  deriving BEq, Inhabited
+
 /-- The session driver's running state, a plain public data record. -/
 structure SessionDriverState where
   /-- The wrapped pure engine state. -/
   engine : EngineState := EngineState.new
+  /-- Queued complete lines and the current incomplete line's chunks; empty by default. -/
+  framing : SessionFraming := {}
   /-- Driver-side completion registry: correlation id to the submitted command and its
   completion lifecycle. -/
   submissions : List (String × SubmissionRecord) := []
@@ -496,8 +536,8 @@ structure SessionDriverState where
   parseErrors : List WireError := []
   deriving BEq, Inhabited
 
-/-- A fresh driver state wrapping a fresh engine state with an empty registry, an
-empty event queue, no open stretch, and no teardown recorded. -/
+/-- A fresh driver state wrapping a fresh engine state with empty framing, an empty
+registry, an empty event queue, no open stretch, and no teardown recorded. -/
 def SessionDriverState.new : SessionDriverState := {}
 
 /-- What one `Session.step` observed, what replies it wants sent, and the next state. -/
@@ -1159,6 +1199,117 @@ def step (state : SessionDriverState) (frame : Frame) :
 private def unarmedTimeoutDetail : String :=
   "read hook returned timedOut for an unarmed read"
 
+private def capFailureDetail (buffered : Nat) : String :=
+  s!"line exceeded the read cap of {defaultMaxFrameBytes} bytes at buffered size \
+    {buffered} without a newline"
+
+private def concatChunks (chunks : List ByteArray) : ByteArray :=
+  ByteArray.mk ((chunks.toArray.map (fun chunk => chunk.data)).flatten)
+
+private partial def findNewlineFrom (bytes : ByteArray) (i stop : Nat) : Option Nat :=
+  if i >= stop || i >= bytes.size then
+    none
+  else if bytes.get! i == 0x0A then
+    some i
+  else
+    findNewlineFrom bytes (i + 1) stop
+
+private def stripLineCR (rawLine : ByteArray) : ByteArray :=
+  if rawLine.size > 0 && rawLine.get! (rawLine.size - 1) == 0x0D then
+    rawLine.extract 0 (rawLine.size - 1)
+  else
+    rawLine
+
+/-- Scan one arriving raw chunk left to right once and split it into complete framed
+lines (newest-first in `linesRev` while collecting) plus a trailing incomplete line's
+chunks. `pos` advances past each newline; each line's bytes are sliced once and the
+remaining suffix is never copied or rescanned per line. Scanning a line stops once its
+first `cap` bytes contain no newline, retaining the rest of the chunk for the cap
+refusal. -/
+private partial def frameChunkFrom (cap : Nat) (bytes : ByteArray) (pos : Nat)
+    (partialChunks : List ByteArray) (buffered : Nat) (linesRev : List ByteArray) :
+    SessionFraming :=
+  if pos >= bytes.size then
+    { ready := linesRev.reverse, chunks := partialChunks, buffered := buffered }
+  else
+    let room := cap - buffered
+    let localStop := min (bytes.size - pos) room
+    match findNewlineFrom bytes pos (pos + localStop) with
+    | some nl =>
+        let headPart := bytes.extract pos nl
+        let rawLine :=
+          if partialChunks.isEmpty then
+            headPart
+          else
+            let lineChunks :=
+              partialChunks.reverse ++ (if headPart.isEmpty then [] else [headPart])
+            concatChunks lineChunks
+        frameChunkFrom cap bytes (nl + 1) [] 0 (stripLineCR rawLine :: linesRev)
+    | none =>
+        let remaining := if pos == 0 then bytes else bytes.extract pos bytes.size
+        { ready := linesRev.reverse
+          chunks := remaining :: partialChunks
+          buffered := buffered + remaining.size }
+
+/-- Split one incoming raw chunk into the framing state's queued complete lines and
+trailing incomplete line. Called only while `framing.ready` is empty, as `frameNext`
+drains queued lines before reading a hook chunk. -/
+private def frameChunk (cap : Nat) (framing : SessionFraming) (bytes : ByteArray) :
+    SessionFraming :=
+  frameChunkFrom cap bytes 0 framing.chunks framing.buffered []
+
+/-- Take the whole partial-line remainder byte-for-byte as the final line at end of
+stream and clear the partial-line buffer. -/
+private def takeRemainderLine (state : SessionDriverState) :
+    ByteArray × SessionDriverState :=
+  let bytes := concatChunks state.framing.chunks.reverse
+  (bytes, { state with framing :=
+    { ready := state.framing.ready, chunks := [], buffered := 0 } })
+
+/-- One line-framing outcome: a framed line's bytes, end of stream, or an expired armed
+deadline. -/
+private inductive FrameRead where
+  | line (bytes : ByteArray)
+  | eof
+  | timedOut
+
+/-- Frame the next line from the state's framing queue, reading raw chunks through the
+hook only when no complete line is queued. Queued complete lines are always consumed
+before another hook read; each new chunk is scanned once on arrival into queued lines
+plus a trailing incomplete line buffered for later chunks or EOF. -/
+private async def frameNext (ops : HookInterface) (budget : Option Nat)
+    (state : SessionDriverState) : FrameRead × SessionDriverState raises SessionError := do
+  let cap := defaultMaxFrameBytes
+  match state.framing.ready with
+  | line :: rest =>
+      return (.line line, { state with framing := { state.framing with ready := rest } })
+  | [] =>
+      if state.framing.buffered >= cap then
+        throw (.readFailed (capFailureDetail state.framing.buffered))
+      else
+        let r : Except String SessionRead :=
+          await (LeanIn.Async.Machine.awaitOp ops (HookOp.readChunk budget))
+        match r with
+        | .error detail => throw (.readFailed detail)
+        | .ok .eof =>
+            if state.framing.buffered == 0 then
+              return (.eof, state)
+            else
+              let remainder := takeRemainderLine state
+              return (.line remainder.1, remainder.2)
+        | .ok .timedOut =>
+            match budget with
+            | some _ => return (.timedOut, state)
+            | none => throw (.readFailed unarmedTimeoutDetail)
+        | .ok (.chunk bytes) =>
+            if bytes.isEmpty then
+              let state := { state with framing := state.framing }
+              recurse
+            else
+              let framing := frameChunk cap state.framing bytes
+              let state := { state with framing := framing }
+              recurse
+
 /-- Write encoded frames one at a time, one complete JSONL line including its trailing
 newline per hook write, stopping at the first failure by raising
 `SessionError.writeFailed`. -/
@@ -1176,34 +1327,57 @@ private async def writeFrames (ops : HookInterface) (frames : List Frame) :
           let frames := rest
           recurse
 
-/-- Walk the ready/negotiate handshake one unarmed read at a time until the engine has
-negotiated and the negotiate reply is correlated (no pending command left); each engine
-reply is written immediately. -/
+/-- One shared intake outcome: one framed line decoded, stepped, and its engine replies
+written; a recoverable decode failure; end of stream; or an armed timeout. -/
+private inductive IntakeOutcome where
+  | line (events : List SessionEvent) (replies : List Frame)
+  | parseError (error : WireError)
+  | eof
+  | timedOut
+
+/-- Shared framing + decode + engine step + immediate reply-write intake used by every
+Session read loop. -/
+private async def intakeOnce (ops : HookInterface) (budget : Option Nat)
+    (state : SessionDriverState) : IntakeOutcome × SessionDriverState raises SessionError := do
+  let framed : FrameRead × SessionDriverState :=
+    await (frameNext.run ops budget state)
+  let state := framed.2
+  match framed.1 with
+  | .eof => return (.eof, state)
+  | .timedOut => return (.timedOut, state)
+  | .line bytes =>
+      match decodeFrame state.engine.maxFrameBytes bytes with
+      | .error error =>
+          return (.parseError error,
+            { state with parseErrors := state.parseErrors ++ [error] })
+      | .ok frame =>
+          match Session.step state frame with
+          | .error error => throw error
+          | .ok stepped =>
+              let _written : Unit :=
+                await (writeFrames.run ops stepped.replies)
+              return (.line stepped.events stepped.replies, stepped.state)
+
+/-- Walk the ready/negotiate handshake one unarmed framed intake at a time until the
+engine has negotiated and the negotiate reply is correlated (no pending command left);
+each engine reply is written immediately. -/
 private async def handshakeLoop (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if state.engine.negotiated && state.engine.pendingCommands.isEmpty then
     return state
   else
-    let r : Except String SessionRead :=
-      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
-    match r with
-    | .error detail => throw (.readFailed detail)
-    | .ok .eof =>
+    let outcome : IntakeOutcome × SessionDriverState :=
+      await (intakeOnce.run ops none state)
+    match outcome.1 with
+    | .eof =>
         throw (.readFailed "end of stream before handshake completed")
-    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
-    | .ok (.line bytes) =>
-        match decodeFrame state.engine.maxFrameBytes bytes with
-        | .error error =>
-            let state := { state with parseErrors := state.parseErrors ++ [error] }
-            recurse
-        | .ok frame =>
-            match Session.step state frame with
-            | .error error => throw error
-            | .ok stepped =>
-                let _written : Unit :=
-                  await (writeFrames.run ops stepped.replies)
-                let state := stepped.state
-                recurse
+    | .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .parseError _ =>
+        let state := outcome.2
+        recurse
+    | .line _ _ =>
+        let state := outcome.2
+        recurse
 
 /-- Spawn the frame source and walk the ready/negotiate handshake once over the
 injected hooks. A spawn failure raises `SessionError.spawnFailed` without running any
@@ -1235,31 +1409,24 @@ async def send (ops : HookInterface) (state : SessionDriverState)
       | .error detail => throw (.writeFailed detail)
       | .ok () => return next
 
-/-- Admit one incoming line over the hooks: an unarmed read, decoded under the state's
-advertised frame limit and stepped through `Session.step`, with every engine reply
-written immediately. A single-line decode failure is recoverable and accumulates in
-`parseErrors`; an engine refusal raises `SessionError.engineFailed`; EOF returns `.eof`
-so the caller decides whether the loop ends. -/
+/-- Admit one incoming framed line over the hooks: consume a buffered complete line
+first, otherwise read raw chunks under the driver's framing state, decode the framed
+line under the state's advertised frame limit, and step it through `Session.step` with
+every engine reply written immediately. A single-line decode failure is recoverable and
+accumulates in `parseErrors`; an engine refusal raises `SessionError.engineFailed`; EOF
+returns `.eof` with the state's framing unchanged so the caller decides whether the loop
+ends. -/
 async def pump (ops : HookInterface) (state : SessionDriverState) :
     (SessionPump × SessionDriverState) raises SessionError := do
-  let r : Except String SessionRead :=
-    await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
-  match r with
-  | .error detail => throw (.readFailed detail)
-  | .ok .eof => return (.eof, state)
-  | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
-  | .ok (.line bytes) =>
-      match decodeFrame state.engine.maxFrameBytes bytes with
-      | .error error =>
-          return (.parseError error,
-            { state with parseErrors := state.parseErrors ++ [error] })
-      | .ok frame =>
-          match Session.step state frame with
-          | .error error => throw error
-          | .ok stepped =>
-              let _written : Unit :=
-                await (writeFrames.run ops stepped.replies)
-              return (.line stepped.events stepped.replies, stepped.state)
+  let outcome : IntakeOutcome × SessionDriverState :=
+    await (intakeOnce.run ops none state)
+  match outcome.1 with
+  | .eof => return (.eof, outcome.2)
+  | .timedOut => throw (.readFailed unarmedTimeoutDetail)
+  | .parseError error =>
+      return (.parseError error, outcome.2)
+  | .line events replies =>
+      return (.line events replies, outcome.2)
 
 /-! ## Event wait combinators -/
 
@@ -1396,25 +1563,17 @@ stepped, and answered like intake (recoverable decode failures accumulate; engin
 questions raise typed). -/
 private async def drainToEof (ops : HookInterface) (budget : Nat)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
-  let r : Except String SessionRead :=
-    await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine (some budget)))
-  match r with
-  | .error detail => throw (.readFailed detail)
-  | .ok .eof => return state
-  | .ok .timedOut => throw (.shutdownDeadlineExpired)
-  | .ok (.line bytes) =>
-      match decodeFrame state.engine.maxFrameBytes bytes with
-      | .error error =>
-          let state := { state with parseErrors := state.parseErrors ++ [error] }
-          recurse
-      | .ok frame =>
-          match Session.step state frame with
-          | .error error => throw error
-          | .ok stepped =>
-              let _written : Unit :=
-                await (writeFrames.run ops stepped.replies)
-              let state := stepped.state
-              recurse
+  let outcome : IntakeOutcome × SessionDriverState :=
+    await (intakeOnce.run ops (some budget) state)
+  match outcome.1 with
+  | .eof => return outcome.2
+  | .timedOut => throw (.shutdownDeadlineExpired)
+  | .parseError _ =>
+      let state := outcome.2
+      recurse
+  | .line _ _ =>
+      let state := outcome.2
+      recurse
 
 /-- Tear down the frame source once the final settlement stretch has closed.
 
@@ -1470,65 +1629,49 @@ private def bindVerified (bindId sessionId : String) (events : List SessionEvent
           | none => false
     | _ => false
 
-/-- Read unarmed lines one at a time until the freshly spawned frame source's `ready`
-frame renegotiates the protocol on the rehydrated state, decoding, stepping, and
-writing engine replies like intake. Recoverable decode failures accumulate in
+/-- Read unarmed framed intakes one at a time until the freshly spawned frame source's
+`ready` frame renegotiates the protocol on the rehydrated state, decoding, stepping,
+and writing engine replies like intake. Recoverable decode failures accumulate in
 `parseErrors`; read failures, EOF, and engine refusals raise typed. -/
 private async def attachNegotiateLoop (ops : HookInterface) (state : SessionDriverState) :
     SessionDriverState raises SessionError := do
   if state.engine.negotiated then
     return state
   else
-    let r : Except String SessionRead :=
-      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
-    match r with
-    | .error detail => throw (.readFailed detail)
-    | .ok .eof =>
+    let outcome : IntakeOutcome × SessionDriverState :=
+      await (intakeOnce.run ops none state)
+    match outcome.1 with
+    | .eof =>
         throw (.readFailed "end of stream before attach negotiation completed")
-    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
-    | .ok (.line bytes) =>
-        match decodeFrame state.engine.maxFrameBytes bytes with
-        | .error error =>
-            let state := { state with parseErrors := state.parseErrors ++ [error] }
-            recurse
-        | .ok frame =>
-            match Session.step state frame with
-            | .error error => throw error
-            | .ok stepped =>
-                let _written : Unit :=
-                  await (writeFrames.run ops stepped.replies)
-                let state := stepped.state
-                recurse
+    | .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .parseError _ =>
+        let state := outcome.2
+        recurse
+    | .line _ _ =>
+        let state := outcome.2
+        recurse
 
-/-- Read unarmed lines one at a time until the bind submission under `bindId` is
-finished in the driver-side completion registry, decoding, stepping, and writing engine
-replies like intake. Recoverable decode failures accumulate in `parseErrors`; read
-failures, EOF, and engine refusals raise typed. -/
+/-- Read unarmed framed intakes one at a time until the bind submission under `bindId`
+is finished in the driver-side completion registry, decoding, stepping, and writing
+engine replies like intake. Recoverable decode failures accumulate in `parseErrors`;
+read failures, EOF, and engine refusals raise typed. -/
 private async def attachBindLoop (ops : HookInterface) (bindId : String)
     (state : SessionDriverState) : SessionDriverState raises SessionError := do
   if submissionFinished bindId state then
     return state
   else
-    let r : Except String SessionRead :=
-      await (LeanIn.Async.Machine.awaitOp ops (HookOp.readLine none))
-    match r with
-    | .error detail => throw (.readFailed detail)
-    | .ok .eof =>
+    let outcome : IntakeOutcome × SessionDriverState :=
+      await (intakeOnce.run ops none state)
+    match outcome.1 with
+    | .eof =>
         throw (.readFailed "end of stream before attach bind completed")
-    | .ok .timedOut => throw (.readFailed unarmedTimeoutDetail)
-    | .ok (.line bytes) =>
-        match decodeFrame state.engine.maxFrameBytes bytes with
-        | .error error =>
-            let state := { state with parseErrors := state.parseErrors ++ [error] }
-            recurse
-        | .ok frame =>
-            match Session.step state frame with
-            | .error error => throw error
-            | .ok stepped =>
-                let _written : Unit :=
-                  await (writeFrames.run ops stepped.replies)
-                let state := stepped.state
-                recurse
+    | .timedOut => throw (.readFailed unarmedTimeoutDetail)
+    | .parseError _ =>
+        let state := outcome.2
+        recurse
+    | .line _ _ =>
+        let state := outcome.2
+        recurse
 
 /-- Attach a rehydrated driver state to a freshly spawned frame source bound to
 `sessionId`.
@@ -1544,14 +1687,14 @@ re-runs the ready/negotiate handshake against the existing pending tables, while
 other rehydrated field (`submissions`,
 `pendingCommands`, `pendingPrompts`, the settlement stretch and openers,
 `messageAssembly`, `nextId`, `settled`, `tornDown`) passes through untouched. The
-machine reads unarmed lines and writes each engine reply immediately until the engine
-has negotiated again — a dedicated loop, not `handshakeLoop`, because a rehydrated
-state may still hold in-flight pending commands.
+machine reads unarmed framed intakes and writes each engine reply immediately until the
+engine has negotiated again — a dedicated loop, not `handshakeLoop`, because a
+rehydrated state may still hold in-flight pending commands.
 
 It then submits `open_session` for `sessionId` with no session directory, provider, or
-model override, writes its frame, and reads unarmed lines — same decode/step/reply
-discipline, recoverable parse failures accumulating in `parseErrors` — until the bind
-submission's own correlation id is finished in `submissions`. The bind outcome is
+model override, writes its frame, and reads unarmed framed intakes — the same
+decode/step/reply discipline, recoverable parse failures accumulating in `parseErrors`
+— until the bind submission's own correlation id is finished in `submissions`. The bind outcome is
 verified from the state's queued events: an `open_session` completion whose decoded
 payload reports `sessionId` returns the bound state; a failure, refused completion, or a
 completion reporting another session id raises
@@ -1594,6 +1737,44 @@ private def jsonNat (n : Nat) : Lean.Json := .num (Lean.JsonNumber.fromNat n)
 
 private def jsonArray {α} (encode : α → Lean.Json) (values : List α) : Lean.Json :=
   .arr (values.map encode).toArray
+
+private def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+private def encodeHex (bytes : ByteArray) : String :=
+  bytes.data.foldl
+    (fun acc byte =>
+      let n := byte.toNat
+      (acc.push (hexDigit (n / 16))).push (hexDigit (n % 16)))
+    ""
+
+private def hexNibble (c : Char) : Option Nat :=
+  let n := c.toNat
+  if n >= 48 && n <= 57 then some (n - 48)
+  else if n >= 97 && n <= 102 then some (n - 87)
+  else if n >= 65 && n <= 70 then some (n - 55)
+  else none
+
+private def decodeHexChunk (ctx : String) (s : String) : Except String ByteArray :=
+  let rec go (cs : List Char) (acc : Array UInt8) : Except String (Array UInt8) :=
+    match cs with
+    | [] => .ok acc
+    | hi :: lo :: rest =>
+        match hexNibble hi, hexNibble lo with
+        | some high, some low =>
+            go rest (acc.push (UInt8.ofNat (high * 16 + low)))
+        | _, _ => .error s!"{ctx}: invalid hex byte in framing chunk"
+    | [_] => .error s!"{ctx}: odd-length hex framing chunk"
+  match go s.toList #[] with
+  | .ok arr => .ok (ByteArray.mk arr)
+  | .error error => .error error
+
+private def encodeFraming (framing : SessionFraming) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("ready", jsonArray (fun bytes => jsonStr (encodeHex bytes)) framing.ready),
+    ("chunks", jsonArray (fun bytes => jsonStr (encodeHex bytes)) framing.chunks),
+    ("buffered", jsonNat framing.buffered)
+  ]
 
 private def encodeSubmissionState : SubmissionState → String
   | .awaiting => "awaiting"
@@ -1719,12 +1900,27 @@ private def decodeMessageAssembly (ctx : String) (maxFrameBytes : Nat)
   | .error error =>
       .error s!"{ctx}.message: invalid encoded assistant message: {reprStr error}"
 
+private def decodeFraming (ctx : String) (j : Lean.Json) : Except String SessionFraming := do
+  let o ← decodeSnapshotObj ctx j
+  let readyStrings ← decodeSnapshotField ctx o "ready"
+    (decodeSnapshotList decodeSnapshotString)
+  let ready ← readyStrings.mapM (decodeHexChunk s!"{ctx}.ready")
+  let chunkStrings ← decodeSnapshotField ctx o "chunks"
+    (decodeSnapshotList decodeSnapshotString)
+  let chunks ← chunkStrings.mapM (decodeHexChunk s!"{ctx}.chunks")
+  let buffered ← decodeSnapshotField ctx o "buffered" decodeSnapshotNat
+  pure { ready := ready, chunks := chunks, buffered := buffered }
+
 /-- Serialize the rehydratable fields of a driver state to a JSON object: the engine's
 `maxFrameBytes`, `nextId`, `pendingCommands`, `pendingPrompts`, `negotiated`,
 `supportsBashExcludeFromContext` and `settled`; the assembler's
 `maxReassembledBytes` cap; the in-flight message assemblies (`messageId` and a
 `message_end` wire encoding of each assembled `AssistantMessage`); `submissions`
-(command and status); `stretchOpen`, `stretchOpeners` and `tornDown`.
+(command and status); `stretchOpen`, `stretchOpeners` and `tornDown`; and the framing
+state (`framing.ready` complete lines in stream order as hex-encoded bytes,
+`framing.chunks` as hex-encoded partial-line chunks in newest-first order, and
+`framing.buffered`), restored with identical queued lines, chunk boundaries and byte
+count.
 
 A snapshot is valid only between complete intakes: the chunk assembler must be idle
 (no pending chunk sequence), because `ChunkAssembler.pending` is private and the
@@ -1754,15 +1950,16 @@ def snapshot (state : SessionDriverState) : Lean.Json :=
     ("submissions", jsonArray encodeSubmission state.submissions),
     ("stretchOpen", jsonBool state.stretchOpen),
     ("stretchOpeners", jsonArray jsonStr state.stretchOpeners),
-    ("tornDown", jsonBool state.tornDown)
+    ("tornDown", jsonBool state.tornDown),
+    ("framing", encodeFraming state.framing)
   ]
 
 /-- Rebuild a driver state from the JSON object `Session.snapshot` produces. Every
 serialized field is restored in order (pending tables, submissions, message
-assemblies, stretch bookkeeping, teardown flag), each assistant message payload is
-recovered by decoding its embedded `message_end` frame under the snapshot's recorded
-`maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply` over
-`.done` events carrying the decoded messages so entry order is preserved.
+assemblies, framing state, stretch bookkeeping, teardown flag), each assistant message
+payload is recovered by decoding its embedded `message_end` frame under the snapshot's
+recorded `maxFrameBytes` frame limit, and the accumulator is rebuilt by folding `apply`
+over `.done` events carrying the decoded messages so entry order is preserved.
 
 The queued observation `events` and `parseErrors` are ephemeral and restore empty. The
 chunk assembler resets to idle `ChunkAssembler.new` at the recorded reassembly cap: a
@@ -1797,6 +1994,7 @@ def restore (json : Lean.Json) : Except String SessionDriverState := do
   let stretchOpeners ← decodeSnapshotField ctx o "stretchOpeners"
     (decodeSnapshotList decodeSnapshotString)
   let tornDown ← decodeSnapshotField ctx o "tornDown" decodeSnapshotBool
+  let framing ← decodeSnapshotField ctx o "framing" decodeFraming
   let messageAssembly :=
     messageAssemblies.foldl
       (fun acc entry => acc.apply entry.1 (.done .stop entry.2))
@@ -1813,6 +2011,7 @@ def restore (json : Lean.Json) : Except String SessionDriverState := do
       settled := settled
       messageAssembly := messageAssembly
     }
+    framing := framing
     submissions := submissions
     events := []
     stretchOpen := stretchOpen

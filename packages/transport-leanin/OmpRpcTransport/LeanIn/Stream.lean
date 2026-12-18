@@ -6,11 +6,11 @@ import OmpRpc.Wire
 
 A second `HookInterface` implementation that serves a session over a scripted,
 in-memory bidirectional stream: no LeanIn executor, no live clock, and no process.
-The read side consumes a scripted transcript of JSONL lines, byte-format identical to
-the fake-child fixtures under `tests/transport/fixtures/`; the write side appends each
-accepted frame to a recorded write log; `closeStdin` and `terminate` are recorded as
-lifecycle events. The callbacks deliver their continuations synchronously from plain
-`IO`.
+The read side serves the scripted transcript raw bytes, formatted like the fake-child
+fixtures under `tests/transport/fixtures/`; the write side appends each accepted frame to
+a recorded write log; `closeStdin` and `terminate` are recorded as lifecycle events. Each
+entry completes synchronously from plain `IO` through `Task.EAsync.ofAsync`; the record's
+`push` route is a non-scheduling stub because no entry schedules work.
 
 ## Public names
 
@@ -26,23 +26,23 @@ lifecycle events. The callbacks deliver their continuations synchronously from p
   (`hooks`) and the `IO.Ref StreamState` (`state`) holding the scripted stream and its
   recorded outcomes.
 - `makeStreamHooks (transcript : ByteArray) : IO StreamHooks` — builds one hooks
-  record over the given transcript bytes. The script parameter is the raw transcript,
-  delimited by `\n`, so a check can feed a fixture's contents directly.
+  record over the given transcript bytes. The script parameter is the raw transcript
+  bytes, so a check can feed a fixture's contents directly.
 
 ## State and refusal routes
 
-A fresh hooks record is not spawned: `writeFn` and `readLineFn` before `spawnFn` are
-refused with the typed detail `"frame source is not spawned"`, while `closeStdinFn`
-and `terminateFn` before spawn change no stream state (their lifecycle events are still
-logged, like every accepted call). A successful `spawnFn` marks the source spawned and
+A fresh hooks record is not spawned: `write` and `readChunk` before `spawn` are
+refused with the typed detail `"frame source is not spawned"`, while `closeStdin`
+and `terminate` before spawn change no stream state (their lifecycle events are still
+logged, like every accepted call). A successful `spawn` marks the source spawned and
 logs a `spawn` event; a repeated spawn before termination succeeds without starting
 anything new, and a spawn after termination is refused with the typed detail
 `"frame source is terminated"`.
 
-An accepted `writeFn` appends the bytes verbatim to `writeLog` and succeeds; once
-`closeStdinFn` closes the write side, a later `writeFn` is refused with the typed
-detail `"frame sink is closed"`. `closeStdinFn` does not disturb the read side, so the
-remaining transcript can still drain after close. `terminateFn` clears the spawned
+An accepted `write` appends the bytes verbatim to `writeLog` and succeeds; once
+`closeStdin` closes the write side, a later `write` is refused with the typed
+detail `"frame sink is closed"`. `closeStdin` does not disturb the read side, so the
+remaining transcript can still drain after close. `terminate` clears the spawned
 state and marks the source terminated (later writes and reads are refused as not
 spawned); repeating it changes no stream state (the repeat is still logged), and a
 terminate before spawn leaves the source unspawned so a later spawn still succeeds.
@@ -50,27 +50,23 @@ Every accepted close and terminate call is appended to `events`.
 
 ## Read contract
 
-`readLineFn` implements the `HookInterface` contract over the transcript bytes:
+`readChunk` implements the `HookInterface` contract over the transcript bytes:
 
-- Mandatory cap: reads use the cap `defaultMaxFrameBytes`, the wire protocol's default
-  maximum frame size. A line that reaches the cap without a newline is refused with the
-  typed detail `"stream line exceeded the read cap of 1048576 bytes"` (the cap value in
-  the detail) and never retried; the transcript suffix is left unconsumed.
-- Suffix retention: the hook state owns the unconsumed transcript suffix across reads,
-  so bytes after a line terminator belong to the next read without a second buffer.
-- Trailing newline: the returned line excludes its terminating `\n`; at most one `\r`
-  immediately before it is stripped as well, while a bare `\r` stays line content.
-- End of stream (lenient): at end of stream a nonempty remainder is delivered once as a
-  final line byte-for-byte (a bare `\r` at its end is preserved), and every later read
-  reports `eof`; an empty remainder reports `eof` directly.
+- Raw chunk slices: each read returns the next slice of at most 4096 unconsumed bytes
+  from `StreamState.pending` as `SessionRead.chunk`, retaining the unconsumed suffix in
+  `pending` for later reads. The hook performs no line framing, cap check, newline
+  stripping, or EOF-remainder handling; those are owned by `OmpRpc.Session`'s framing
+  state.
+- End of stream: when `pending` is empty the read sets `eofReached` and reports
+  `SessionRead.eof`; every later read also reports `eof` without consuming anything.
 - Armed budget: the `Option Nat` budget is accepted, but with instantaneous scripted
   delivery a deadline never expires, so an armed read returns the same result as an
   unarmed read and never reports `SessionRead.timedOut`.
 - Typed failures: read failures are detail strings in `Except`, never a `SessionRead`
   value.
 
-The outer `IO.Error` failure continuation of every callback is unused: the scripted
-stream operations cannot fail outside the typed value channel.
+The outer `IO.Error` failure channel of every entry is unused: the scripted stream
+operations cannot fail outside the typed value channel.
 -/
 
 /-- One recorded lifecycle hook call on a scripted stream. -/
@@ -87,7 +83,7 @@ inductive StreamEvent where
 structure StreamState where
   /-- Unconsumed transcript bytes retained across reads. -/
   pending : ByteArray := ByteArray.empty
-  /-- Whether end of stream was reached and its remainder handled. -/
+  /-- Whether end of stream was reached. -/
   eofReached : Bool := false
   /-- Whether the frame source has been spawned. -/
   spawned : Bool := false
@@ -103,34 +99,18 @@ structure StreamState where
 
 /-- A scripted stream's hook record together with the ref holding its state. -/
 structure StreamHooks where
-  /-- The `HookInterface` callbacks over the scripted stream. -/
+  /-- The `HookInterface` entries over the scripted stream. -/
   hooks : HookInterface
   /-- The ref holding the consumed transcript and recorded outcomes. -/
   state : IO.Ref StreamState
 
-/-- The mandatory line cap in bytes, mirroring the wire protocol's default maximum frame
-size (`defaultMaxFrameBytes`). A line that reaches the cap without a newline is refused
-as a typed read failure rather than retried. -/
-private def streamLineCap : Nat := defaultMaxFrameBytes
+/-- The bounded raw chunk slice size served per scripted read. -/
+private def streamChunkBytes : Nat := 4096
 
-/-- Find the first `\n` at or before `limit` bytes of `bytes`, skipping the rest. -/
-private partial def findNewlineFrom (bytes : ByteArray) (bound i : Nat) : Option Nat :=
-  if i >= bound then
-    none
-  else if bytes.get! i == 0x0A then
-    some i
-  else
-    findNewlineFrom bytes bound (i + 1)
-
-/-- Find the index of the first `\n` among the first `min limit bytes.size` bytes. -/
-private def findNewline (bytes : ByteArray) (limit : Nat) : Option Nat :=
-  findNewlineFrom bytes (min limit bytes.size) 0
-
-/-- Read one line from the scripted transcript under the mandatory cap: a found line is
-delivered without its trailing newline (`\r\n` stripped, bare `\r` preserved), a capped
-line is a typed failure without consuming the suffix, and end of stream delivers a
-nonempty remainder once as a final line before later reads report `eof`. -/
-private def readStreamLine (state : IO.Ref StreamState) (st : StreamState) :
+/-- Read the next raw slice from the scripted transcript: a nonempty slice of at most
+`streamChunkBytes` bytes is delivered as `.chunk` with the suffix retained in `pending`;
+an exhausted transcript sets `eofReached` and reports `.eof` (idempotently). -/
+private def readStreamChunk (state : IO.Ref StreamState) (st : StreamState) :
     IO (Except String SessionRead) := do
   if st.eofReached then
     pure (.ok .eof)
@@ -138,67 +118,56 @@ private def readStreamLine (state : IO.Ref StreamState) (st : StreamState) :
     state.set { st with eofReached := true }
     pure (.ok .eof)
   else
-    match findNewline st.pending streamLineCap with
-    | some index =>
-        let raw := st.pending.extract 0 index
-        let line :=
-          if raw.size > 0 && raw.get! (raw.size - 1) == 0x0D then
-            raw.extract 0 (raw.size - 1)
-          else
-            raw
-        state.set { st with pending := st.pending.extract (index + 1) st.pending.size }
-        pure (.ok (.line line))
-    | none =>
-        if st.pending.size < streamLineCap then
-          state.set { st with pending := ByteArray.empty, eofReached := true }
-          pure (.ok (.line st.pending))
-        else
-          pure (.error
-            s!"stream line exceeded the read cap of {streamLineCap} bytes")
+    let count := min streamChunkBytes st.pending.size
+    let chunk := st.pending.extract 0 count
+    let suffix := st.pending.extract count st.pending.size
+    state.set { st with pending := suffix }
+    pure (.ok (.chunk chunk))
 
 /-- Build a `HookInterface` over a scripted bidirectional stream initialized with the raw
-transcript bytes. The read side consumes the `\n`-delimited transcript, the write side
-records accepted writes, and close/terminate calls are recorded as lifecycle events. -/
+transcript bytes. The read side serves the raw transcript bytes in bounded chunks, the write
+side records accepted writes, and close/terminate calls are recorded as lifecycle events. -/
 def makeStreamHooks (transcript : ByteArray) : IO StreamHooks := do
   let state ← IO.mkRef ({ pending := transcript } : StreamState)
   let hooks : HookInterface :=
-    { spawnFn := fun resume _fail => do
+    { push := fun _ => pure ()
+    , spawn := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.terminated then
-          resume (.error "frame source is terminated")
+          pure (.error "frame source is terminated")
         else
           state.set { st with spawned := true, events := st.events ++ [.spawn] }
-          resume (.ok ())
-    , writeFn := fun bytes resume _fail => do
+          pure (.ok ()))
+    , write := fun bytes => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if !st.spawned then
-          resume (.error "frame source is not spawned")
+          pure (.error "frame source is not spawned")
         else if st.closed then
-          resume (.error "frame sink is closed")
+          pure (.error "frame sink is closed")
         else
           state.set { st with writeLog := st.writeLog ++ [bytes] }
-          resume (.ok ())
-    , readLineFn := fun _budget resume _fail => do
+          pure (.ok ()))
+    , readChunk := fun _budget => LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if !st.spawned then
-          resume (.error "frame source is not spawned")
+          pure (.error "frame source is not spawned")
         else do
-          let result ← readStreamLine state st
-          resume result
-    , closeStdinFn := fun resume _fail => do
+          let result ← readStreamChunk state st
+          pure result)
+    , closeStdin := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.spawned then
           state.set { st with closed := true, events := st.events ++ [.closeStdin] }
         else
           state.set { st with events := st.events ++ [.closeStdin] }
-        resume ()
-    , terminateFn := fun resume _fail => do
+        pure ())
+    , terminate := LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
         let st ← state.get
         if st.spawned then
           let next := { st with spawned := false, terminated := true, closed := true, events := st.events ++ [.terminate] }
           state.set next
         else
           state.set { st with events := st.events ++ [.terminate] }
-        resume ()
+        pure ())
     }
   pure { hooks := hooks, state := state }

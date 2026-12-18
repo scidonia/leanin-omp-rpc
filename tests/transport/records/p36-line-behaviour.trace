@@ -1,0 +1,17 @@
+trace-record|scenario=p36-line-behaviour|base=74200a761c72f7ae703ecb09c567488a4000e8d8|exit=0|bytes-out=1252|bytes-err=0
+trace-arg|0|.lake/build/bin/split_trace
+trace-column|label=canonicalStream|where=trace-summary|scenario=canonical-stream:arms|value=1
+trace-column|label=capRefusal|where=trace-summary|scenario=cap-refusal:arms|value=1
+trace-column|label=total|where=trace-summary|scenario=total:arms|value=2
+trace-stdout
+trace-intake|scenario=canonical-stream|phase=pump|index=1|outcome=parseError|errorTag=malformedJson
+trace-intake|scenario=canonical-stream|phase=pump|index=2|outcome=line|events=1|eventTags=completed:2:prompt
+trace-intake|scenario=canonical-stream|phase=pump|index=3|outcome=line|events=0|eventTags=
+trace-intake|scenario=canonical-stream|phase=pump|index=4|outcome=line|events=1|eventTags=completed:3:get_state
+trace-intake|scenario=canonical-stream|phase=pump|index=5|outcome=line|events=2|eventTags=promptCompleted:2:result:true:completed:none,settled
+trace-case|scenario=canonical-stream|outcome=ok|events=6|eventTags=completed:1:negotiate_protocol,completed:2:prompt,completed:3:get_state,promptCompleted:2:result:true:completed:none,settled,completed:4:get_state|parseErrors=1|parseErrorTags=malformedJson|settled=true|stretchOpen=false|tornDown=true|streamEvents=spawn,closeStdin,terminate|writes=4|writeCommands=negotiate_protocol,prompt,get_state,get_state|cleanRelease=true
+trace-summary|scenario=canonical-stream|arms=1
+trace-case|scenario=cap-refusal|outcome=error:readFailed|capMarker=true|capValue=true|detailNonEmpty=true|streamEvents=spawn|cleanRelease=true
+trace-summary|scenario=cap-refusal|arms=1
+trace-summary|scenario=total|arms=2
+trace-stderr

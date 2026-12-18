@@ -1,4 +1,4 @@
-# sc-omp-rpc-lean
+# leanin-omp-rpc
 
 A Lean 4 library for driving omp sessions over `omp --mode rpc`: a pure model of the
 protocol — the frame values, the wire codecs, and the session engine — and a concrete
@@ -33,7 +33,7 @@ pure session engine), and `OmpRpc.Session` (the async long-lived session driver,
 predicate-await combinators — `awaitEvent`, `awaitCompletion`, `awaitPromptSettlement` —
 over its event queue). The concrete
 transport ships separately under `packages/transport-leanin` as `OmpRpcTransport.LeanIn`,
-pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.21.0`.
+pinning [LeanIn](https://github.com/scidonia/leanin) at `v0.22.1`.
 
 ## Build
 

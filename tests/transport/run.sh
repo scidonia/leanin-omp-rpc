@@ -7,6 +7,8 @@ lake build fake_child
 lake build fake_wrapper
 lake build transport_trace
 lake build transport_race_trace
+lake build hook_trace
+lake build split_trace
 (cd ../../.lake/packages/leanin && lake build tracePair)
 fake_child="$PWD/.lake/build/bin/fake_child"
 fake_wrapper="$PWD/.lake/build/bin/fake_wrapper"
@@ -43,6 +45,71 @@ if ! grep -n 'finally do' ../../packages/transport-leanin/OmpRpcTransport/LeanIn
 	exit 1
 fi
 echo "transport: census ok (control matched; zero Async.«finally» references; finally do present)"
+
+shim_pattern='\b(hookEAsync|runHookAction|ioAct|captureError)\b'
+printf '%s\n' 'hookEAsync' 'runHookAction' 'ioAct' 'captureError' \
+	>"$census_dir/shim_control.txt"
+shim_control_count="$(grep -cE -- "$shim_pattern" "$census_dir/shim_control.txt" || true)"
+if [ "$shim_control_count" -ne 4 ]; then
+	echo "transport: deleted-shim census affirmative control matched $shim_control_count of 4 tokens" >&2
+	exit 1
+fi
+shim_status=0
+if shim_out="$(grep -rnE --exclude-dir=.lake -- "$shim_pattern" \
+		../../packages/transport-leanin ../../demo)"; then
+	shim_status=0
+else
+	shim_status=$?
+fi
+if [ "$shim_status" -ne 1 ]; then
+	if [ -n "$shim_out" ]; then
+		echo "$shim_out" >&2
+	fi
+	echo "transport: deleted-shim census expected zero hookEAsync/runHookAction/ioAct/captureError references in the transport package and demos (grep status $shim_status; harness census is separate)" >&2
+	exit 1
+fi
+echo "transport: deleted-shim census ok (control matched 4/4; zero hookEAsync/runHookAction/ioAct/captureError references in transport package + demos; harness census is separate)"
+
+cont_pattern='IO\.Error → IO Unit'
+old_field_pattern='\b(spawnFn|writeFn|readLineFn|closeStdinFn|terminateFn)\b'
+old_style_field='  spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit'
+printf '%s\n' "$old_style_field" >"$census_dir/struct_control.txt"
+if ! grep -nE -- "$cont_pattern" "$census_dir/struct_control.txt" >/dev/null ||
+	! grep -nE -- "$old_field_pattern" "$census_dir/struct_control.txt" >/dev/null; then
+	echo "transport: HookInterface structural check affirmative control did not match both detectors" >&2
+	exit 1
+fi
+struct_block="$(awk '
+	/^structure HookInterface where/ { inblock = 1; print; next }
+	inblock {
+		if ($0 !~ /^[[:space:]]/ && $0 != "") { exit }
+		print
+	}
+' ../../OmpRpc/Session.lean)"
+struct_fail() {
+	local reason="$1"
+	echo "transport: HookInterface structural check failed: $reason" >&2
+	echo "--- extracted HookInterface block ---" >&2
+	printf '%s\n' "$struct_block" >&2
+	echo "--- end extracted block ---" >&2
+	exit 1
+}
+if printf '%s\n' "$struct_block" | grep -nE -- "$cont_pattern" >/dev/null; then
+	struct_fail "continuation pattern IO.Error → IO Unit present"
+fi
+if printf '%s\n' "$struct_block" | grep -nE -- "$old_field_pattern" >/dev/null; then
+	struct_fail "old callback field name present"
+fi
+easync_field_count="$(printf '%s\n' "$struct_block" |
+	grep -cE '^[[:space:]]+[A-Za-z_]+[[:space:]]*:.*LeanIn\.Task\.EAsync' || true)"
+if [ "$easync_field_count" -ne 5 ]; then
+	struct_fail "expected five LeanIn.Task.EAsync field lines, found $easync_field_count"
+fi
+if ! printf '%s\n' "$struct_block" |
+	grep -nE '^[[:space:]]+push : LeanIn\.Task\.Item → BaseIO Unit' >/dev/null; then
+	struct_fail "push route field line missing"
+fi
+echo "transport: HookInterface structural check ok (control matched both; zero continuation/old-field matches; five EAsync fields and push route present)"
 
 run_pair_check() {
 	local label="$1" record="$2" expected="$3"
@@ -89,6 +156,16 @@ base="18772ee9a189f7ac2947d955759571a2beda7852"
 run_pair_check "openChild race base record" records/openchild-race-base-cps.trace \
 	"trace-pair|verdict=match|scenario=p32-openchild-race-base-cps|base=$base" \
 	.lake/build/bin/transport_race_trace .lake/build/bin/fake_child
+base="421e4c7ef6e3c239a9bd5c4096ba37aef3767394"
+run_pair_check "hooks pre-flip CPS record" records/hooks-preflip-cps.trace \
+	"trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=$base" \
+	.lake/build/bin/hook_trace .lake/build/bin/fake_child
+base="74200a761c72f7ae703ecb09c567488a4000e8d8"
+run_pair_check "line-shaped byte-stream baseline record" records/p36-line-behaviour.trace \
+	"trace-pair|verdict=match|scenario=p36-line-behaviour|base=$base" \
+	.lake/build/bin/split_trace
+
+bash split_replay_check.sh
 
 if ! omp_path="$(command -v omp)"; then
 	# No omp on PATH (e.g. CI): pass the check's skip-live flag; it runs the

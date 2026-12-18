@@ -36,12 +36,19 @@ failure for the transport checks:
 - `--close-stdin`: close the child's own stdin read end, then emit the first scripted frame
   immediately, then block forever with no further stdout writes and no exit — a deterministic
   mid-session write failure for the transport checks.
+- `--split`: the same fixture-line serving as the default mode, but every emitted frame's bytes
+  are written in multiple explicit stdout writes using cycling chunk sizes `1, 2, 3, 5, 8` and a
+  separate write for its terminator, splitting a CRLF terminator between `\r` and `\n`, flushing
+  after each write. It exercises byte-split pipe delivery without any clock, randomness, network,
+  or model.
 
 Errors are loud and exit nonzero: a missing fixture path argument, an unreadable fixture, an
 empty fixture (no first frame to emit), both `--hold` and `--drain-eof` together, combining
-`--close-stdin` with `--hold` or `--drain-eof`, combining `--oversize` or `--tail-no-newline`
-with `--hold`, `--drain-eof`, or `--close-stdin`, a failed close of the stdin read end, or a
-stdin line arriving after the script has no frame left all report to stderr and exit nonzero.
+`--split` with `--hold`, `--drain-eof`, `--tail-no-newline`, `--close-stdin`, or `--oversize`,
+combining `--close-stdin` with `--hold` or `--drain-eof`, combining `--oversize` or
+`--tail-no-newline` with `--hold`, `--drain-eof`, or `--close-stdin`, a failed close of the stdin
+read end, or a stdin line arriving after the script has no frame left all report to stderr and
+exit nonzero.
 -/
 
 /-- What happens when stdin reaches end of file. -/
@@ -65,6 +72,7 @@ private structure Options where
   closeStdin : Bool := false
   oversize : Bool := false
   tailNoNewline : Bool := false
+  split : Bool := false
 
 /-- The oversized line's payload length in bytes (2 MiB of `'a'`). -/
 private def oversizeLineBytes : Nat := 2097152
@@ -77,10 +85,47 @@ private def fixtureLines (text : String) : List String :=
   | "" :: rest => rest.reverse
   | _ => parts
 
-/-- Emit one frame with its trailing newline and flush stdout. -/
-private def emitFrame (stdout : IO.FS.Stream) (frame : String) : IO Unit := do
-  stdout.putStr (frame ++ "\n")
-  stdout.flush
+/-- Chunk widths cycled by `--split` emission, in bytes. -/
+private def splitChunkSizes : List Nat := [1, 2, 3, 5, 8]
+
+/-- Write `bytes` from `offset` in explicit chunks cycling through `sizes`, flushing after
+each write. -/
+private partial def emitChunkedBytes (stdout : IO.FS.Stream) (bytes : ByteArray)
+    (offset : Nat) (sizes : List Nat) : IO Unit := do
+  if offset >= bytes.size then
+    pure ()
+  else
+    match sizes with
+    | [] => emitChunkedBytes stdout bytes offset splitChunkSizes
+    | size :: rest =>
+        let count := min size (bytes.size - offset)
+        stdout.write (bytes.extract offset (offset + count))
+        stdout.flush
+        emitChunkedBytes stdout bytes (offset + count) rest
+
+/-- Emit one frame in byte-split writes: the frame body in cycling chunk lengths and the
+terminator in its own write, with a CRLF terminator split between `\r` and `\n`. -/
+private def emitSplitFrame (stdout : IO.FS.Stream) (frame : String) : IO Unit := do
+  let bytes := String.toUTF8 frame
+  if bytes.size > 0 && bytes.get! (bytes.size - 1) == 0x0D then
+    emitChunkedBytes stdout (bytes.extract 0 (bytes.size - 1)) 0 splitChunkSizes
+    stdout.write (ByteArray.mk #[0x0D])
+    stdout.flush
+    stdout.write (ByteArray.mk #[0x0A])
+    stdout.flush
+  else
+    emitChunkedBytes stdout bytes 0 splitChunkSizes
+    stdout.write (ByteArray.mk #[0x0A])
+    stdout.flush
+
+/-- Emit one frame with its trailing newline and flush stdout, either in one write or in the
+`--split` byte-chunk emission form. -/
+private def emitFrame (split : Bool) (stdout : IO.FS.Stream) (frame : String) : IO Unit := do
+  if split then
+    emitSplitFrame stdout frame
+  else
+    stdout.putStr (frame ++ "\n")
+    stdout.flush
 
 /-- Emit every remaining scripted frame except the last with its trailing newline and flush
 after each write, then emit the last frame without its trailing newline and flush. -/
@@ -90,7 +135,7 @@ private partial def emitTail (stdout : IO.FS.Stream) : List String → IO Unit
       stdout.putStr last
       stdout.flush
   | frame :: rest => do
-      emitFrame stdout frame
+      emitFrame false stdout frame
       emitTail stdout rest
 
 /-- Sleep forever, keeping the process alive without busy spinning until it is killed. -/
@@ -115,6 +160,7 @@ private partial def parseArgs (args : List String) (opts : Options) :
   | "--close-stdin" :: rest => parseArgs rest { opts with closeStdin := true }
   | "--oversize" :: rest => parseArgs rest { opts with oversize := true }
   | "--tail-no-newline" :: rest => parseArgs rest { opts with tailNoNewline := true }
+  | "--split" :: rest => parseArgs rest { opts with split := true }
   | "--mode" :: value :: rest =>
       if value.startsWith "-" then parseArgs (value :: rest) opts
       else parseArgs rest opts
@@ -128,8 +174,8 @@ private partial def parseArgs (args : List String) (opts : Options) :
         | some _ => parseArgs rest opts
 
 /-- Read stdin line by line; emit one scripted frame per line, then apply the EOF mode. -/
-private partial def serve (stdin stdout : IO.FS.Stream) (mode : EofMode) :
-    List String → IO Unit
+private partial def serve (stdin stdout : IO.FS.Stream) (mode : EofMode)
+    (split : Bool) : List String → IO Unit
   | [] => do
       let line ← stdin.getLine
       if line.isEmpty then
@@ -148,13 +194,13 @@ private partial def serve (stdin stdout : IO.FS.Stream) (mode : EofMode) :
         | .normal => pure ()
         | .hold => blockForever
         | .drainEof => do
-            emitFrame stdout frame
+            emitFrame split stdout frame
             for remaining in rest do
-              emitFrame stdout remaining
+              emitFrame split stdout remaining
         | .tailNoNewline => emitTail stdout (frame :: rest)
       else do
-        emitFrame stdout frame
-        serve stdin stdout mode rest
+        emitFrame split stdout frame
+        serve stdin stdout mode split rest
 
 def main (args : List String) : IO UInt32 := do
   match parseArgs args {} with
@@ -167,7 +213,12 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln "fake_child: missing fixture path argument"
           pure 2
       | some path =>
-          if opts.hold && opts.drainEof then do
+          if opts.split && (opts.hold || opts.drainEof || opts.tailNoNewline ||
+              opts.closeStdin || opts.oversize) then do
+            IO.eprintln
+              "fake_child: --split cannot be combined with --hold, --drain-eof, --tail-no-newline, --close-stdin, or --oversize"
+            pure 2
+          else if opts.hold && opts.drainEof then do
             IO.eprintln "fake_child: --hold and --drain-eof cannot be combined"
             pure 2
           else if opts.closeStdin && (opts.hold || opts.drainEof) then do
@@ -196,7 +247,7 @@ def main (args : List String) : IO UInt32 := do
                 let stdout ← IO.getStdout
                 if opts.closeStdin then do
                   if ← closeStdinFd then do
-                    emitFrame stdout first
+                    emitFrame false stdout first
                     blockForever
                     pure 0
                   else do
@@ -204,8 +255,8 @@ def main (args : List String) : IO UInt32 := do
                     pure 2
                 else do
                   if opts.oversize then
-                    emitFrame stdout (String.mk (List.replicate oversizeLineBytes 'a'))
-                  emitFrame stdout first
+                    emitFrame false stdout (String.mk (List.replicate oversizeLineBytes 'a'))
+                  emitFrame opts.split stdout first
                   let stdin ← IO.getStdin
-                  serve stdin stdout mode rest
+                  serve stdin stdout mode opts.split rest
                   pure 0

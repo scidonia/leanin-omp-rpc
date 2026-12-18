@@ -11,49 +11,103 @@ TX14–TX15 drive `.custom` spawn plans through the scripted `fake_wrapper` fixt
 (which records the exact argv and environment it received and execs the fake child) via
 `runSession` and `makeHooks`, TX16 drives a `.custom` missing-program spawn failure
 through `runSession`, and TX17 drives `Session.attach` over plan-built hooks from a
-`.custom` plan through `fake_wrapper`, pinning the attach composition; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
+`.custom` plan through `fake_wrapper`, pinning the attach composition; TX9 drives the public `HookInterface` entries against the live `omp --mode rpc` binary
 with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
 (`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
-SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
+SX1 drives the returned entries directly, and SX2–SX4 drive the session machines over
 the stream hooks with the hand-written fixture transcripts (and an inline oversize
-transcript). TX3 is retired with the hand-rolled JSONL
+transcript). SR1–SR2 pin the byte-split-boundary outcome: `tests/transport/SplitTraceDriver.lean`
+(`lean_exe split_trace`) drives `fixtures/canonical_stream.jsonl` and an inline oversize
+transcript through `makeStreamHooks` and the public `Session` machines, producing the
+canonical trace paired byte-exact against the immutable baseline record
+`records/p36-line-behaviour.trace`, and
+`tests/transport/SplitReplayDriver.lean` (`lean_exe split_replay`) replays the canonical
+stream under deterministic raw-chunk split schedules against that record and drives
+`runSession` over `fake_child --split` with `fixtures/split_pipe_stream.jsonl`. TX3 is
+retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, the
-seven-scenario `transport_race_trace` driver, and leanin's `tracePair` harness, runs the
-affirmative-controlled CPS-finalizer census and the committed-record `tracePair` pairings
-(see "runSession compiled-finalizer record" and "openChild delivery-versus-bracket race
-record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+seven-scenario `transport_race_trace` driver, the ten-scenario `hook_trace` driver, the
+two-scenario `split_trace` baseline driver, the `split_replay` split-boundary driver
+(built and run through `split_replay_check.sh`), and
+leanin's `tracePair` harness, runs the affirmative-controlled CPS-finalizer census, the
+affirmative-controlled deleted-shim census and `HookInterface` structural check, and the
+committed-record `tracePair` pairings including the byte-stream baseline record (see
+"runSession compiled-finalizer record",
+"openChild delivery-versus-bracket race record", "Machine-typed hook interface and
+hook trace record", and "Decision record amendment — byte-split-boundary replay (P36,
+SR1/SR2)" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
 `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
 silent; see the TX9 environment contract below).
 
+`OmpRpcTransport.LeanIn.Runner` is the package's shared executable scaffold:
+`runExecutable (plan : SpawnPlan) (drive : HookInterface → (LeanIn.Task.Item →
+BaseIO Unit) → LeanIn.Task.EAsync SessionError UInt32) : IO UInt32` builds the hooks with
+`makeHooks`, creates the single-worker executor and shared push route, runs `drive` on the
+carrier loop with a terminate finalizer awaiting `ops.terminate` on every exit path (a
+terminate failure surfaces as an outer `IO.Error` that wins over the body result), reports
+a typed `SessionError` or outer `IO.Error` to stderr with exit status 1, and otherwise
+returns the exit code `drive` produced unchanged.
+
+The transport suite is not the harness for the executable scaffold: no gate-pinned
+scenario for `runExecutable` exists in `tests/transport/`. Its focused behavior evidence is
+`nix develop "path:$PWD" -c bash demo/repl_check/run.sh` from the repository root, which
+builds both demo executables and drives the `repl` main through `runExecutable` over pipes
+against the scripted fake `omp` child with no model call; the command exits 0 and reports
+PASS for RA, REOF, RM, and RD1–RD3 (record: `demo/repl_check/repl-contract.md`).
+`session_demo`'s main uses the same entry and is build-checked only, since executing it
+drives a live model. Live-model demo runs are outside the gate. The direct stderr
+diagnostic destination and the outer `IO.Error` branch of `runExecutable` are stated in
+`Runner.lean`'s module contract rather than pinned by a gate scenario.
+
 ## Hooks-surface note
 
-The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` callback record.
+The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` entry record:
+a `push : LeanIn.Task.Item → BaseIO Unit` route field plus five machine-typed
+`LeanIn.Task.EAsync IO.Error` entries — `spawn`, `write`, `readChunk`, `closeStdin`, and
+`terminate` — with value types `Except String Unit`, `Except String Unit`,
+`Except String SessionRead`, `Unit`, and `Unit` respectively. Each entry's value payload
+carries the typed result or typed refusal; its failure channel carries a raw `IO.Error`.
+The private `HookOp` GADT and `Awaitable HookInterface (HookOp α) α` instance route each
+consumer operation through `LeanIn.Async.Machine.awaitOp ops.push`, resuming the machine
+with the entry's value and delivering an entry's `.error ioErr` to the machine's failure
+channel; the `Session` machine bodies share one framing+decode+step+write intake routine.
 `makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) : IO HookInterface`
 resolves `.omp options` through `OmpRpc.Spawn.render`, passes `.custom argv env` verbatim,
-and schedules each hook's existing `EAsync IO.Error` action through the supplied executor
-inject and delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
-`BufReader` read path, and `ChildState` are unchanged, and armed reads use one
-`LeanIn.Runtime.timeoutRaw` race over the `readLineOnce` machine (the hand-written
-`withTimeoutExcept` continuation is deleted). The private machines `pumpUntilSettled` and
+and populates the record's `push` route and compiled `async def` entries (`openChild` for
+`spawn`, `hookWrite`, `hookReadChunk`, `hookCloseStdin`, and `terminateChild` for
+`terminate`, which awaits the spawned bracket task's settlement); no CPS callback or
+two-continuation fields remain. The transport shims `hookEAsync`, `runHookAction`, and
+`ioAct` and the demos' `captureError` are deleted. The spawn bracket and `ChildState`
+are preserved; the read path is the raw stdout `ConnectedStream` chunk read (`readChunkOnce`,
+bounded at 65536 bytes, armed by one `LeanIn.Runtime.timeoutRaw` race over the single chunk
+wait) with no `BufReader`, line cap or line framing in the hook; `SessionDriverState.framing`
+owns line framing, the 1 MiB cap, suffix retention, CRLF/bare-CR handling and the EOF
+remainder. The private machines `pumpUntilSettled` and
 `driveSession` are compiled `async def ... raises SessionError` over that interface
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
 `Session.teardown.run`; `driveSession` is private, with its end-to-end behavior covered
 through `runSession` by TX14/TX16. `runSession` keeps its outer structure and typed result
-`Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
-the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The package's
+`Except SessionError SessionDriverState`. TX8/TX10/TX15 drive the entries directly through
+the same public `makeHooks` record; TX13 drives `Session.handshake`/`Session.teardown`
+over `makeHooks` through the public driver framing; TX5/TX6/TX7/TX11/TX12 drive
+`runSession`. The package's
 other `HookInterface` construction entry is
 `makeStreamHooks (transcript : ByteArray) : IO StreamHooks` from
-`OmpRpcTransport.LeanIn.Stream`: it builds the same callback record over a scripted
-in-memory bidirectional stream, delivering continuations synchronously from plain `IO`
-with no executor, live clock, or process, under the same documented `readLine` cap and
-EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive a test-local
-lifecycle machine built on the public `Session.handshake`/`Session.send`/`Session.pump`/
-`Session.teardown` machines over it (SX3 drives `Session.handshake`/`Session.send`
-step-by-step). The historical
+`OmpRpcTransport.LeanIn.Stream`: it builds synchronous
+`LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ...)` entries over a scripted in-memory
+bidirectional stream with a non-scheduling `push` route and with no executor, live clock, or
+process; its `readChunk` yields bounded raw slices of the unconsumed transcript suffix and
+`.eof` once exhausted, with no line cap or framing in the hook. SX1 drives its entries
+directly, and SX2–SX4 drive a test-local lifecycle machine built on the public
+`Session.handshake`/`Session.send`/`Session.pump`/`Session.teardown` machines over it (SX3
+drives `Session.handshake`/`Session.send` step-by-step). `tests/transport/run.sh` builds the
+ten-scenario `hook_trace` driver, pairs `records/hooks-preflip-cps.trace` against it, and
+runs the affirmative-controlled deleted-shim census and `HookInterface` structural check
+(see "Machine-typed hook interface and hook trace record" below). The historical
 base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
 sections below.
 
@@ -97,8 +151,9 @@ boundary, given, when, and observable outcome.
   unpinned — unobservable on a healthy Linux process without injecting a reader, and
   the reachable refusal (malformed entries) is pinned by TX2; `readParent` standalone is
   the same `parseEnviron` composition exercised through `childEnv` and is not
-  separately pinned. Line-ending handling on the child's stdout is leanin-owned and
-  stated in "Read-path contract against leanin's recvUntil semantics (RU1–RU6)" below.
+  separately pinned. Line framing, cap, newline/CR handling and the EOF remainder on the
+  child's stdout are owned by `SessionDriverState.framing` and stated in
+  "Read-path contract: raw stdout chunks with driver framing (P36)" below.
   UTF-8 validation is pinned only via the `malformedEntry` route.
 
 ### TX1 — merge semantics
@@ -287,32 +342,34 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Then:** `.error .shutdownDeadlineExpired` — the first armed drain read's deadline
   wins against a stream that provably produces no data (deterministic), and the run
   ends typed after the close.
-- **Why:** pins the `timedOut` → `shutdownDeadlineExpired` route and that ONE deadline
-  covers the whole armed assembly (a per-chunk deadline would restart and could
-  assemble forever; the silent stream makes the timeout the only possible outcome).
+- **Why:** pins the `timedOut` → `shutdownDeadlineExpired` route and that each armed
+  chunk read wraps its single chunk wait in one deadline; against a provably silent
+  stream the first armed drain read expires deterministically, so the timeout is the
+  only possible outcome.
 
 ### TX8 — hooks driven directly: armed success, post-close drain, write refusals
 
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the record is a public entry point, and driving hooks directly is
   the same boundary action the live-handshake check (TX9) uses.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
+- **Boundary:** the public `HookInterface` entries over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_drain.jsonl` (ready, negotiate response id
   `"1"`, settled prompt result id `"2"`) and `extraArgs := [<fixture path>,
   "--drain-eof"]`.
 - **When / Then (in order):**
   1. `hooks.spawn` → `.ok ()`;
-  2. `hooks.readLine none` → `.ok (.line <ready bytes>)` — the immediate frame;
+  2. `hooks.readChunk none` → `.ok (.chunk <ready line bytes>)` — the immediate raw
+     chunk including its trailing newline;
   3. `hooks.write (utf8 "trigger\n")` → `.ok ()` — the child emits the negotiate
      response;
-  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)` — an
-     ARMED read returning a line before its deadline;
+  4. `hooks.readChunk (some 5000)` → `.ok (.chunk <negotiate-response line bytes>)`
+     — an ARMED raw chunk read returning before its deadline;
   5. `hooks.closeStdin` → `()` — under `--drain-eof` the child emits the remaining
      frame and exits;
-  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)` — a post-close
-     drain read assembles a line;
-  7. `hooks.readLine (some 5000)` → `.ok .eof`;
+  6. `hooks.readChunk (some 5000)` → `.ok (.chunk <prompt-result line bytes>)` — a
+     post-close drain read returns the raw chunk;
+  7. `hooks.readChunk (some 5000)` → `.ok .eof`;
   8. `hooks.write (utf8 "late\n")` → `.error detail` with nonempty detail — a write to
      the closed stdin surfaces the hook-level failure route;
   9. `hooks.terminate` → captured result `.ok ()` — completes without error after the
@@ -322,7 +379,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
   assertion failure rather than an uncaught crash.
   One additional refusal case with a FRESH hooks record in the same scenario:
   `hooks.write` before any spawn → `.error "child is not spawned"` and
-  `hooks.readLine none` before any spawn → `.error`.
+  `hooks.readChunk none` before any spawn → `.error`.
 - **Reachability (added step 9): `red`.** Base observation at `71e0760a`: the pre-fix
   harness shape without the terminate step leaves the loop owning the child at release,
   and the guard refusal `Io: the loop still owns live child process <pid>` fired at
@@ -359,7 +416,7 @@ observed).
 ## Live-omp decision record (TX9)
 
 The TX9 scenarios cover the live `omp --mode rpc` handshake driven through the public
-`HookInterface` callbacks of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
+`HookInterface` entries of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
 scenario's own section states its actor, boundary, given, when, and observable outcome.
 
 ### Shared fields (TX9)
@@ -425,7 +482,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Actor:** a check caller driving the `makeHooks` hook record directly against the
   real `omp --mode rpc` child (the same boundary action as TX8, now against the real
   binary).
-- **Boundary:** the public `HookInterface` callbacks over the real child; each hook's
+- **Boundary:** the public `HookInterface` entries over the real child; each hook's
   result and the recorded outgoing-write list are the observable.
 - **Given:** `SpawnOptions` with `program := <omp path resolved by run.sh>` and
   `session := .withoutSession` (rendered argv `[omp, --mode, rpc, --no-session]`, empty
@@ -465,7 +522,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the public `makeHooks` hook record from
   `transport_check` in a bounded stress loop.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; per-hook
+- **Boundary:** the public `HookInterface` entries over the fake child; per-hook
   `Except`/`SessionRead` results, the captured `terminate` result, and the completion
   of each driven program are the observable.
 - **Given:** fixture `fake_drain.jsonl` and `extraArgs := [<fixture path>,
@@ -473,15 +530,16 @@ scenario's own section states its actor, boundary, given, when, and observable o
   scenario execution; each cycle is driven as its own LeanIn program with its own
   executor and release, so every loop release is exercised and a failure localizes to
   its own cycle.
-- **When:** each cycle drives `hooks.spawn` → `.ok ()`; `hooks.readLine none` →
-  `.ok (.line <ready frame>)`; `hooks.write (utf8 "trigger\n")` → `.ok ()`;
-  `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response frame>)`;
-  `hooks.closeStdin` → `()`; `hooks.readLine (some 5000)` → `.ok (.line <prompt-result
-  frame>)`; `hooks.readLine (some 5000)` → `.ok .eof`; `hooks.terminate` → captured
-  `.ok ()`.
+- **When:** each cycle drives `hooks.spawn` → `.ok ()`; `hooks.readChunk none` →
+  `.ok (.chunk <ready frame line bytes>)`; `hooks.write (utf8 "trigger\n")` → `.ok ()`;
+  `hooks.readChunk (some 5000)` → `.ok (.chunk <negotiate-response frame line bytes>)`;
+  `hooks.closeStdin` → `()`; `hooks.readChunk (some 5000)` → `.ok (.chunk <prompt-result
+  frame line bytes>)`; `hooks.readChunk (some 5000)` → `.ok .eof`; `hooks.terminate` →
+  captured `.ok ()`.
 - **Then:** all 100 cycles complete with those typed results — expected frames bound by
-  decoding the fixture lines with `decodeFrame` and actual line bytes decoded with
-  `decodeFrame`, compared as decoded `Frame` values; `terminate`'s captured result is
+  decoding the fixture lines with `decodeFrame` and actual raw chunks (each with its
+  trailing newline, decoded after removing that delimiter) decoded with `decodeFrame`,
+  compared as decoded `Frame` values; `terminate`'s captured result is
   `.ok ()` (the self-exited child's reap stays silent); the driver catches per-cycle
   `IO` exceptions and records each as a recorded assertion failure, so a loop-release
   guard refusal fires TX10's own assertion rather than crashing the check.
@@ -587,16 +645,16 @@ scenario's own section states its actor, boundary, given, when, and observable o
   `--drain-eof`, or `--close-stdin` (the refusal routes themselves unpinned, fake-child
   loud-error precedent).
 - **When:** `runSession config`, where `config.spawn` is `.omp options`.
-- **Then:** `.error (.readFailed detail)` where `detail` contains the subject module's own
-  marker `exceeded the read cap` with a nonempty remainder — the constructor bound
-  exactly, the detail bound by the subject-produced marker substring (the same binding
+- **Then:** `.error (.readFailed detail)` where `detail` contains the driver framing's
+  marker `exceeded the read cap` and the cap value `1048576` — the constructor bound
+  exactly, the detail bound by marker substring and cap-value substring (the same binding
   precedent as the spawn details). Additionally, check-side assertions: the precondition
-  `readLineCap < 2097152` holds (bound to the wire's default frame limit, which the
-  transport cap mirrors, so a future cap raise cannot vacate the scenario silently), and
-  the result is not `.shutdownDeadlineExpired`.
+  `defaultMaxFrameBytes < 2097152` holds (bound to the wire's default frame limit, which
+  the driver framing cap uses, so a future cap raise cannot vacate the scenario silently),
+  and the result is not `.shutdownDeadlineExpired`.
 - **Why:** pins that a stdout line exceeding the read cap surfaces through `runSession` as
-  a typed read failure carrying the cap marker, not as a recoverable parse error that the
-  session absorbs before settling.
+  a typed read failure carrying the cap marker and cap value, not as a recoverable parse
+  error that the session absorbs before settling.
 - **Reachability: `red`.** Base observation at revision `74bdfa7`: the read path has no
   cap anywhere — the hand-rolled line assembly is unbounded (states no size limit;
   `readChunkSize := 4096` is a chunk size, not a line budget). The same drive at base: the 2 MiB line is
@@ -624,39 +682,40 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/run.sh` from the
   worktree root; exits nonzero on any mismatch.
 
-### TX13 — EOF-remainder policy pinned at the hook boundary
+### TX13 — EOF-remainder policy pinned through the public Session driver
 
-- **Actor:** a check caller driving the `makeHooks` hook record directly from
-  `transport_check` — the same boundary action TX8/TX10 use.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
-  `Except`/`SessionRead` result is the observable.
-- **Given:** options with fixture `fake_tail.jsonl` (byte-identical copy of
-  `fake_drain.jsonl`: ready, negotiate response id `"1"`, settled prompt_result id `"2"`)
-  and `extraArgs := [<fixture path>, "--tail-no-newline"]`; armed budgets 5000.
+- **Actor:** a check caller driving public `Session.handshake` and `Session.teardown`
+  from `transport_check` over hooks built by `makeHooks` for the fake child.
+- **Boundary:** `HookInterface` produced by `makeHooks` coupled with the public
+  `Session.handshake`/`Session.teardown` machines over the fake child; the returned
+  `SessionDriverState` events, framing buffer, parse errors and teardown booleans are
+  the observables.
+- **Given:** options with fixture `fake_tail.jsonl` (ready, negotiate response id
+  `"1"`, settled prompt_result id `"2"`) and `extraArgs := [<fixture path>,
+  "--tail-no-newline"]`; teardown budget 5000.
   Fake-child `--tail-no-newline` behavior: at stdin EOF, emit every remaining scripted
   frame except the last normally (with newline), emit the last WITHOUT its trailing
   newline, then exit 0; loud exit-2 exclusion refusals against `--hold`, `--drain-eof`,
   and `--close-stdin` (unpinned, loud-error precedent).
-- **When / Then (in order, TX8-style):**
-  1. `hooks.spawn` → `.ok ()`;
-  2. `hooks.readLine none` → `.ok (.line <ready bytes>)`;
-  3. `hooks.write (utf8 "trigger\n")` → `.ok ()` — the child emits the negotiate
-     response;
-  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)`;
-  5. `hooks.closeStdin` → `()` — at stdin EOF the child emits its last remaining frame
-     (the prompt_result) without its trailing newline and exits 0;
-  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)` — the
-     unterminated tail delivered as ONE final line at EOF: the policy under test, and the
-     only route that can deliver those bytes after closeStdin;
-  7. `hooks.readLine (some 5000)` → `.ok .eof`;
-  8. `hooks.terminate` → captured `.ok ()`.
-  Frames are bound by decoding the fixture lines with `decodeFrame` and comparing decoded
-  `Frame` values; step 6's line is additionally byte-compared against the fixture's third
-  line. The sequence is wrapped so a loop-release guard refusal records as TX13's own
+- **When / Then:**
+  1. `Session.handshake` spawns the child, reads the ready chunk, writes the negotiate
+     command, reads the negotiate response chunk and completes negotiation, leaving the
+     completed negotiate event queued (id `"1"`);
+  2. `Session.teardown 5000` closes stdin, causing the child to emit the prompt_result
+     frame without its trailing newline and exit 0; the armed drain reads the raw tail
+     chunk, then EOF, and the driver's framing state delivers the buffered bytes
+     byte-for-byte as the final framed line;
+  3. the decoded tail frame surfaces as `.uncorrelatedFrame <prompt_result frame>` and
+     the session settles (`.settled`), the framing buffer is empty, `parseErrors` is
+     empty, and the returned state is torn down with the stretch closed and the engine
+     settled; the decoded frame is exactly the fixture's third line decoded with
+     `decodeFrame`.
+  The sequence is wrapped so a loop-release guard refusal records as TX13's own
   assertion failure rather than an uncaught crash (TX8/TX10 precedent).
-- **Why:** pins the lenient EOF-remainder policy at the hook boundary — a final frame
-  emitted without its trailing newline is delivered as one final line before the next
-  read reports eof — so the outcome holds across the read-path swap.
+- **Why:** pins the lenient EOF-remainder policy at its new driver-owned boundary — a
+  final frame emitted without its trailing newline is delivered as one final framed line
+  at EOF after the buffered chunks drain, before the next read reports eof — through the
+  public session machines over the real child.
 - **Reachability: green-at-base regression guard — NOT a red, NOT a `new surface`.**
   Base observation at `74bdfa7`: the boundary already exists under the old name —
   `assembleLine`'s lenient EOF drain route delivers a nonempty EOF remainder as one
@@ -770,9 +829,9 @@ states its actor, boundary, given, when, and observable outcome.
 ### TX15 — makeHooks .custom plan driven hook-by-hook
 
 - **Actor:** a check caller building the hook record with `makeHooks push plan` from
-  `transport_check` and driving the public `HookInterface` callbacks directly.
+  `transport_check` and driving the public `HookInterface` entries directly.
 - **Boundary:** the public `makeHooks` entry point over `.custom plannedArgv delta` and the
-  `HookInterface` callbacks it returns; the wrapper's recorded argv and environment and
+  `HookInterface` entries it returns; the wrapper's recorded argv and environment and
   each hook's `Except`/`SessionRead` result are the observables.
 - **Given:** a temporary record prefix; planned argv `[<fake_wrapper>, <fake_child>,
   "--mode", "rpc", <fixtures/fake_drain.jsonl>, "--drain-eof"]`; delta
@@ -782,13 +841,13 @@ states its actor, boundary, given, when, and observable outcome.
   budgets 5000).
 - **When / Then (in order):**
   1. `hooks.spawn` → `.ok ()`;
-  2. `hooks.readLine none` → `.ok (.line <ready bytes>)`;
+  2. `hooks.readChunk none` → `.ok (.chunk <ready line bytes>)`;
   3. `hooks.write (utf8 "trigger\n")` → `.ok ()`;
-  4. `hooks.readLine (some 5000)` → `.ok (.line <negotiate-response bytes>)`;
+  4. `hooks.readChunk (some 5000)` → `.ok (.chunk <negotiate-response line bytes>)`;
   5. `hooks.closeStdin` → `()`, under `--drain-eof` the child emits the remaining frame
      and exits;
-  6. `hooks.readLine (some 5000)` → `.ok (.line <prompt-result bytes>)`;
-  7. `hooks.readLine (some 5000)` → `.ok .eof`;
+  6. `hooks.readChunk (some 5000)` → `.ok (.chunk <prompt-result line bytes>)`;
+  7. `hooks.readChunk (some 5000)` → `.ok .eof`;
   8. `hooks.write (utf8 "late\n")` → `.error detail` with nonempty `detail`;
   9. `hooks.terminate` → `.ok ()`;
   the wrapper's recorded argv equals `plannedArgv` exactly (program position included,
@@ -796,8 +855,8 @@ states its actor, boundary, given, when, and observable outcome.
   `OMP_RPC_TXCHECK_RECORD` as the temporary record prefix. Frames are bound by decoding
   the fixture lines.
 - **Why:** pins the `makeHooks` `.custom` route — verbatim wrapper argv, delta merge with
-  last-wins, and the direct-hook lifecycle including armed read, post-close drain,
-  late-write refusal, and terminate.
+  last-wins, and the direct-hook lifecycle including armed raw chunk read, post-close
+  drain, late-write refusal, and terminate.
 
 ### TX16 — .custom missing program surfaces typed spawnFailed
 
@@ -866,8 +925,8 @@ actor, boundary, given, when, and observable outcome.
   assertion failure.
 - **Repository paths:** subject `OmpRpc/Session.lean` (unchanged) and
   `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean`; check source
-  `tests/transport/TransportCheck.lean` (TX17, plus the generalised `captureRaiseError`
-  helper with its callers updated); fixture
+  `tests/transport/TransportCheck.lean` (TX17; the check drivers are compiled machine-form
+  programs — the `EAsync do` helpers and `captureRaiseError` are gone); fixture
   `tests/transport/fixtures/fake_attach.jsonl`; scenario record
   `tests/transport/transport-contract.md`; runner `tests/transport/run.sh` unchanged
   (the `fake_wrapper` path is already passed).
@@ -893,7 +952,7 @@ actor, boundary, given, when, and observable outcome.
   [("1", "steer")]`, `nextId 2`, unnegotiated, `submissions [("1", steer, .awaiting)]`
   (pinned as rehydration preconditions); fresh hooks built with
   `runWithFreshHooks (.custom plannedArgv delta)` and `makeHooks`, whose program drives
-  `Session.attach.run` for `sess-attach-1` and then `hooks.terminateFn`; fixture
+  `Session.attach.run` for `sess-attach-1` and then `hooks.terminate`; fixture
   `fake_attach.jsonl` (ready, negotiate response id `"2"`, open_session response id
   `"3"` reporting `sess-attach-1`).
 - **When:** `Session.attach` is driven for `sess-attach-1` over the plan-built hooks in
@@ -955,21 +1014,23 @@ states its actor, boundary, given, when, and observable outcome.
   bytes of the existing hand-written fixtures `tests/transport/fixtures/fake_drain.jsonl`
   (ready/negotiate/prompt sequence) and `tests/transport/fixtures/fake_tail.jsonl`
   (unterminated tail, built from its lines without the final newline) through the
-  check's existing `readFixtureLines`. The oversize line for the cap assertion is
-  constructed inline in the scenario as a deterministic 2097152-byte `ByteArray` of
-  `a` bytes with no `\n`; no new fixture file is added.
+  check's existing `readFixtureLines`. The oversize transcript for raw-slice and
+  session cap assertions is constructed inline as a deterministic 2097152-byte
+  `ByteArray` of `a` bytes with no `\n`; no new fixture file is added.
 - **Relational assertions:** exact `BEq` equality on returned `SessionRead`/`Except
   String` values rendered with the check's existing helpers (`readResultStr`,
-  `exceptUnitStr`), with line bytes bound to the fixture lines' UTF-8 bytes. Refusals
-  bind the refusal detail to its own trigger ("frame source is not spawned" before
-  spawn, "frame sink is closed" after close, "frame source is terminated" after
-  terminate), not to detail-text presence alone. The cap assertion binds the cap marker
-  substring `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, plus
-  the no-split property: a following read also refuses rather than delivering a partial
-  line, and the transcript suffix stays unconsumed. The EOF-tail assertion binds the
-  delivered line's bytes to the fixture's third line. Recorded `StreamState` assertions
-  bind the ordered `events` log to spawn/closeStdin/terminate and `writeLog` to accepted
-  writes only.
+  `exceptUnitStr`), with raw chunk bytes bound to the fixture lines' UTF-8 bytes
+  including the newline the fake child emits. Refusals bind the refusal detail to its
+  own trigger ("frame source is not spawned" before spawn, "frame sink is closed" after
+  close, "frame source is terminated" after terminate), not to detail-text presence
+  alone. At the hook boundary SX1 asserts bounded raw slices and suffix retention
+  (chunk sizes <= 4096, suffix equal to the unconsumed transcript bytes, `eofReached`
+  false), while the cap refusal moves to the session/driver path in SX4 (marker
+  `exceeded the read cap`, cap value `1048576`, non-`shutdownDeadlineExpired`). The
+  hook raw-tail assertion binds the chunk bytes to the fixture's three-line transcript
+  without a trailing newline; the driver-owned EOF remainder is pinned by TX13. Recorded
+  `StreamState` assertions bind the ordered `events` log to
+  spawn/closeStdin/terminate and `writeLog` to accepted writes only.
 - **Repository paths:** subject
   `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean`; check source
   `tests/transport/TransportCheck.lean` (new scenario function and report id SX1 wired
@@ -984,11 +1045,11 @@ states its actor, boundary, given, when, and observable outcome.
   `transport_check`, and `fake_child`, runs TX1–TX13 and SX1, and exits nonzero on any
   mismatch.
 
-### SX1 — scripted stream hooks: lifecycle, typed refusals, cap, EOF tail
+### SX1 — scripted stream hooks: raw chunks, lifecycle, typed refusals, EOF
 
 - **Actor:** a check caller invoking the public `makeStreamHooks` and driving the
-  returned `HookInterface` callbacks directly (`spawnFn`, `writeFn`, `readLineFn`,
-  `closeStdinFn`, `terminateFn`).
+  returned `HookInterface` entries directly (`spawn`, `write`, `readChunk`,
+  `closeStdin`, `terminate`).
 - **Boundary:** the public stream-hook construction entry
   `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported through
   `OmpRpcTransport.LeanIn`) and the `HookInterface` it returns — a scripted
@@ -996,42 +1057,44 @@ states its actor, boundary, given, when, and observable outcome.
 - **Given:** for the main sequence, the `fake_drain.jsonl` three-line transcript
   (ready, negotiate response, prompt_result) newline-terminated and read with
   `readFixtureLines`; fresh-hooks transcripts for the pre-spawn refusal check
-  (`"pending\n"`), the CR check (`"first\r\nsecond\rthird\nfourth\r"`), the cap check
-  (inline 2097152-byte `a` line with no newline), and the EOF-tail check
-  (`fake_tail.jsonl` lines joined by `\n` with no trailing newline).
-- **When / Then (each a fresh hooks record, callbacks driven directly):**
-  - Main `fake_drain.jsonl` sequence: `spawnFn` → `.ok ()`; `readLineFn none` →
-    `.ok (.line <ready line bytes>)`; `writeFn (utf8 "trigger\n")` → `.ok ()`;
-    armed `readLineFn (some 5000)` → `.ok (.line <negotiate line bytes>)`;
-    `closeStdinFn` → `ok ()`; `readLineFn (some 5000)` →
-    `.ok (.line <prompt_result line bytes>)`; next `readLineFn (some 5000)` →
-    `.ok .eof`; `writeFn (utf8 "late\n")` → `.error "frame sink is closed"`;
-    `terminateFn` → `ok ()`; a subsequent `spawnFn` →
+  (`"pending\n"`), the CR check (`"first\r\nsecond\rthird\nfourth\r"`), the oversize
+  raw-slice check (inline 2097152-byte `a` transcript with no newline), and the
+  EOF-tail check (`fake_tail.jsonl` lines joined by `\n` with no trailing newline).
+- **When / Then (each a fresh hooks record, entries driven directly):**
+  - Main `fake_drain.jsonl` sequence: `spawn` → `.ok ()`; `readChunk none` →
+    `.ok (.chunk <whole raw transcript bytes>)` (the transcript is under 4096 bytes);
+    `write (utf8 "trigger\n")` → `.ok ()`; armed `readChunk (some 5000)` → `.ok .eof`;
+    `closeStdin` → `ok ()`; following `readChunk (some 5000)` reads → `.ok .eof`
+    idempotently; `write (utf8 "late\n")` → `.error "frame sink is closed"`;
+    `terminate` → `ok ()`; a subsequent `spawn` →
     `.error "frame source is terminated"`. Recorded state: `events ==
     [spawn, closeStdin, terminate]`, `writeLog == [utf8 "trigger\n"]` (accepted write
-    only), `closed == true`, `terminated == true`, `spawned == false`.
-  - Fresh pre-spawn hooks: `writeFn` → `.error "frame source is not spawned"` and
-    `readLineFn none` → `.error "frame source is not spawned"`; recorded state keeps
+    only), `closed == true`, `terminated == true`, `spawned == false`, `eofReached ==
+    true`, `pending` empty.
+  - Fresh pre-spawn hooks: `write` → `.error "frame source is not spawned"` and
+    `readChunk none` → `.error "frame source is not spawned"`; recorded state keeps
     `writeLog == []`, `events == []`, `spawned == false`, and the transcript pending
     bytes unconsumed.
-  - Fresh CR hooks: `spawnFn` → `.ok ()`; reads yield `"first"` (`\r\n` stripped),
-    `"second\rthird"` (bare `\r` preserved mid-line), and `"fourth\r"` (trailing bare
-    `\r` preserved at end of stream), then `.ok .eof`; `terminateFn` → `ok ()`.
+  - Fresh CR hooks: `spawn` → `.ok ()`; `readChunk none` returns the raw CR transcript
+    bytes byte-for-byte with no framing or stripping (CRLF, bare `\r` mid-line and
+    trailing bare `\r` preserved at the hook); next `readChunk none` → `.ok .eof`;
+    `terminate` → `ok ()`.
   - Fresh oversize hooks: cap precondition `defaultMaxFrameBytes < 2097152`;
-    `spawnFn` → `.ok ()`; `readLineFn none` refuses with a detail containing the cap
-    marker `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, and a
-    following armed `readLineFn (some 5000)` also refuses (no split line delivered);
-    recorded state keeps `eofReached == false` and the pending suffix unconsumed.
-  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawnFn` → `.ok ()`;
-    `readLineFn none` → ready line; `writeFn (utf8 "trigger\n")` → `.ok ()`; armed
-    `readLineFn (some 5000)` → negotiate line; `closeStdinFn` → `ok ()`; post-close
-    armed `readLineFn (some 5000)` delivers the unterminated tail as one final line
-    whose bytes equal the fixture's third line; next `readLineFn (some 5000)` →
-    `.ok .eof`; `terminateFn` → `ok ()`.
-- **Why:** pins the scripted stream hooks' documented callback contract — lifecycle
-  logs, per-trigger typed refusals, write recording, line consumption with CRLF
-  stripping and suffix retention, the mandatory read cap without split or retry, and
-  the lenient EOF-remainder delivery — without a process or clock.
+    `spawn` → `.ok ()`; two `readChunk` calls return bounded raw slices (size <= 4096,
+    equal size, `eofReached == false`) whose concatenated prefix consumed is below the
+    transcript size and whose `pending` suffix equals the unconsumed transcript bytes
+    exactly; the cap refusal itself is exercised at the session/driver path in SX4.
+  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawn` → `.ok ()`;
+    `readChunk none` returns the raw transcript bytes without a trailing newline;
+    `write (utf8 "trigger\n")` → `.ok ()`; armed `readChunk (some 5000)` → `.ok .eof`;
+    `closeStdin` → `ok ()`; `terminate` → `ok ()`; recorded lifecycle events are
+    `[spawn, closeStdin, terminate]`; the driver-owned EOF remainder of the tail is
+    pinned by TX13.
+- **Why:** pins the scripted stream hooks' documented hook-entry contract — lifecycle
+  logs, per-trigger typed refusals, write recording, bounded raw chunk delivery with
+  suffix retention, and idempotent EOF — without a process or clock; line framing,
+  CRLF handling, the mandatory read cap and the lenient EOF remainder live in the
+  Session driver framing state and are pinned at SX4/TX13.
 
 ## Stream corpus decision record (SX2–SX4)
 
@@ -1079,8 +1142,9 @@ its actor, boundary, given, when, and observable outcome.
   equality against the decoded-fixture expectation. SX3 and SX4 pattern-match the typed
   error constructors (`writeFailed`, `readFailed` versus `shutdownDeadlineExpired`) and
   assert the selected detail properties — a nonempty `writeFailed` detail; the `exceeded
-  the read cap` marker with a nonempty remainder — plus the recorded-state equalities
-  (`writeLog` before/after, `events`, `closed`/`spawned`, unconsumed suffix size).
+  the read cap` marker and cap value `1048576` — plus the recorded-state equalities
+  (`writeLog` before/after, `events`, `closed`/`spawned`, remaining transcript suffix
+  after the driver consumed chunks up to the cap).
   `resultStr` and `readResultStr` appear only in fallback diagnostics, never as equality
   assertions. SX2's expected negotiate `Frame` is bound by decoding the fixture's second
   line with `decodeFrame
@@ -1088,10 +1152,10 @@ its actor, boundary, given, when, and observable outcome.
   `negotiate_protocol` frame line built from the production encoder (`encodeFrame
   (.negotiate_protocol (some "1") { protocolVersion := 2 }) ++ "\n"`), asserted both
   before and after the refused send; SX4 binds the cap marker substring `exceeded the
-  read cap` with a nonempty remainder, the non-`shutdownDeadlineExpired`
+  read cap` and cap value substring `1048576`, the non-`shutdownDeadlineExpired`
   discrimination, the cap precondition `defaultMaxFrameBytes < 2097152` with transcript
-  size `2097152`, and the unconsumed suffix (`!eofReached && pending.size ==
-  oversizeTranscript.size`).
+  size `2097152`, and the remaining raw transcript suffix (`!eofReached &&
+  pending.size == oversizeTranscript.size - defaultMaxFrameBytes`).
 - **Repository paths:** subject
   `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean` (committed at
   `86bd7e5`); check source `tests/transport/TransportCheck.lean` (SX2–SX4 scenario
@@ -1136,11 +1200,11 @@ its actor, boundary, given, when, and observable outcome.
 ### SX3 — typed write failure on send after explicit close
 
 - **Actor:** a check caller driving `Session.handshake` then `Session.send`
-  step-by-step over the stream hooks returned by `makeStreamHooks`, invoking
-  `closeStdinFn` through the check's hook-invocation helper.
+  step-by-step over the stream hooks returned by `makeStreamHooks`, invoking the
+  public `closeStdin` entry through the check's hook-invocation helper.
 - **Boundary:** the public stream `HookInterface` from `makeStreamHooks` driven through
   the session machines `Session.handshake.run` and `Session.send.run`; the machine
-  outcome, `closeStdinFn`'s `Except IO.Error Unit` result, and the recorded `StreamHooks`
+  outcome, the `closeStdin` entry's `Except IO.Error Unit` result, and the recorded `StreamHooks`
   state (`writeLog`, `events`, `closed`, `spawned`) are the observables.
 - **Given:** the newline-terminated `fake_lifecycle.jsonl` three-line transcript; the
   expected handshake write
@@ -1148,7 +1212,7 @@ its actor, boundary, given, when, and observable outcome.
   derived from the production encoder; prompt message `"hello"`.
 - **When / Then (in order):**
   1. `Session.handshake.run stream.hooks` resolves `.ok handshakeState`;
-  2. explicit `closeStdinFn` → `.ok ()`;
+  2. explicit `closeStdin` → `.ok ()`;
   3. recorded state immediately after close: `writeLog` is exactly `[negotiateWrite]`
      — the handshake's negotiate write and nothing else;
   4. `Session.send.run stream.hooks handshakeState (.prompt (promptParams "hello"))` →
@@ -1178,13 +1242,16 @@ its actor, boundary, given, when, and observable outcome.
 - **When:** `streamLifecycle.run stream.hooks config completion`, driven synchronously
   through `runMachineIO` (`runStreamSession`).
 - **Then:** `.ok (.error (.readFailed detail))` where `detail` carries the cap marker
-  `exceeded the read cap` with a nonempty remainder after the marker; the result is not
+  `exceeded the read cap` and the cap value `1048576`; the result is not
   `.error .shutdownDeadlineExpired`; recorded state has `eofReached == false` and
-  `pending.size == 2097152` — the full oversize suffix stays unconsumed.
-- **Why:** TX12-equivalent over the stream hooks — pins that a stream line exceeding
-  the read cap surfaces through the public `Session.pump` machine as typed `readFailed` with the cap
-  marker rather than `shutdownDeadlineExpired` or a recoverable parse error, and leaves
-  the suffix intact.
+  `pending.size == 2097152 - 1048576` — the hook chunks consumed up to the cap were
+  handed to the driver framing state, which refused at buffered size `1048576` without
+  delivering a partial line, and the remaining transcript bytes stay unconsumed.
+- **Why:** TX12-equivalent over the stream hooks — pins that an oversize stream line
+  surfaces through the public Session driver framing as typed `readFailed` with the cap
+  marker and cap value rather than `shutdownDeadlineExpired` or a recoverable parse
+  error, with no partial line delivered and the raw transcript suffix retained for a
+  refusal on any further read.
 
 ## Scoped spawn bracket subsumption
 
@@ -1210,75 +1277,75 @@ The child lifecycle is owned by leanin's scoped spawn bracket
   `Option Conn` invariant and
   handling — no fd slots are passed to `withSpawn`, so the delivered stdin, stdout, and
   stderr ends are always `some` managed pipes, and a `none` inherited-descriptor end is
-  refused by `write` and `readLine` with a typed detail and ignored by `closeStdin`.
+  refused by `write` and `readChunk` with a typed detail and ignored by `closeStdin`.
 
 Bracket-task lifetime. The bracket runs as a detached spawned computation: LeanIn's Async.spawn gives it an independent cancellation token, and cancelling a parent never stops a spawned child — the detached carrier is inherent to the pinned hook surface, which interleaves the bracket across two separate hook calls (spawn, terminate). runSession declares terminate as the top-level `finally do` finalizer of its compiled async session program, whose counted-cleanup entry runs the finalizer on every exit path — normal completion, typed error, outer IO.Error, and task cancellation — before the completion settles: the finish semaphore is released and the bracket settlement awaited, so LeanIn's bracket performs the kill-and-await; the finalizer only signals it and repeats idempotently on the paths that already terminated. Cancellation's finalizer-before-settlement ordering rests on the upstream compiled-finalizer contract (the trace scenarios pin the deterministic exit paths); no cancellation trace is recorded here. The remaining shapes outside the guarantee are the ones LeanIn itself documents as outside it for a directly-run bracket too: Runtime.Scope.cancelNow and a VM abort dispatch no finalizer anywhere, and a raw IO-lift step-throw in the session program is outside the EAsync discipline — there the executor's loop-release guard refusing release while a live owned child remains is the loud backstop. Direct hook drivers keep the documented caller obligation: terminate runs after every post-spawn exit.
 
-## Read-path contract against leanin's recvUntil semantics (RU1–RU6)
+## Read-path contract: raw stdout chunks with driver framing (P36)
 
-This section states the transport's stdout read path in terms of leanin's documented
-`LeanIn.Net.BufReader.recvUntil` semantics (`tests/bufreader-recvuntil-contract.md`
-RU1–RU6 in the leanin repository). The subject is `OmpRpcTransport.LeanIn.Child`:
-`readLineOnce` calls the plain `LeanIn.Net.BufReader.readLine reader readLineCap` over the
-child's stdout, with `readLineCap := defaultMaxFrameBytes` (1048576,
-`OmpRpc/Wire.lean:29`), and the reader owns suffix retention (RU3).
+The subject is `OmpRpcTransport.LeanIn.Child` and `OmpRpc.Session`. `makeHooks` captures
+the child's stdout `LeanIn.Runtime.Conn` when spawn delivery hands over the process and
+`readChunk` reads one raw chunk through `ConnectedStream.read` bounded at 65536 bytes;
+the hook holds no `BufReader`, no line scan, no cap constant, no suffix buffer and no
+newline stripping. The driver's framing state owns line framing, suffix retention and
+the EOF remainder.
 
-(a) **Budget-to-cap mapping.** The hook's armed budget (`readLine (some ms)`) remains a
-whole-read deadline: one `LeanIn.Runtime.timeoutRaw` race wraps the readLineOnce machine's
-single `BufReader.readLine r readLineCap` call, exactly as the prior read path wrapped its
-line assembly, so a deadline covers the whole read rather than restarting per refill (TX7 pins
-one deadline against a provably silent stream; TX8 pins an armed read returning a line
-before its deadline). `recvUntil`'s mandatory `maxLen` cap is fed `readLineCap`, the
-transport's per-line byte budget mirroring the wire's `defaultMaxFrameBytes` (1048576).
-A delimiter that straddles fill boundaries is found across as many fills as needed
-(RU1), and bytes delivered past the delimiter stay in the reader's retained suffix for
-the next read (RU3). A line at or under the cap but over the negotiated `maxFrameBytes`
-still decodes as a recoverable driver-owned parse error; only a line that reaches the cap
-without a newline is capped at this boundary.
+(a) **Armed budget.** An armed `readChunk (some ms)` wraps the whole single
+`readChunkOnce` `ConnectedStream.read` call in one `LeanIn.Runtime.timeoutRaw` race on
+the live clock; a deadline win yields `SessionRead.timedOut` and a machine raise
+propagates on the hook's `IO.Error` failure channel. TX7 pins one deadline against a
+silent stream (shimmed as `shutdownDeadlineExpired` at teardown), TX8/TX10 pin armed
+chunk reads returning before their deadlines, and TX12 pins the cap refusal without
+`shutdownDeadlineExpired`.
 
-(b) **Cap-exceeded typed outcome.** A read that reaches `readLineCap` without a delimiter
-returns `.capped`, which surfaces as the hook's typed error `stdout line exceeded the read
-cap of N bytes` (carried through the driver as `SessionError.readFailed`). There is no
-retry at this boundary. Per RU2's restore-on-cap semantics, every scanned byte is
-restored ahead of the retained suffix, so a retry would deterministically re-cap; the hook
-errors instead of retrying by construction. TX12 pins the `.readFailed` outcome with the
-`exceeded the read cap` marker through `runSession`.
+(b) **Cap-exceeded typed outcome.** The mandatory cap `defaultMaxFrameBytes` (1048576,
+`OmpRpc/Wire.lean:29`) including the terminating newline is enforced by
+`SessionDriverState.framing` over accepted chunks: each arriving chunk is scanned once
+into queued complete lines plus the current incomplete line's chunks and buffered byte
+count, and queued lines are consumed before another hook read. A `\n` within a line's
+first `defaultMaxFrameBytes` bytes completes that line; a line reaching the cap without
+a newline refuses as `SessionError.readFailed` with detail containing `exceeded the
+read cap` and the cap value `1048576`, retaining accepted incomplete-line chunks and
+delivering no partial line. Bytes after a completed delimiter stay queued for later
+reads and pumps without another hook read. TX12 and SX4 pin the refusal through
+`runSession` and the stream lifecycle; SX1 pins bounded raw hook slices and suffix
+retention.
 
-(c) **EOF policy.** End of stream follows drain-remainder-then-eof: a `BufReader.readLine`
-result of `.eof bytes` with nonempty `bytes` delivers one final line with those bytes
-as-is (RU4's end-of-stream no-strip rule) and records `eofReached`; the next read reports
-`.eof`. A `.eof bytes` with empty bytes reports `.eof` with `eofReached` recorded. TX13
-pins the nonempty case at the hook boundary: a final frame emitted without its trailing
-newline arrives as one final line before the next read reports eof.
+(c) **EOF policy.** A hook `.eof` (from `none` or an empty chunk, recorded in
+`ChildState.eofReached` so later reads report `.eof` without another underlying read)
+is handled by the framing state: with an empty buffer it yields `.eof` with the state
+unchanged; with buffered bytes it delivers the whole unconsumed buffer byte-for-byte as
+one final line (no newline or CR stripping) and clears the buffer, so the next read
+observes `.eof`. TX13 pins this driver-owned remainder delivery through the public
+Session machines over the real child's `--tail-no-newline` emission; SX4 pins idempotent
+EOF at the stream hook.
 
-(d) **CR change against the retired hand-rolled policy.** The previous read path treated
-CR as ordinary line content and never stripped it (the retired TX3 pinned input
-`a\r\nb\n` as yielding `["a\r","b"]`). Under leanin's `recvUntil` line reading (RU4), at
-most one `\r` immediately before the line-terminating `\n` is stripped, and every bare
-`\r` is preserved both mid-line and at end of stream. The transport accepts this change:
-wire frames are JSON, where a CR immediately before LF can only be inter-token whitespace,
-never frame content, while bare `\r` inside a frame is preserved. TX3 retired with the
-module it pinned; its id gap keeps surviving TX ids stable.
+(d) **Newline and CR policy.** A framed line is the bytes before `\n` with at most one
+immediately preceding `\r` stripped, so `\r\n` removes both bytes while bare `\r` stays
+line content and `\r\r\n` retains its extra `\r`; at EOF the remainder is delivered with
+no strip. SX1 pins that the hook passes raw CR bytes through unstripped; line framing and
+CR handling live in `SessionDriverState.framing`. The retired TX3 line-shape input and
+its id gap remain historical.
 
-RU5 (the cancelable `recvUntil?` stop race) and RU6 (the carrier record's `recvUntil?`
-field route) govern arms this read path does not use: the transport holds a concrete
-`BufReader` over the child's stdout connection and calls plain `readLine` under one outer
-deadline, so no stop cell or field dispatch enters the read path.
-Scope fence: the retired hand-rolled path refused an empty stdout chunk before end of
-stream with the detail `stdout read returned an empty chunk before end of stream`; that
-route no longer exists — the buffered reader owns chunk reads and treats its carrier's
-end of stream as `.eof` — and no TX pins the removed route.
+The former `LeanIn.Net.BufReader`/`recvUntil` route (RU1–RU6) is no longer used by the
+transport read path: the hook performs raw chunk reads only and the driver framing state
+owns the cap, suffix retention, newline handling and EOF remainder. Scope fence: an
+empty chunk is treated as stream end (the zero-chunk stop rule) and the earlier
+hand-rolled refusal detail for an empty chunk before end of stream is not produced.
 
 ## runSession compiled-finalizer record
 
 The session program in `OmpRpcTransport.LeanIn.Child` is a compiled `async def` machine
 whose first top-level item is the single `finally do` terminate finalizer. The finalizer
-awaits `terminate` through `hookEAsync` and throws on an `IO.Error` reap failure, so a
-teardown failure wins over the body result and is rethrown at the `IO` boundary; a
-successful termination preserves the body result. The earlier CPS finalizer wrapper has
-been deleted, while `makeHooks` callbacks and `terminateChild` remain CPS; `openChild`'s
-delivery-versus-bracket race is a compiled `async def` machine using the first-wins
-`RawCell` wrapper pair (see "openChild delivery-versus-bracket race record" below).
+awaits `ops.terminate` through `LeanIn.Async.awaitOp push` and throws on an `IO.Error`
+reap failure, so a teardown failure wins over the body result and is rethrown at the `IO`
+boundary; a successful termination preserves the body result. The earlier CPS finalizer
+wrapper has been deleted; the `makeHooks` entries (`openChild`, `hookWrite`,
+`hookReadChunk`, `hookCloseStdin`, `terminateChild`) are compiled `async def` entries on
+the machine-typed `HookInterface` (see "Machine-typed hook interface and hook trace
+record" below), and `openChild`'s delivery-versus-bracket race is a compiled `async def`
+machine using the first-wins `RawCell` wrapper pair (see "openChild
+delivery-versus-bracket race record" below).
 
 The pre-flip CPS `runSession` trace record
 `tests/transport/records/run-session-cps.trace` was captured against base revision
@@ -1356,3 +1423,369 @@ concurrently with bracket resolution, and the outer `.error ioErr` bracket-failu
 likewise cannot be forced through the public boundary. Both mappings and the
 release-on-settle behavior are preserved and source-inspected in the machine form; no cut
 is constructed.
+
+## Machine-typed hook interface and hook trace record
+
+`HookInterface` in `OmpRpc/Session.lean` is the machine-typed entry record on the
+consumer awaitable route. Its fields are the `push : LeanIn.Task.Item → BaseIO Unit`
+route plus the five `LeanIn.Task.EAsync IO.Error` entries `spawn`
+(`Except String Unit`), `write` (`ByteArray → Except String Unit`), `readChunk`
+(`Option Nat → Except String SessionRead`), `closeStdin` (`Unit`), and `terminate`
+(`Unit`). Each entry's value payload carries the typed result or typed refusal, and its
+failure channel carries a raw `IO.Error`. A compiled `async def` entry builds a fresh
+machine state and completion on every await, so re-awaiting a zero-argument entry value
+is a fresh invocation and idempotence remains owned by `ChildState`/`StreamState`. The
+private `HookOp` GADT and `Awaitable HookInterface (HookOp α) α` instance dispatch each
+constructor to its entry through `LeanIn.Async.Machine.awaitOp ops.push`, resuming the
+machine with the `.ok` value and mapping the outer `Except IO.Error` `.error ioErr` to the
+machine failure channel; the shared framing+decode+step+write intake routine serves every
+read loop while the public `Session` machine signatures, `SessionError` values and
+`SessionPump` shape are unchanged. The `push` route is the executor route (`Child`
+supplies the executor's shared push); synchronous implementations whose entries complete
+inline from `LeanIn.Task.Async.ofIO` supply a non-scheduling route (`fun _ => pure ()`).
+
+`makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) : IO HookInterface`
+keeps its signature and populates `push` plus five compiled `async def` entries:
+`openChild` (`spawn`), `hookWrite` (`write`), `hookReadChunk` (`readChunk`),
+`hookCloseStdin` (`closeStdin`), and `terminateChild` (`terminate`). `terminateChild`
+is a compiled `async def` that clears the child handle, releases the finish semaphore,
+and awaits the spawned bracket task's settlement, returning silently on `.ok (.ok ())`
+and `.ok (.error _)` and throwing on `.error ioErr`; leanin#225's ordinary-completion
+failure sink settles a bracket teardown failure as the bracket task's outer `.error`,
+which surfaces a teardown failure through the entry's `IO.Error` failure channel.
+`withSpawn` owns kill/reap and the ESRCH tolerance, and terminate remains idempotent
+and a no-op before spawn. Every hook behavior is preserved: `.omp` rendering through
+`OmpRpc.Spawn.render` and `.custom` verbatim argv/env; render, empty-argv, `childEnv`,
+and LeanIn spawn-failure detail strings and prefixes; managed-end refusal details;
+whole-buffer `writeAll` with zero-accept/over-report/fuel/write-error details;
+`readChunk`'s bounded raw stdout chunk read (65536 bytes) with stream end mapped to
+idempotent `.eof` (`none` or empty chunk), `stdout read failed: …` error detail, armed
+whole-chunk-wait budget (`timedOut`), and no line framing/cap in the hook (framing under
+`defaultMaxFrameBytes`, suffix retention, newline/`\r\n` handling, bare `\r`
+preservation and lenient EOF remainder live in `SessionDriverState.framing`);
+`closeStdin`'s close and inherited-descriptor no-op; and `terminate`'s idempotence,
+silent normal/launch-failure/already-reaped settlement, and no-op before spawn. The
+deleted shims `ioAct`, `hookEAsync`, `runHookAction`, and `captureError` are absent from
+the transport package and demos; `makeStreamHooks` and the session check's scripted
+interface build synchronous `LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ...)`
+entries with a non-scheduling `push` route: the stream hook yields bounded raw slices of
+the unconsumed transcript suffix (4096 bytes) and idempotent `.eof`; the session scripted
+interface yields newline-terminated raw line chunks through `readChunk` and records a
+`readChunk` action.
+
+The form-stable `tests/transport/HookTraceDriver.lean` (`lean_exe hook_trace`) drives
+ten deterministic scenarios through the stable public boundaries `makeStreamHooks` plus
+`Session.handshake`/`Session.send`/`Session.pump`/`Session.teardown`, and
+`makeHooks`/`runSession` over `fake_child`, and is built unchanged against both the
+pre-flip CPS form and the machine form. The record
+`tests/transport/records/hooks-preflip-cps.trace` was captured before the production flip
+at base revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394` with the header
+`trace-record|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394|exit=0|bytes-out=2128|bytes-err=0`
+and relative arguments `.lake/build/bin/hook_trace` and `.lake/build/bin/fake_child`; it
+covers `stream-handshake`, `stream-lifecycle`, `stream-unspawned-teardown`,
+`child-lifecycle`, `child-drain-eof`, `child-write-failed`, `child-read-failed`,
+`child-deadline`, `child-render-refusal`, and `child-spawn-failure`. Its declared arm
+columns are `streamHandshake`, `streamLifecycle`, `streamUnspawnedTeardown`,
+`childLifecycle`, `childDrainEof`, `childWriteFailed`, `childReadFailed`, `childDeadline`,
+`childRenderRefusal`, `childSpawnFailure`, and `total` (each per-scenario column value 1,
+`total` value 10). From `tests/transport`, the record was captured once with leanin's
+`tracePair record`:
+
+```sh
+../../.lake/packages/leanin/.lake/build/bin/tracePair record \
+  --scenario p34-hooks-preflip-cps \
+  --base 421e4c7ef6e3c239a9bd5c4096ba37aef3767394 \
+  --out records/hooks-preflip-cps.trace \
+  --column 'streamHandshake=trace-summary|scenario=stream-handshake:arms' \
+  --column 'streamLifecycle=trace-summary|scenario=stream-lifecycle:arms' \
+  --column 'streamUnspawnedTeardown=trace-summary|scenario=stream-unspawned-teardown:arms' \
+  --column 'childLifecycle=trace-summary|scenario=child-lifecycle:arms' \
+  --column 'childDrainEof=trace-summary|scenario=child-drain-eof:arms' \
+  --column 'childWriteFailed=trace-summary|scenario=child-write-failed:arms' \
+  --column 'childReadFailed=trace-summary|scenario=child-read-failed:arms' \
+  --column 'childDeadline=trace-summary|scenario=child-deadline:arms' \
+  --column 'childRenderRefusal=trace-summary|scenario=child-render-refusal:arms' \
+  --column 'childSpawnFailure=trace-summary|scenario=child-spawn-failure:arms' \
+  --column 'total=trace-summary|scenario=total:arms' \
+  -- .lake/build/bin/hook_trace .lake/build/bin/fake_child
+```
+
+`tests/transport/run.sh` pairs the record through `run_pair_check "hooks pre-flip CPS
+record" records/hooks-preflip-cps.trace "trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394" .lake/build/bin/hook_trace .lake/build/bin/fake_child`,
+which checks one `trace-pair|verdict=` line, zero `trace-diverge|` lines, empty stderr,
+and exact equality with the expected verdict line
+`trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394`;
+the match definition is exit 0, that one line, zero divergence lines, every declared arm
+column equal, and empty stderr. The existing P31/P32 records
+(`run-session-cps.trace`, `finalizer-shape.trace`, `openchild-race-base-cps.trace`) and
+their pairings are unchanged.
+
+The `tests/transport/run.sh` census after the existing CPS-finalizer census is
+affirmative-controlled. Its deleted-shim detector pattern
+`hookEAsync|runHookAction|ioAct|captureError` (word-bounded `grep -E`) matches all four
+tokens in a same-detector control file (count 4/4) and scans `packages/transport-leanin`
+and `demo` (excluding `.lake`) expecting grep status 1 (zero matches); the transport
+check drivers are compiled machine-form programs with zero `EAsync do` drivers. The `HookInterface`
+structural check extracts the `structure HookInterface where` block from
+`OmpRpc/Session.lean` and asserts zero matches for the CPS continuation pattern
+`IO\.Error → IO Unit` and zero old field names
+`spawnFn|writeFn|readLineFn|closeStdinFn|terminateFn`; the same detectors are
+affirmative-controlled on the synthetic old-style field line
+`spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit`, which
+matches both, while positive checks require five `LeanIn.Task.EAsync` field lines and
+the `push : LeanIn.Task.Item → BaseIO Unit` route line. At base
+`421e4c7ef6e3c239a9bd5c4096ba37aef3767394` the shim census matched `Child.lean`
+(`ioAct`, `hookEAsync`, `runHookAction`), `demo/Repl.lean` (`ioAct`, `captureError`,
+`hookEAsync`), and `demo/SessionDemo.lean` (`captureError`, `hookEAsync`), and the
+structural detectors were red on the CPS continuation fields and old field names.
+
+Preserved behaviors cover the full hook and runner contract: spawn, write, readChunk
+(raw stdout chunk reads, armed single-chunk wait budget), closeStdin, and terminate
+semantics, with line framing, the 1 MiB cap, CRLF/bare-CR handling, suffix retention and
+the EOF remainder owned by `SessionDriverState.framing` and pinned through the session
+and transport scenarios; `runSession`'s `.ok` `SessionDriverState` and typed
+`SessionError` outcomes (`spawnFailed`, `writeFailed`, `readFailed`,
+`shutdownDeadlineExpired`) with the compiled `finally do` terminate finalizer's rethrow
+precedence; the live TX9 handshake and the 100-cycle TX10 teardown stress with migrated
+raw-chunk hook assertions; and the TX5–TX8, TX11–TX17, and SX1–SX4 scenario assertions.
+The outer-teardown-error fence is unchanged
+from P31/P32: a bracket settlement carrying an outer `IO.Error` is not deterministically
+injectable through the public surface, and its surfacing branch is pinned by the module
+contract in `OmpRpcTransport.LeanIn.Child`'s Close and termination section together with
+source inspection of the surfacing branch rather than by an executable scenario; the outer launch-failure
+`.error ioErr` race branch remains fenced the same way. The transport adopts leanin#225
+(ordinary-completion failure sink for a bracket teardown failure) and leanin#226 (the
+`args → Task.EAsync ε R` consumer awaitable route shape) at leanin v0.22.1, the base
+revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394`.
+
+## Decision record amendment — byte-stream read hook (P36)
+
+- **Hook surface:** `HookInterface.readChunk` replaces `readLine`; `SessionRead.chunk`
+  replaces `SessionRead.line`. The hook yields raw nonempty stdout/transcript byte chunks
+  in stream order or idempotent `.eof`, with no line cap, suffix retention, newline
+  stripping or EOF remainder. `HookOp.readChunk` routes through
+  `Machine.awaitOp ops.push`; the structural check still requires five
+  `LeanIn.Task.EAsync` fields plus the `push` route and the old-field-name detector is
+  unchanged.
+- **Child:** `makeHooks` populates `readChunk` via `hookReadChunk` → `readChunkOnce`/
+  `readChunkArmed`: one bounded `ConnectedStream.read` (65536 bytes) on the captured
+  stdout connection, `none` or an empty chunk marking `eofReached` and yielding `.eof`,
+  read errors mapped to `stdout read failed: …`, and one `timeoutRaw` race over the
+  single chunk wait for armed reads (`timedOut`). Spawn/write/close/terminate/bracket/
+  refusals/`runSession` finalizer semantics are unchanged; `BufReader` line framing and
+  `readLineCap` are deleted from Child.
+- **Driver framing:** `SessionDriverState.framing` owns line framing under
+  `defaultMaxFrameBytes` including the delimiter, suffix retention across chunks and
+  intakes, `\n` removal with at most one immediately preceding `\r` stripped (bare `\r`
+  and `\r\r\n`'s extra `\r` preserved), the lenient byte-for-byte EOF remainder
+  delivered once before a later `.eof`, and cap refusal as typed
+  `SessionError.readFailed` carrying `exceeded the read cap` and `1048576` with accepted
+  chunks retained and no partial line delivered. One shared framing+decode+step+write
+  intake routine serves handshake, pump, await loops, drain and attach; buffered complete
+  lines are consumed before another hook read, each `Session.pump` call returns one
+  framed outcome, and an EOF pump leaves the state unchanged. `SessionPump`, public
+  machine signatures, typed `SessionError` outcomes and parse-error recovery are
+  unchanged; `Session.snapshot`/`restore` serialize the framing state (queued ready
+  lines, partial-line chunks and buffered byte count) in the `framing` field.
+- **Stream hooks:** `makeStreamHooks`'s `readChunk` yields bounded raw slices of
+  `StreamState.pending` (4096 bytes), retaining the suffix and reporting `.eof` once
+  exhausted; unspawned reads still refuse `"frame source is not spawned"`, armed budgets
+  never report `timedOut`, and lifecycle/write/refusal behavior is unchanged. Line
+  framing/cap/EOF remainder are removed from the stream hook.
+- **Scenario migrations:** TX8/TX10/TX15 direct hook assertions observe raw chunks
+  including trailing newlines; TX13 now drives public `Session.handshake`+`teardown`
+  over `makeHooks` for the driver-owned EOF remainder; TX12/SX4 bind the cap marker and
+  cap value; SX1 pins raw chunk slices, raw CR bytes, suffix retention and idempotent EOF
+  with the cap refusal at the SX4 session path; SX2–SX4 session outcomes are unchanged.
+  The baseline record `tests/transport/records/p36-line-behaviour.trace`, captured from
+  the line-shaped read path, remains byte-immutable and pairs `match` through `split_trace`
+  over the converted pipeline.
+- **Module prose:** `packages/transport-leanin/OmpRpcTransport/LeanIn.lean` describes raw
+  chunk reads and `OmpRpc.Session`-owned line framing, the per-line byte cap, CR-LF
+  handling, suffix retention and the end-of-stream remainder; the owned child, stream, and
+  session module contracts state the same raw-chunk and driver-framing ownership.
+
+## Decision record amendment — byte-split-boundary replay (P36, SR1/SR2)
+
+These scenarios cover the byte-split-boundary outcome of the raw-chunk read hook:
+one transcript delivered under deterministic external chunk schedules through the public
+`OmpRpc.Session` machine entries produces the same canonical trace bytes as the base
+line-shaped behaviour record, and the real child pipe delivers split frames to
+`runSession`.
+
+### SR1 — split replay over scripted raw chunk schedules
+
+- **Reachability: `new surface` for SR1.** Base observation at revision
+  `74200a761c72f7ae703ecb09c567488a4000e8d8`: the intended external boundary — a scripted
+  `HookInterface` that delivers one transcript as arbitrary raw byte chunks under an
+  external split schedule — is genuinely absent under any name. The base read seam is
+  `HookInterface.readLine : Option Nat → LeanIn.Task.EAsync IO.Error (Except String SessionRead)`
+  with `SessionRead.line (bytes : ByteArray)` carrying one already-framed line (newline
+  and at most one preceding CR stripped, cap and EOF remainder enforced inside the hook),
+  and `SessionDriverState` has no framing buffer. There is no raw-chunk delivery entry, no
+  `SessionRead.chunk`, and no public raw-byte ingest into `Session` under an alternative
+  name. No cut is constructed and no pre-fix assertion red is manufactured; the approved
+  contract is accepted only when pinned and green on the final bytes.
+- **Absence evidence and detector controls.** Base evidence at revision
+  `74200a761c72f7ae703ecb09c567488a4000e8d8` is byte-pinned by blob OIDs: `OmpRpc/Session.lean`
+  blob `197589d14a9fe3fc5cc54e4a01b390f7daba7942` (91,938 bytes, sha256
+  `9584f2d0ec72330bb6b80455bfc7d3ce5ddd1a923fb8e0b254a2fca56e8a85f9`),
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean` blob
+  `31a4f4d12a936d2750d055ea15b49cab0633b057` (32,510 bytes, sha256
+  `78773a0fd25c2495ae78037024317e9c942dbb058c37f2845d13e4ee2eca06e1`), and
+  `packages/transport-leanin/OmpRpcTransport/LeanIn/Stream.lean` blob
+  `64abfd7769d3a21afffb685948fbffa48ecdbac7` (9,916 bytes, sha256
+  `b57ad62e610b93e98480270b188bf08e1af686da910e7d74482453828ef5b7a6`). Absence
+  evidence: `grep -nE 'readChunk|SessionRead\.chunk'` over each byte-pinned base blob exits 1
+  with zero matches, and `grep -nE '\| chunk \(bytes : ByteArray\)'` over the byte-pinned
+  base `OmpRpc/Session.lean` blob also exits 1 with zero matches. Detector-validity control
+  on the same byte-pinned base `OmpRpc/Session.lean` blob with the same `grep -nE` search
+  detector: `readLine|SessionRead\.line|HookOp` exits 0 and matches the base read-seam
+  vocabulary (including `readLine : Option Nat → …` at base line 217 and
+  `| readLine : Option Nat → HookOp …` at base line 226); on the byte-pinned base
+  `Child.lean` blob `readLineCap|BufReader` exits 0, and on the byte-pinned base `Stream.lean`
+  blob `readStreamLine|streamLineCap` exits 0. On the converted `OmpRpc/Session.lean` blob
+  `38173538e586c425709ef0dfafac2885349ff5d8` (sha256
+  `97759a60096eca36893747189b9ef76fbc03dfb93826b47fc6ad53c750783b12`) the target pattern
+  fires on `readChunk` at lines 181, 194, 214, 223, 246, 247, 1310, while the `SessionRead`
+  constructor is written `| chunk (bytes : ByteArray)` at line 161 and is matched by the
+  complementary pattern `grep -nE '\| chunk \(bytes : ByteArray\)' OmpRpc/Session.lean`, not
+  by `SessionRead\.chunk`; both target and constructor patterns return zero at base.
+  At base, `makeStreamHooks (transcript : ByteArray)` frames lines inside the hook via
+  `readStreamLine`/`streamLineCap` and exposes no split schedule or chunk-size control;
+  `HookInterface.readLine` returns complete lines; `Child.makeHooks`/`runSession` read
+  through `BufReader.readLine`/`readLineCap`; `Session.pump` takes `SessionDriverState`
+  with no framing field and `Engine.step`/`decodeFrame` operate on decoded frames or one
+  line's bytes. No equivalent raw-chunk delivery boundary exists under another name.
+- **Actor:** a session caller represented by the deterministic driver `split_replay`
+  (`tests/transport/SplitReplayDriver.lean`), driving the public `OmpRpc.Session.handshake`,
+  `Session.send`, `Session.pump`, and `Session.teardown` machine `.run` entries over a
+  scripted synchronous chunk `HookInterface`.
+- **Boundary:** the public raw-chunk hook seam (`HookInterface.readChunk` /
+  `SessionRead.chunk`) and the public Session machine entries and observation fields
+  (`SessionDriverState.events`, `parseErrors`, `engine.settled`, `stretchOpen`,
+  `tornDown`, `SessionPump` outcomes, `SessionError` constructors, `SessionRequest`
+  constructors), together with the scripted hook's own recorded `writeLog` and lifecycle
+  events. The scenario never calls private `frameNext`, `intakeOnce`,
+  `SessionFraming` internals, or any framing buffer, and never inspects hook-call counts
+  in the canonical trace.
+- **Canonical input and relation:** `fixtures/canonical_stream.jsonl` (881 bytes, no
+  trailing newline) is read as raw bytes. The baseline reference `B` is the exact byte
+  block between the `trace-stdout` line and the `trace-stderr` line (exclusive,
+  preserving newlines) in the immutable record `records/p36-line-behaviour.trace`,
+  containing the five `trace-intake`, two `trace-case`, and three `trace-summary` lines.
+  For every deterministic split schedule `P` of the schedule input, replaying
+  `Session.handshake`; `Session.send .prompt`; `Session.send .get_state`; pump until
+  settled with one `trace-intake` observation per pump call; `Session.send .get_state`;
+  `Session.teardown` with a 1000 ms budget, and formatting the observed public results
+  into the canonical trace block `T(P)` must satisfy byte-exact equality `T(P) == B`.
+- **Deterministic split schedules:** for the canonical stream `S`, `whole` (`[S]`),
+  `one-byte` (`S.size` one-byte chunks), `newline-boundaries` (split immediately before
+  and after every `0x0A`), `crlf-boundaries` (the CRLF-transformed stream split between
+  each `0x0D` and its following `0x0A` and after each following boundary),
+  `fixed-7`/`fixed-64`/`fixed-4096`, `seeded-1`/`seeded-7`/`seeded-19` (LCG
+  `x ← (x * 1103515245 + 12345) mod 2^31`, width `1 + (x mod 97)`), and
+  `two-part-every-offset` (every cut `k` in `1 .. S.size - 1`). For the cap-refusal input
+  `C` (`defaultMaxFrameBytes + 1` bytes of `0x61`), `cap-whole`, `cap-boundary`
+  (`defaultMaxFrameBytes - 1` then the remaining 2 bytes), and `cap-fixed-4096`
+  (consecutive 4096-byte chunks). The exhaustive two-part schedule pairs with
+  `cap-whole` to keep replay cost bounded while still comparing the full `B`; a 1-byte
+  cap schedule is deliberately fenced (its threshold crossing is covered by
+  `cap-boundary` and `cap-fixed-4096`, while byte-by-byte splitting is covered by
+  canonical `one-byte`).
+- **Cap-refusal case:** replayed `Session.handshake` returns typed
+  `SessionError.readFailed` with a nonempty detail containing `exceeded the read cap` and
+  `1048576`, and stream events `[spawn]`, formatted as the
+  `trace-case|scenario=cap-refusal|...` line and paired with the canonical-stream lines
+  into the combined trace block compared byte-exact to `B`. At least one cap split
+  crosses the cap threshold across a chunk boundary, exercising refusal from driver
+  framing.
+- **Affirmative self-controls:** baseline extraction asserts `B` is nonempty, starts with
+  `trace-intake|scenario=canonical-stream|phase=pump|index=1|`, contains
+  `trace-case|scenario=canonical-stream|outcome=ok|` and
+  `trace-case|scenario=cap-refusal|outcome=error:readFailed|`, and ends with
+  `trace-summary|scenario=total|arms=2` plus trailing newline; comparator sensitivity
+  asserts equality accepts `B` and rejects a one-byte mutation; schedule validity asserts
+  every partition's chunks are nonempty and concatenate to the schedule input,
+  `one-byte` has `S.size` chunks, two-part has `S.size - 1` offsets, and the hook's
+  served chunk count is tracked per replay with bounds by schedule class: canonical
+  schedules assert `served >= chunks.length` (every scheduled chunk is read), while cap
+  schedules assert `1 <= served <= chunks.length` because refusal can stop before the
+  final scheduled chunk (e.g. `cap-fixed-4096` stops after chunk 256 of 257); the
+  existing `tracePair` pairing of
+  `records/p36-line-behaviour.trace` against `.lake/build/bin/split_trace` remains the
+  independent baseline pairing control.
+- **Mock shape:** test-local `IO.Ref` state in `SplitReplayDriver.lean` holds the
+  schedule's raw chunks, pending list, served chunk count, spawned/closed/terminated
+  flags, verbatim write log, and lifecycle-event log. Every `HookInterface` entry is
+  built synchronously with `LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ...)` and
+  non-scheduling `push := fun _ => pure ()`; no executor, clock, process, network, or
+  model is used. `spawn` logs `spawn`; `write` refuses `"frame source is not spawned"` or
+  `"frame sink is closed"` and otherwise appends bytes verbatim; `readChunk` refuses
+  `"frame source is not spawned"`, serves the next precomputed nonempty chunk as
+  `.ok (.chunk c)`, and returns `.ok .eof` idempotently once exhausted (armed budgets
+  accepted, never `.timedOut`); `closeStdin` marks closed and logs; `terminate` marks
+  terminated and logs, matching `StreamState`/`StreamEvent` semantics.
+- **Repository paths:** scenario driver `tests/transport/SplitReplayDriver.lean`
+  (`lean_exe split_replay`); focused runner `tests/transport/split_replay_check.sh`;
+  fixtures `tests/transport/fixtures/canonical_stream.jsonl` and
+  `tests/transport/fixtures/split_pipe_stream.jsonl`; additive wiring in
+  `tests/transport/lakefile.lean` and `tests/transport/run.sh`; fake-child mode in
+  `tests/transport/FakeChild.lean`.
+- **Focused command:** `nix develop "path:$PWD" -c bash tests/transport/split_replay_check.sh`
+  from the worktree root. It builds `split_replay` and `fake_child` and runs the driver
+  with relative record/fixture/fake-child paths; it exits nonzero on any control failure
+  or mismatch and names the first differing line/byte.
+
+### SR2 — split-pipe sub-check over real child stdout
+
+- **Expected SR2 result:** the 3-line `fixtures/split_pipe_stream.jsonl` supplies a
+  ready frame, a negotiate response, and a settled `prompt_result`, giving `eventTags`
+  `completed:1:negotiate_protocol,promptCompleted:2:result:true:completed:none,settled`
+  and empty `parseErrors`/`parseErrorTags`.
+- **Classification: `focused alternative` / preserved-boundary regression guard.** At
+  base `74200a761c72f7ae703ecb09c567488a4000e8d8` the production `runSession` boundary
+  exists and its `BufReader.readLine` already frames arbitrary pipe write boundaries, so
+  this sub-check has no meaningful pre-fix assertion failure. `FakeChild --split` is a
+  new test-harness emission mode absent at base (`grep -n -- '--split'
+  tests/transport/FakeChild.lean` at base exits 1 with zero matches; the same detector
+  finds the existing `--hold`/`--drain-eof` flags, the affirmative control). No cut is
+  staged; this is completeness evidence run green on the converted pipeline.
+- **Actor/boundary/outcome:** a session caller invoking public
+  `OmpRpcTransport.LeanIn.Child.runSession` with a `.custom` spawn plan launching the
+  fake child with `--split` and `fixtures/split_pipe_stream.jsonl`, prompt `"hello"`,
+  and `shutdownDeadlineMs := 10000`. The call returns `.ok state`; the mapped
+  `eventTags`, `parseErrors`, `settled`, `stretchOpen`, and `tornDown` fields of the
+  returned public `SessionDriverState` are compared as structured values to baseline
+  fields parsed from `trace-case|scenario=canonical-stream|...` in
+  `records/p36-line-behaviour.trace`: `eventTags` must equal the baseline event-tag list
+  with the three entries `completed:2:prompt`, `completed:3:get_state`, and
+  `completed:4:get_state` removed — i.e.
+  `completed:1:negotiate_protocol,promptCompleted:2:result:true:completed:none,settled`,
+  since the 3-line fixture supplies ready, negotiate response, and settled
+  `prompt_result` with no prompt acknowledgment and no `get_state` responses — and
+  `parseErrors` must be empty (0 entries) with `parseErrorTags` empty, distinct from the
+  baseline canonical case's 1 `malformedJson`; the relation compares the observed
+  `parseErrors` count/list to empty rather than to the baseline parse-error list, while
+  `settled=true`, `stretchOpen=false`, `tornDown=true` still compare structured booleans
+  to the baseline fields. The `--split` flag-conflict control requires
+  `fake_child --split --hold <fixture>` to exit 2 with a stderr diagnostic, and the
+  affirmative control requires `fake_child --split <fixture>` alone to exit 0 and emit
+  the first scripted frame.
+- **Mock/fixture shape:** `FakeChild --split` keeps the fixture-line serving of the
+  default mode and writes each emitted frame in cycling explicit stdout chunks
+  `1, 2, 3, 5, 8` bytes with a separate terminator write, splitting a CRLF terminator
+  between `\r` and `\n` and flushing after each write. Combining `--split` with
+  `--hold`, `--drain-eof`, `--tail-no-newline`, `--close-stdin`, or `--oversize` is
+  refused with a stderr diagnostic and exit 2; existing modes are unchanged.
+  `fixtures/split_pipe_stream.jsonl` is hand-written sanitized JSONL: a ready frame, a
+  negotiate response with a CRLF terminator, and a settled `prompt_result` frame.
+- **Mechanism and wiring:** `SplitReplayDriver.lean` takes four relative paths (baseline
+  record, canonical fixture, pipe fixture, built `fake_child`), builds the canonical and
+  cap partitions, caches each cap schedule's replay trace, replays every canonical
+  partition through the public machines, and prints per-control, per-schedule, SR2, and
+  flag-control lines followed by the summary (nonzero exit on any mismatch or control
+  failure, with first differing line/byte on an equality mismatch). The focused runner
+  `split_replay_check.sh` builds `split_replay` and `fake_child` and invokes the driver
+  from `tests/transport`; `tests/transport/run.sh` invokes that runner after the
+  baseline `tracePair` pairing.

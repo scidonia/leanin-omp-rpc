@@ -21,7 +21,7 @@ package «omp-transport-leanin» where
   fixedToolchain := true
 
 require «omp-rpc» from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.21.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.22.1"
 
 /-- The `transport_leanin` library. Its root module is `OmpRpcTransport.LeanIn`. -/
 @[default_target]
