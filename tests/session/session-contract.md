@@ -6,7 +6,7 @@ The behavior checks under `tests/session/` drive the public entry points of
 `Session.send`, `Session.pump`, and `Session.attach` drivers over the injected
 `HookInterface`, and the precondition-guarded `Session.teardown` machine — over
 deterministic scripted frames and hand-written sanitized JSONL fixtures. They call no
-network, model, clock, or real child process; the hook callbacks of the machine-form
+network, model, clock, or real child process; the hook entries of the machine-form
 mock are served synchronously in-process
 by the scripted substrate — observations are the typed event lists and recorded
 hook-action logs the entry points return. `tests/session/run.sh` builds the library and
@@ -109,7 +109,7 @@ base are run records, not recorded here.
   constructed: the
   contract runs green against the current tree bytes.
 - **Mock shape (extends the pure-core mock):** the `ScriptEntry` script is served from an
-  `IO.Ref ScriptState` through `HookInterface` callbacks (scripted results, the recorded
+  `IO.Ref ScriptState` through `HookInterface` entries (scripted results, the recorded
   `ScriptAction` log, and setup-error capture); an exhausted script is a loud setup
   failure. Each machine entry runs synchronously through the generated
   `run ops args (completion : LeanIn.Async.CompletionOf SessionError R)`, delivering its
@@ -117,7 +117,7 @@ base are run records, not recorded here.
   read back from the `IO.Ref`. The mock records spawn, every write with its exact bytes,
   and every read with its armed budget (always `none` in SS11–SS16); closeStdin and
   terminate are scripted and recorded once the teardown scenarios landed. No real
-  child, network, model, or clock; the hook callbacks are served synchronously by the
+  child, network, model, or clock; the hook entries are served synchronously by the
   scripted mock.
 - **Relational assertions (extends the pure-core forms):** the action log asserts exact
   order
@@ -366,7 +366,7 @@ base are run records, not recorded here.
   replay on the final bytes; no cut is constructed.
 - **Mock-shape revision:** scripts, logs, assertions, and scenario ids are unchanged;
   the harness serves the same `ScriptEntry` scripts from an `IO.Ref ScriptState` through
-  `HookInterface` callbacks and drives the generated `run` synchronously with a
+  `HookInterface` entries and drives the generated `run` synchronously with a
   `CompletionOf SessionError` completion into cells (no executor). Exhausted script
   remains a loud setup failure.
 - **`hookFailed` fence:** `SessionError.hookFailed` is unpinned — the scripted hooks
@@ -636,7 +636,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 ### SS11 — Handshake walks once over the hooks
 
 - **Actor:** a session caller driving `Session.handshake` from `session_check` over
-  the scripted `HookInterface` callbacks driven through the machine runner.
+  the scripted `HookInterface` entries driven through the machine runner.
 - **Boundary:** `Session.handshake` on the public driver surface; the recorded
   hook-action log and the returned state are the external boundary the scenario
   observes.
@@ -760,7 +760,7 @@ AGENTS.md); `ready_v2_capability.jsonl` carries the same bytes as its session-ar
 ### SS17 — Teardown with an open stretch refuses typed and changes nothing
 
 - **Actor:** a session caller driving `Session.teardown` from `session_check` over
-  the scripted `HookInterface` callbacks driven through the machine runner.
+  the scripted `HookInterface` entries driven through the machine runner.
 - **Boundary:** `Session.teardown` on the public driver surface; the typed refusal,
   the recorded hook-action log, and the caller-held state are the external boundary the
   scenario observes.
@@ -1620,7 +1620,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
   `Session.pump`, `Session.teardown`, `handshakeLoop`, and `drainToEof` at that revision. No cut is
   constructed: the contract runs green against the current tree bytes.
 - **Mock shape (extends the driver mock):** the scripted fake child serves the attach script from
-  the `IO.Ref ScriptState` through `HookInterface` callbacks — spawn ok; ready bytes; two writes;
+  the `IO.Ref ScriptState` through `HookInterface` entries — spawn ok; ready bytes; two writes;
   negotiate response id "3"; open_session response id "4"; then the pump leg reads the steer
   response id "2". The rehydrated state is built inside the same `runScript` program by
   `handshakeM` and `sendM` (negotiate id "1" correlated; `.steer` id "2" in flight; `nextId` 3) —
@@ -1666,7 +1666,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS44 — Attach binds a rehydrated state to a fresh child and resumes without re-submission
 
 - **Actor:** a session caller driving `Session.attach` and `Session.pump` from `session_check`
-  over the scripted `HookInterface` callbacks driven through the machine runner.
+  over the scripted `HookInterface` entries driven through the machine runner.
 - **Boundary:** `Session.attach` on the public driver surface; the recorded hook-action log, the
   returned driver state, and the pump result are the external boundary the scenario observes.
 - **Given:** a rehydrated state built by driving real machines: `handshakeM` over spawn ok → ready
@@ -1738,7 +1738,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS45 — Attach onto a child without the session id refuses typed
 
 - **Actor:** a session caller driving `Session.attach` from `session_check` over the scripted
-  `HookInterface` callbacks driven through the machine runner.
+  `HookInterface` entries driven through the machine runner.
 - **Boundary:** `Session.attach`'s bind-verification raise path on the public driver surface; the
   typed error value and the recorded hook-action log are the external boundary the scenario
   observes.
@@ -1807,7 +1807,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS46 — Teardown after attach obeys the final-settle guard
 
 - **Actor:** a session caller driving `Session.attach`, `Session.pump`, and `Session.teardown`
-  from `session_check` over the scripted `HookInterface` callbacks driven through the machine
+  from `session_check` over the scripted `HookInterface` entries driven through the machine
   runner.
 - **Boundary:** the teardown-after-attach sequence on the public driver surface; the typed
   refusals, the returned states' stretch and teardown fields, and the recorded hook-action log are
@@ -1992,7 +1992,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS48 — Attach refuses a torn-down state before any hook
 
 - **Actor:** a session caller driving `Session.attach` from `session_check` over the scripted
-  `HookInterface` callbacks driven through the machine runner.
+  `HookInterface` entries driven through the machine runner.
 - **Boundary:** `Session.attach`'s precondition discipline on the public driver surface; the typed
   refusal and the recorded hook-action log are the external boundary the scenario observes.
 - **Given:** a torn-down state built by real machines — handshake (negotiate id "1"); `sendM
@@ -2058,7 +2058,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 
 - **Actor:** an RPC session caller using the public `OmpRpc.Session` API (`Session.submit`,
   `Session.step`, and `Session.awaitCompletion`) from `session_check` over the scripted
-  `HookInterface` callbacks driven through the machine runner.
+  `HookInterface` entries driven through the machine runner.
 - **Boundary:** public `Session.awaitCompletion` over a submitted prompt's correlation id,
   driven by the existing scripted `HookInterface` harness; the returned typed event, the
   raised typed error, and the recorded hook-action log are the external boundary the
@@ -2133,7 +2133,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS50 — Matching awaits consume events once in queue order; stale is not completion
 
 - **Actor:** a session caller driving the public `OmpRpc.Session` API from
-  `session_check` over the scripted `HookInterface` callbacks.
+  `session_check` over the scripted `HookInterface` entries.
 - **Boundary:** public `Session.awaitCompletion` and `Session.awaitEvent` calls over the
   driver's event queue; the returned typed events, typed refusal, residual queue, and
   recorded hook-action log are the external boundary the scenario observes.
@@ -2161,7 +2161,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS51 — Prompt settlement ignores a buffered prior settle
 
 - **Actor:** a session caller driving `Session.awaitPromptSettlement` from
-  `session_check` over the scripted `HookInterface` callbacks.
+  `session_check` over the scripted `HookInterface` entries.
 - **Boundary:** public `Session.awaitPromptSettlement` for a live stretch opener; the
   returned settlement event, residual queue, stretch/openers/engine-settled state, and
   recorded hook-action log are the external boundary the scenario observes.
@@ -2189,7 +2189,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS52 — Rejected active prompt surfaces a typed settlement refusal
 
 - **Actor:** a session caller driving `Session.awaitPromptSettlement` from
-  `session_check` over the scripted `HookInterface` callbacks.
+  `session_check` over the scripted `HookInterface` entries.
 - **Boundary:** public `Session.awaitPromptSettlement` for an active prompt; the raised
   typed refusal and recorded hook-action log are the external boundary the scenario
   observes.
@@ -2208,7 +2208,7 @@ absence asserted here is a detected absence, not a detector that matches nothing
 ### SS53 — A never-matching wait refuses typed at EOF and after real teardown without another read
 
 - **Actor:** a session caller driving `Session.awaitEvent` and `Session.teardown` from
-  `session_check` over the scripted `HookInterface` callbacks.
+  `session_check` over the scripted `HookInterface` entries.
 - **Boundary:** public `Session.awaitEvent` with one stable predicate before and after a
   successful public `Session.teardown`; the returned event, typed refusals, residual
   queue, and recorded hook-action log are the external boundary the scenario observes.

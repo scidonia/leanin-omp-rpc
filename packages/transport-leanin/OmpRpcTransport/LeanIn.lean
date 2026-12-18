@@ -16,8 +16,8 @@ top-level module namespace `OmpRpcTransport` so that its build tree does not sha
 
 Implemented modules: `OmpRpcTransport.LeanIn.Env` for parent-environment enumeration,
 delta merging, and child environment assembly (Linux only for 0.1.0);
-`OmpRpcTransport.LeanIn.Child` for the real `HookInterface` callbacks over a LeanIn
-child process (`makeHooks (push) (plan : SpawnPlan)`) and the top-level session runner
+`OmpRpcTransport.LeanIn.Child` for the real `HookInterface` machine-typed entries over a
+LeanIn child process (`makeHooks (push) (plan : SpawnPlan)`) and the top-level session runner
 (`runSession (config : SessionRunConfig) : IO (Except SessionError SessionDriverState)`),
 which spawns the child from `config.spawn` (a `SpawnPlan`: `.omp` renders its `SpawnOptions`
 with `OmpRpc.Spawn.render`, `.custom` passes its argv and env delta verbatim) and drives

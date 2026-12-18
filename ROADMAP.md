@@ -215,8 +215,9 @@ byte-to-event machine — line framing under the 1 MiB cap and EOF remainder, ch
 reassembly, frame decode and engine intake over raw child-stdout bytes, pinned by
 split-boundary independence against a record of the current line-shaped behaviour.
 P37 gives the two demos (and future executables) one shared carrier-loop/executor
-scaffold instead of each hand-rolling `withCarrierLoop` setup, `captureError` and
-error printing. P35, P36 and P37 are independent after P34; the only overlap is
+scaffold instead of each hand-rolling `withCarrierLoop` setup and error printing
+(P34 already deleted the demos' `captureError` shim). P35, P36 and P37 are
+independent after P34; the only overlap is
 P36's `Child.lean` edit beside P37's new scaffold module in the same package,
 merged at acceptance.
 
