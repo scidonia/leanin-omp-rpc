@@ -11,19 +11,21 @@ TX14–TX15 drive `.custom` spawn plans through the scripted `fake_wrapper` fixt
 (which records the exact argv and environment it received and execs the fake child) via
 `runSession` and `makeHooks`, TX16 drives a `.custom` missing-program spawn failure
 through `runSession`, and TX17 drives `Session.attach` over plan-built hooks from a
-`.custom` plan through `fake_wrapper`, pinning the attach composition; TX9 drives the public `HookInterface` callbacks against the live `omp --mode rpc` binary
+`.custom` plan through `fake_wrapper`, pinning the attach composition; TX9 drives the public `HookInterface` entries against the live `omp --mode rpc` binary
 with no fixtures and no model call; SX1–SX4 drive `OmpRpcTransport.LeanIn.Stream`
 (`makeStreamHooks`), a scripted in-memory bidirectional stream with no child process —
-SX1 drives the returned callbacks directly, and SX2–SX4 drive the session machines over
+SX1 drives the returned entries directly, and SX2–SX4 drive the session machines over
 the stream hooks with the hand-written fixture transcripts (and an inline oversize
 transcript). TX3 is retired with the hand-rolled JSONL
 line-assembly module it pinned — P16; the gap keeps the surviving TX1–TX2 and TX4–TX17 ids
 stable. `tests/transport/run.sh` builds the library, check
 executable, fake child, fake wrapper, the six-scenario `transport_trace` driver, the
-seven-scenario `transport_race_trace` driver, and leanin's `tracePair` harness, runs the
-affirmative-controlled CPS-finalizer census and the committed-record `tracePair` pairings
-(see "runSession compiled-finalizer record" and "openChild delivery-versus-bracket race
-record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
+seven-scenario `transport_race_trace` driver, the ten-scenario `hook_trace` driver, and
+leanin's `tracePair` harness, runs the affirmative-controlled CPS-finalizer census, the
+affirmative-controlled deleted-shim census and `HookInterface` structural check, and the
+committed-record `tracePair` pairings (see "runSession compiled-finalizer record",
+"openChild delivery-versus-bracket race record", and "Machine-typed hook interface and
+hook trace record" below), resolves `omp`, and exits nonzero on any mismatch or named setup failure; when
 `omp` is absent from `PATH` it prints
 `transport: live handshake skipped (omp not found)` and runs the suite in skip-live
 mode — TX1–TX2, TX4–TX17, and SX1–SX4 run, TX9 not run (the skip is stated, never
@@ -31,29 +33,44 @@ silent; see the TX9 environment contract below).
 
 ## Hooks-surface note
 
-The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` callback record.
+The transport's hook-injection surface is `OmpRpc.Session`'s `HookInterface` entry record:
+a `push : LeanIn.Task.Item → BaseIO Unit` route field plus five machine-typed
+`LeanIn.Task.EAsync IO.Error` entries — `spawn`, `write`, `readLine`, `closeStdin`, and
+`terminate` — with value types `Except String Unit`, `Except String Unit`,
+`Except String SessionRead`, `Unit`, and `Unit` respectively. Each entry's value payload
+carries the typed result or typed refusal; its failure channel carries a raw `IO.Error`.
+The private `HookOp` GADT and `Awaitable HookInterface (HookOp α) α` instance route each
+consumer operation through `LeanIn.Async.Machine.awaitOp ops.push`, resuming the machine
+with the entry's value and delivering an entry's `.error ioErr` to the machine's failure
+channel; the `Session` machine bodies are unchanged.
 `makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) : IO HookInterface`
 resolves `.omp options` through `OmpRpc.Spawn.render`, passes `.custom argv env` verbatim,
-and schedules each hook's existing `EAsync IO.Error` action through the supplied executor
-inject and delivers its value (or outer `IO.Error`) to the callbacks' continuations; the spawn bracket,
-`BufReader` read path, and `ChildState` are unchanged, and armed reads use one
+and populates the record's `push` route and compiled `async def` entries (`openChild` for
+`spawn`, `hookWrite`, `hookReadLine`, `hookCloseStdin`, and `terminateChild` for
+`terminate`, which awaits the spawned bracket task's settlement); no CPS callback or
+two-continuation fields remain. The transport shims `hookEAsync`, `runHookAction`, and
+`ioAct` and the demos' `captureError` are deleted. The spawn bracket, `BufReader` read
+path, and `ChildState` are unchanged, and armed reads use one
 `LeanIn.Runtime.timeoutRaw` race over the `readLineOnce` machine (the hand-written
-`withTimeoutExcept` continuation is deleted). The private machines `pumpUntilSettled` and
+`withTimeoutExcept` wrapper is deleted). The private machines `pumpUntilSettled` and
 `driveSession` are compiled `async def ... raises SessionError` over that interface
 calling `Session.handshake.run`, `Session.send.run`, `Session.pump.run`, and
 `Session.teardown.run`; `driveSession` is private, with its end-to-end behavior covered
 through `runSession` by TX14/TX16. `runSession` keeps its outer structure and typed result
-`Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the callbacks directly through
+`Except SessionError SessionDriverState`. TX8/TX9/TX10/TX13 drive the entries directly through
 the same public `makeHooks` record; TX5/TX6/TX7/TX11/TX12 drive `runSession`. The package's
 other `HookInterface` construction entry is
 `makeStreamHooks (transcript : ByteArray) : IO StreamHooks` from
-`OmpRpcTransport.LeanIn.Stream`: it builds the same callback record over a scripted
-in-memory bidirectional stream, delivering continuations synchronously from plain `IO`
-with no executor, live clock, or process, under the same documented `readLine` cap and
-EOF contract. SX1 drives its callbacks directly, and SX2–SX4 drive a test-local
-lifecycle machine built on the public `Session.handshake`/`Session.send`/`Session.pump`/
-`Session.teardown` machines over it (SX3 drives `Session.handshake`/`Session.send`
-step-by-step). The historical
+`OmpRpcTransport.LeanIn.Stream`: it builds synchronous
+`LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ...)` entries over a scripted in-memory
+bidirectional stream with a non-scheduling `push` route and with no executor, live clock, or
+process, under the same documented `readLine` cap and EOF contract. SX1 drives its entries
+directly, and SX2–SX4 drive a test-local lifecycle machine built on the public
+`Session.handshake`/`Session.send`/`Session.pump`/`Session.teardown` machines over it (SX3
+drives `Session.handshake`/`Session.send` step-by-step). `tests/transport/run.sh` builds the
+ten-scenario `hook_trace` driver, pairs `records/hooks-preflip-cps.trace` against it, and
+runs the affirmative-controlled deleted-shim census and `HookInterface` structural check
+(see "Machine-typed hook interface and hook trace record" below). The historical
 base-observation quotes naming the deleted CPS hook record remain verbatim in the reachability
 sections below.
 
@@ -296,7 +313,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the record is a public entry point, and driving hooks directly is
   the same boundary action the live-handshake check (TX9) uses.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
+- **Boundary:** the public `HookInterface` entries over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_drain.jsonl` (ready, negotiate response id
   `"1"`, settled prompt result id `"2"`) and `extraArgs := [<fixture path>,
@@ -359,7 +376,7 @@ observed).
 ## Live-omp decision record (TX9)
 
 The TX9 scenarios cover the live `omp --mode rpc` handshake driven through the public
-`HookInterface` callbacks of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
+`HookInterface` entries of `OmpRpcTransport.LeanIn.Child`. Fields shared by TX9; the
 scenario's own section states its actor, boundary, given, when, and observable outcome.
 
 ### Shared fields (TX9)
@@ -425,7 +442,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 - **Actor:** a check caller driving the `makeHooks` hook record directly against the
   real `omp --mode rpc` child (the same boundary action as TX8, now against the real
   binary).
-- **Boundary:** the public `HookInterface` callbacks over the real child; each hook's
+- **Boundary:** the public `HookInterface` entries over the real child; each hook's
   result and the recorded outgoing-write list are the observable.
 - **Given:** `SpawnOptions` with `program := <omp path resolved by run.sh>` and
   `session := .withoutSession` (rendered argv `[omp, --mode, rpc, --no-session]`, empty
@@ -465,7 +482,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the public `makeHooks` hook record from
   `transport_check` in a bounded stress loop.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; per-hook
+- **Boundary:** the public `HookInterface` entries over the fake child; per-hook
   `Except`/`SessionRead` results, the captured `terminate` result, and the completion
   of each driven program are the observable.
 - **Given:** fixture `fake_drain.jsonl` and `extraArgs := [<fixture path>,
@@ -628,7 +645,7 @@ scenario's own section states its actor, boundary, given, when, and observable o
 
 - **Actor:** a check caller driving the `makeHooks` hook record directly from
   `transport_check` — the same boundary action TX8/TX10 use.
-- **Boundary:** the public `HookInterface` callbacks over the fake child; each hook's
+- **Boundary:** the public `HookInterface` entries over the fake child; each hook's
   `Except`/`SessionRead` result is the observable.
 - **Given:** options with fixture `fake_tail.jsonl` (byte-identical copy of
   `fake_drain.jsonl`: ready, negotiate response id `"1"`, settled prompt_result id `"2"`)
@@ -770,9 +787,9 @@ states its actor, boundary, given, when, and observable outcome.
 ### TX15 — makeHooks .custom plan driven hook-by-hook
 
 - **Actor:** a check caller building the hook record with `makeHooks push plan` from
-  `transport_check` and driving the public `HookInterface` callbacks directly.
+  `transport_check` and driving the public `HookInterface` entries directly.
 - **Boundary:** the public `makeHooks` entry point over `.custom plannedArgv delta` and the
-  `HookInterface` callbacks it returns; the wrapper's recorded argv and environment and
+  `HookInterface` entries it returns; the wrapper's recorded argv and environment and
   each hook's `Except`/`SessionRead` result are the observables.
 - **Given:** a temporary record prefix; planned argv `[<fake_wrapper>, <fake_child>,
   "--mode", "rpc", <fixtures/fake_drain.jsonl>, "--drain-eof"]`; delta
@@ -893,7 +910,7 @@ actor, boundary, given, when, and observable outcome.
   [("1", "steer")]`, `nextId 2`, unnegotiated, `submissions [("1", steer, .awaiting)]`
   (pinned as rehydration preconditions); fresh hooks built with
   `runWithFreshHooks (.custom plannedArgv delta)` and `makeHooks`, whose program drives
-  `Session.attach.run` for `sess-attach-1` and then `hooks.terminateFn`; fixture
+  `Session.attach.run` for `sess-attach-1` and then `hooks.terminate`; fixture
   `fake_attach.jsonl` (ready, negotiate response id `"2"`, open_session response id
   `"3"` reporting `sess-attach-1`).
 - **When:** `Session.attach` is driven for `sess-attach-1` over the plan-built hooks in
@@ -987,8 +1004,8 @@ states its actor, boundary, given, when, and observable outcome.
 ### SX1 — scripted stream hooks: lifecycle, typed refusals, cap, EOF tail
 
 - **Actor:** a check caller invoking the public `makeStreamHooks` and driving the
-  returned `HookInterface` callbacks directly (`spawnFn`, `writeFn`, `readLineFn`,
-  `closeStdinFn`, `terminateFn`).
+  returned `HookInterface` entries directly (`spawn`, `write`, `readLine`,
+  `closeStdin`, `terminate`).
 - **Boundary:** the public stream-hook construction entry
   `OmpRpcTransport.LeanIn.Stream.makeStreamHooks` (exported through
   `OmpRpcTransport.LeanIn`) and the `HookInterface` it returns — a scripted
@@ -999,36 +1016,36 @@ states its actor, boundary, given, when, and observable outcome.
   (`"pending\n"`), the CR check (`"first\r\nsecond\rthird\nfourth\r"`), the cap check
   (inline 2097152-byte `a` line with no newline), and the EOF-tail check
   (`fake_tail.jsonl` lines joined by `\n` with no trailing newline).
-- **When / Then (each a fresh hooks record, callbacks driven directly):**
-  - Main `fake_drain.jsonl` sequence: `spawnFn` → `.ok ()`; `readLineFn none` →
-    `.ok (.line <ready line bytes>)`; `writeFn (utf8 "trigger\n")` → `.ok ()`;
-    armed `readLineFn (some 5000)` → `.ok (.line <negotiate line bytes>)`;
-    `closeStdinFn` → `ok ()`; `readLineFn (some 5000)` →
-    `.ok (.line <prompt_result line bytes>)`; next `readLineFn (some 5000)` →
-    `.ok .eof`; `writeFn (utf8 "late\n")` → `.error "frame sink is closed"`;
-    `terminateFn` → `ok ()`; a subsequent `spawnFn` →
+- **When / Then (each a fresh hooks record, entries driven directly):**
+  - Main `fake_drain.jsonl` sequence: `spawn` → `.ok ()`; `readLine none` →
+    `.ok (.line <ready line bytes>)`; `write (utf8 "trigger\n")` → `.ok ()`;
+    armed `readLine (some 5000)` → `.ok (.line <negotiate line bytes>)`;
+    `closeStdin` → `ok ()`; `readLine (some 5000)` →
+    `.ok (.line <prompt_result line bytes>)`; next `readLine (some 5000)` →
+    `.ok .eof`; `write (utf8 "late\n")` → `.error "frame sink is closed"`;
+    `terminate` → `ok ()`; a subsequent `spawn` →
     `.error "frame source is terminated"`. Recorded state: `events ==
     [spawn, closeStdin, terminate]`, `writeLog == [utf8 "trigger\n"]` (accepted write
     only), `closed == true`, `terminated == true`, `spawned == false`.
-  - Fresh pre-spawn hooks: `writeFn` → `.error "frame source is not spawned"` and
-    `readLineFn none` → `.error "frame source is not spawned"`; recorded state keeps
+  - Fresh pre-spawn hooks: `write` → `.error "frame source is not spawned"` and
+    `readLine none` → `.error "frame source is not spawned"`; recorded state keeps
     `writeLog == []`, `events == []`, `spawned == false`, and the transcript pending
     bytes unconsumed.
-  - Fresh CR hooks: `spawnFn` → `.ok ()`; reads yield `"first"` (`\r\n` stripped),
+  - Fresh CR hooks: `spawn` → `.ok ()`; reads yield `"first"` (`\r\n` stripped),
     `"second\rthird"` (bare `\r` preserved mid-line), and `"fourth\r"` (trailing bare
-    `\r` preserved at end of stream), then `.ok .eof`; `terminateFn` → `ok ()`.
+    `\r` preserved at end of stream), then `.ok .eof`; `terminate` → `ok ()`.
   - Fresh oversize hooks: cap precondition `defaultMaxFrameBytes < 2097152`;
-    `spawnFn` → `.ok ()`; `readLineFn none` refuses with a detail containing the cap
+    `spawn` → `.ok ()`; `readLine none` refuses with a detail containing the cap
     marker `exceeded the read cap` and the cap value from `defaultMaxFrameBytes`, and a
-    following armed `readLineFn (some 5000)` also refuses (no split line delivered);
+    following armed `readLine (some 5000)` also refuses (no split line delivered);
     recorded state keeps `eofReached == false` and the pending suffix unconsumed.
-  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawnFn` → `.ok ()`;
-    `readLineFn none` → ready line; `writeFn (utf8 "trigger\n")` → `.ok ()`; armed
-    `readLineFn (some 5000)` → negotiate line; `closeStdinFn` → `ok ()`; post-close
-    armed `readLineFn (some 5000)` delivers the unterminated tail as one final line
-    whose bytes equal the fixture's third line; next `readLineFn (some 5000)` →
-    `.ok .eof`; `terminateFn` → `ok ()`.
-- **Why:** pins the scripted stream hooks' documented callback contract — lifecycle
+  - Fresh `fake_tail.jsonl` transcript (unterminated third line): `spawn` → `.ok ()`;
+    `readLine none` → ready line; `write (utf8 "trigger\n")` → `.ok ()`; armed
+    `readLine (some 5000)` → negotiate line; `closeStdin` → `ok ()`; post-close
+    armed `readLine (some 5000)` delivers the unterminated tail as one final line
+    whose bytes equal the fixture's third line; next `readLine (some 5000)` →
+    `.ok .eof`; `terminate` → `ok ()`.
+- **Why:** pins the scripted stream hooks' documented hook-entry contract — lifecycle
   logs, per-trigger typed refusals, write recording, line consumption with CRLF
   stripping and suffix retention, the mandatory read cap without split or retry, and
   the lenient EOF-remainder delivery — without a process or clock.
@@ -1136,11 +1153,11 @@ its actor, boundary, given, when, and observable outcome.
 ### SX3 — typed write failure on send after explicit close
 
 - **Actor:** a check caller driving `Session.handshake` then `Session.send`
-  step-by-step over the stream hooks returned by `makeStreamHooks`, invoking
-  `closeStdinFn` through the check's hook-invocation helper.
+  step-by-step over the stream hooks returned by `makeStreamHooks`, invoking the
+  public `closeStdin` entry through the check's hook-invocation helper.
 - **Boundary:** the public stream `HookInterface` from `makeStreamHooks` driven through
   the session machines `Session.handshake.run` and `Session.send.run`; the machine
-  outcome, `closeStdinFn`'s `Except IO.Error Unit` result, and the recorded `StreamHooks`
+  outcome, the `closeStdin` entry's `Except IO.Error Unit` result, and the recorded `StreamHooks`
   state (`writeLog`, `events`, `closed`, `spawned`) are the observables.
 - **Given:** the newline-terminated `fake_lifecycle.jsonl` three-line transcript; the
   expected handshake write
@@ -1148,7 +1165,7 @@ its actor, boundary, given, when, and observable outcome.
   derived from the production encoder; prompt message `"hello"`.
 - **When / Then (in order):**
   1. `Session.handshake.run stream.hooks` resolves `.ok handshakeState`;
-  2. explicit `closeStdinFn` → `.ok ()`;
+  2. explicit `closeStdin` → `.ok ()`;
   3. recorded state immediately after close: `writeLog` is exactly `[negotiateWrite]`
      — the handshake's negotiate write and nothing else;
   4. `Session.send.run stream.hooks handshakeState (.prompt (promptParams "hello"))` →
@@ -1273,12 +1290,15 @@ end of stream as `.eof` — and no TX pins the removed route.
 
 The session program in `OmpRpcTransport.LeanIn.Child` is a compiled `async def` machine
 whose first top-level item is the single `finally do` terminate finalizer. The finalizer
-awaits `terminate` through `hookEAsync` and throws on an `IO.Error` reap failure, so a
-teardown failure wins over the body result and is rethrown at the `IO` boundary; a
-successful termination preserves the body result. The earlier CPS finalizer wrapper has
-been deleted, while `makeHooks` callbacks and `terminateChild` remain CPS; `openChild`'s
-delivery-versus-bracket race is a compiled `async def` machine using the first-wins
-`RawCell` wrapper pair (see "openChild delivery-versus-bracket race record" below).
+awaits `ops.terminate` through `LeanIn.Async.awaitOp push` and throws on an `IO.Error`
+reap failure, so a teardown failure wins over the body result and is rethrown at the `IO`
+boundary; a successful termination preserves the body result. The earlier CPS finalizer
+wrapper has been deleted; the `makeHooks` entries (`openChild`, `hookWrite`,
+`hookReadLine`, `hookCloseStdin`, `terminateChild`) are compiled `async def` entries on
+the machine-typed `HookInterface` (see "Machine-typed hook interface and hook trace
+record" below), and `openChild`'s delivery-versus-bracket race is a compiled `async def`
+machine using the first-wins `RawCell` wrapper pair (see "openChild
+delivery-versus-bracket race record" below).
 
 The pre-flip CPS `runSession` trace record
 `tests/transport/records/run-session-cps.trace` was captured against base revision
@@ -1356,3 +1376,128 @@ concurrently with bracket resolution, and the outer `.error ioErr` bracket-failu
 likewise cannot be forced through the public boundary. Both mappings and the
 release-on-settle behavior are preserved and source-inspected in the machine form; no cut
 is constructed.
+
+## Machine-typed hook interface and hook trace record
+
+`HookInterface` in `OmpRpc/Session.lean` is the machine-typed entry record on the
+consumer awaitable route. Its fields are the `push : LeanIn.Task.Item → BaseIO Unit`
+route plus the five `LeanIn.Task.EAsync IO.Error` entries `spawn`
+(`Except String Unit`), `write` (`ByteArray → Except String Unit`), `readLine`
+(`Option Nat → Except String SessionRead`), `closeStdin` (`Unit`), and `terminate`
+(`Unit`). Each entry's value payload carries the typed result or typed refusal, and its
+failure channel carries a raw `IO.Error`. A compiled `async def` entry builds a fresh
+machine state and completion on every await, so re-awaiting a zero-argument entry value
+is a fresh invocation and idempotence remains owned by `ChildState`/`StreamState`. The
+private `HookOp` GADT and `Awaitable HookInterface (HookOp α) α` instance dispatch each
+constructor to its entry through `LeanIn.Async.Machine.awaitOp ops.push`, resuming the
+machine with the `.ok` value and mapping the outer `Except IO.Error` `.error ioErr` to the
+machine failure channel; no `Session` machine body, state record, event type, or public
+`SessionError` value changes. The `push` route is the executor route (`Child` supplies
+the executor's shared push); synchronous implementations whose entries complete inline
+from `LeanIn.Task.Async.ofIO` supply a non-scheduling route (`fun _ => pure ()`).
+
+`makeHooks (push : LeanIn.Task.Item → BaseIO Unit) (plan : SpawnPlan) : IO HookInterface`
+keeps its signature and populates `push` plus five compiled `async def` entries:
+`openChild` (`spawn`), `hookWrite` (`write`), `hookReadLine` (`readLine`),
+`hookCloseStdin` (`closeStdin`), and `terminateChild` (`terminate`). `terminateChild`
+is a compiled `async def` that clears the child handle, releases the finish semaphore,
+and awaits the spawned bracket task's settlement, returning silently on `.ok (.ok ())`
+and `.ok (.error _)` and throwing on `.error ioErr`; leanin#225's ordinary-completion
+failure sink settles a bracket teardown failure as the bracket task's outer `.error`,
+which surfaces a teardown failure through the entry's `IO.Error` failure channel.
+`withSpawn` owns kill/reap and the ESRCH tolerance, and terminate remains idempotent
+and a no-op before spawn. Every hook behavior is preserved: `.omp` rendering through
+`OmpRpc.Spawn.render` and `.custom` verbatim argv/env; render, empty-argv, `childEnv`,
+and LeanIn spawn-failure detail strings and prefixes; managed-end refusal details;
+whole-buffer `writeAll` with zero-accept/over-report/fuel/write-error details;
+`readLine`'s mandatory `defaultMaxFrameBytes` cap, suffix retention, newline and `\r\n`
+stripping, bare `\r` preservation, lenient EOF remainder, armed whole-read budget
+(`timedOut`), and typed failure details; `closeStdin`'s close and inherited-descriptor
+no-op; and `terminate`'s idempotence, silent normal/launch-failure/already-reaped
+settlement, and no-op before spawn. The deleted shims `ioAct`, `hookEAsync`,
+`runHookAction`, and `captureError` are absent from the transport package and demos;
+`makeStreamHooks` and the session check's scripted interface build synchronous
+`LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ...)` entries with a non-scheduling
+`push` route, preserving the stream and scripted behaviors without an executor.
+
+The form-stable `tests/transport/HookTraceDriver.lean` (`lean_exe hook_trace`) drives
+ten deterministic scenarios through the stable public boundaries `makeStreamHooks` plus
+`Session.handshake`/`Session.send`/`Session.pump`/`Session.teardown`, and
+`makeHooks`/`runSession` over `fake_child`, and is built unchanged against both the
+pre-flip CPS form and the machine form. The record
+`tests/transport/records/hooks-preflip-cps.trace` was captured before the production flip
+at base revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394` with the header
+`trace-record|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394|exit=0|bytes-out=2128|bytes-err=0`
+and relative arguments `.lake/build/bin/hook_trace` and `.lake/build/bin/fake_child`; it
+covers `stream-handshake`, `stream-lifecycle`, `stream-unspawned-teardown`,
+`child-lifecycle`, `child-drain-eof`, `child-write-failed`, `child-read-failed`,
+`child-deadline`, `child-render-refusal`, and `child-spawn-failure`. Its declared arm
+columns are `streamHandshake`, `streamLifecycle`, `streamUnspawnedTeardown`,
+`childLifecycle`, `childDrainEof`, `childWriteFailed`, `childReadFailed`, `childDeadline`,
+`childRenderRefusal`, `childSpawnFailure`, and `total` (each per-scenario column value 1,
+`total` value 10). From `tests/transport`, the record was captured once with leanin's
+`tracePair record`:
+
+```sh
+../../.lake/packages/leanin/.lake/build/bin/tracePair record \
+  --scenario p34-hooks-preflip-cps \
+  --base 421e4c7ef6e3c239a9bd5c4096ba37aef3767394 \
+  --out records/hooks-preflip-cps.trace \
+  --column 'streamHandshake=trace-summary|scenario=stream-handshake:arms' \
+  --column 'streamLifecycle=trace-summary|scenario=stream-lifecycle:arms' \
+  --column 'streamUnspawnedTeardown=trace-summary|scenario=stream-unspawned-teardown:arms' \
+  --column 'childLifecycle=trace-summary|scenario=child-lifecycle:arms' \
+  --column 'childDrainEof=trace-summary|scenario=child-drain-eof:arms' \
+  --column 'childWriteFailed=trace-summary|scenario=child-write-failed:arms' \
+  --column 'childReadFailed=trace-summary|scenario=child-read-failed:arms' \
+  --column 'childDeadline=trace-summary|scenario=child-deadline:arms' \
+  --column 'childRenderRefusal=trace-summary|scenario=child-render-refusal:arms' \
+  --column 'childSpawnFailure=trace-summary|scenario=child-spawn-failure:arms' \
+  --column 'total=trace-summary|scenario=total:arms' \
+  -- .lake/build/bin/hook_trace .lake/build/bin/fake_child
+```
+
+`tests/transport/run.sh` pairs the record through `run_pair_check "hooks pre-flip CPS
+record" records/hooks-preflip-cps.trace "trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394" .lake/build/bin/hook_trace .lake/build/bin/fake_child`,
+which checks one `trace-pair|verdict=` line, zero `trace-diverge|` lines, empty stderr,
+and exact equality with the expected verdict line
+`trace-pair|verdict=match|scenario=p34-hooks-preflip-cps|base=421e4c7ef6e3c239a9bd5c4096ba37aef3767394`;
+the match definition is exit 0, that one line, zero divergence lines, every declared arm
+column equal, and empty stderr. The existing P31/P32 records
+(`run-session-cps.trace`, `finalizer-shape.trace`, `openchild-race-base-cps.trace`) and
+their pairings are unchanged.
+
+The `tests/transport/run.sh` census after the existing CPS-finalizer census is
+affirmative-controlled. Its deleted-shim detector pattern
+`hookEAsync|runHookAction|ioAct|captureError` (word-bounded `grep -E`) matches all four
+tokens in a same-detector control file (count 4/4) and scans `packages/transport-leanin`
+and `demo` (excluding `.lake`) expecting grep status 1 (zero matches); the P35
+harness-form census over the test drivers remains a separate gate. The `HookInterface`
+structural check extracts the `structure HookInterface where` block from
+`OmpRpc/Session.lean` and asserts zero matches for the CPS continuation pattern
+`IO\.Error → IO Unit` and zero old field names
+`spawnFn|writeFn|readLineFn|closeStdinFn|terminateFn`; the same detectors are
+affirmative-controlled on the synthetic old-style field line
+`spawnFn : (Except String Unit → IO Unit) → (IO.Error → IO Unit) → IO Unit`, which
+matches both, while positive checks require five `LeanIn.Task.EAsync` field lines and
+the `push : LeanIn.Task.Item → BaseIO Unit` route line. At base
+`421e4c7ef6e3c239a9bd5c4096ba37aef3767394` the shim census matched `Child.lean`
+(`ioAct`, `hookEAsync`, `runHookAction`), `demo/Repl.lean` (`ioAct`, `captureError`,
+`hookEAsync`), and `demo/SessionDemo.lean` (`captureError`, `hookEAsync`), and the
+structural detectors were red on the CPS continuation fields and old field names.
+
+Preserved behaviors cover the full hook and runner contract: spawn, write, readLine
+(cap, CRLF/EOF remainder, armed whole-read budget), closeStdin, and terminate semantics;
+`runSession`'s `.ok` `SessionDriverState` and typed `SessionError` outcomes
+(`spawnFailed`, `writeFailed`, `readFailed`, `shutdownDeadlineExpired`) with the compiled
+`finally do` terminate finalizer's rethrow precedence; the live TX9 handshake and the
+100-cycle TX10 teardown stress with unchanged scenario assertions; and the TX5–TX8,
+TX11–TX17, and SX1–SX4 scenario assertions. The outer-teardown-error fence is unchanged
+from P31/P32: a bracket settlement carrying an outer `IO.Error` is not deterministically
+injectable through the public surface, and its surfacing branch is pinned by the module
+contract in `OmpRpcTransport.LeanIn.Child`'s Close and termination section together with
+review verification rather than by an executable scenario; the outer launch-failure
+`.error ioErr` race branch remains fenced the same way. The transport adopts leanin#225
+(ordinary-completion failure sink for a bracket teardown failure) and leanin#226 (the
+`args → Task.EAsync ε R` consumer awaitable route shape) at leanin v0.22.1, the base
+revision `421e4c7ef6e3c239a9bd5c4096ba37aef3767394`.
