@@ -106,6 +106,11 @@ the end frame's full text; the divergence case rides the existing mismatch machi
 | P27 | leanin 0.20.0 pin bump | P26 |
 | P28 | Trace-harness spike (machine-form census) | P27 |
 | P29 | Machine-form cutover for transport and demos | P28 |
+| P33 | leanin 0.22.1 pin bump | P32 |
+| P34 | Machine-typed hook interface and bracket-settlement flip | P33 |
+| P35 | Transport check harness in machine form | P34 |
+| P36 | Byte-stream intake machine | P34 |
+| P37 | Shared carrier-loop executable scaffold | P34 |
 
 The 0.3.0 line is two waves. Wave one is P21 alone: the typed completion layer was the
 highest-value gap — every non-prompt command's response arrived as a raw `Frame` inside
@@ -189,6 +194,31 @@ mappings are subtle, and the keep decision is respectable if the CPS form pairs
 cleaner. What remains after both is the `makeHooks` seam itself: hooks are CPS
 `EAsync` values by interface contract, so that flip is a typing decision, recorded
 as the 0.3.3 candidate rather than smuggled into this line.
+
+The 0.3.3 line adopts leanin 0.22.0–0.22.1, where both seam asks landed: #225's
+machine-awaitable bracket settlement and #226's machine-typed callback-interface
+guidance. P33 is the pin bump — verified compatibility first: every surface this
+repository consumes exists unchanged at 0.22.1 (`spawn`/`withSpawn` gain optional
+stdio fd parameters defaulting to `none`; `PinnedConn.recvAsync`, the direct-machine
+fast path, the guarded raw-IO throw and the `serveShared` route fix are additive),
+and every package manifest is verified by materialized git HEAD against the tag
+rather than by declaration. P34 is the seam flip: `HookInterface`'s callbacks
+become machine-typed entries on the consumer awaitable route (the #226 shape —
+implementor callbacks are compiled `async def` entries, consumers await through
+the existing `HookOp`/`Awaitable` route), `terminateChild` becomes a compiled
+`async def` awaiting the spawned bracket task's settlement (#225), the per-callback
+CPS shims are deleted, and the pre-flip form is recorded with tracePair and
+replayed byte-exact against the machine form; sc-omp-rpc-lean#4 is updated at
+landing. P35 lifts the transport check harness out of the CPS/EAsync form the
+census still counts there. P36 collapses the read path's layering into one
+byte-to-event machine — line framing under the 1 MiB cap and EOF remainder, chunk
+reassembly, frame decode and engine intake over raw child-stdout bytes, pinned by
+split-boundary independence against a record of the current line-shaped behaviour.
+P37 gives the two demos (and future executables) one shared carrier-loop/executor
+scaffold instead of each hand-rolling `withCarrierLoop` setup, `captureError` and
+error printing. P35, P36 and P37 are independent after P34; the only overlap is
+P36's `Child.lean` edit beside P37's new scaffold module in the same package,
+merged at acceptance.
 
 Most of the 0.1.0 chain is deliberately serial: each core module imports the one before it
 (`Value` → `Chunk` → `Engine` → `Session`), so the import graph rather than the feature
@@ -1316,6 +1346,139 @@ no further than the values it builds arguments from.
         "the full gate green on the decided form"
       ],
       "commit": "refactor: race child delivery as a machine entry"
+    },
+    {
+      "id": "P33",
+      "title": "leanin 0.22.1 pin bump",
+      "outcome": "Every leanin package checkout in the repository materializes v0.22.1, verified by git HEAD against the tag commit rather than manifest declaration, with the full gate including the live handshake and the 100-cycle teardown stress green, both demo live runs green on the bumped pin, and the README pin line stating v0.22.1.",
+      "dependsOn": [
+        "P32"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "demo/lake-manifest.json",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "README.md",
+        "tests/transport/lake-manifest.json",
+        "tests/transport/lakefile.lean",
+        "tests/message/lake-manifest.json",
+        "tests/message/lakefile.lean",
+        "tests/session/lake-manifest.json",
+        "tests/session/lakefile.lean",
+        "tests/engine/lake-manifest.json",
+        "tests/engine/lakefile.lean",
+        "tests/chunk/lake-manifest.json",
+        "tests/chunk/lakefile.lean",
+        "tests/wire/lake-manifest.json",
+        "tests/wire/lakefile.lean",
+        "tests/spawn/lake-manifest.json",
+        "tests/spawn/lakefile.lean"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p33-leanin0221",
+      "evidence": [
+        "every package checkout's materialized .lake/packages/leanin HEAD equals the v0.22.1 tag commit, verified by git",
+        "the full gate green including the live TX9 handshake and the 100-cycle TX10 stress on the bumped pin",
+        "both demo live runs green on the bumped pin"
+      ],
+      "commit": "build: bump leanin to v0.22.1"
+    },
+    {
+      "id": "P34",
+      "title": "Machine-typed hook interface and bracket-settlement flip",
+      "outcome": "HookInterface's fields are typed on the consumer awaitable route per leanin#226's endorsed guidance with no CPS two-continuation callbacks remaining; makeHooks implements each hook as a compiled async def entry; terminateChild becomes a compiled async def awaiting the spawned bracket task's settlement (leanin#225); hookEAsync, runHookAction, ioAct and captureError are deleted from the transport and demos; the transport suite and full gate stay green, the flip is pinned by a tracePair record of the pre-flip form replayed byte-exact against the machine form, both demos live-run green, and sc-omp-rpc-lean#4 is updated at landing.",
+      "dependsOn": [
+        "P33"
+      ],
+      "ownedPaths": [
+        "OmpRpc/Session.lean",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "demo/Repl.lean",
+        "demo/SessionDemo.lean",
+        "tests/transport"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p34-hook-machines",
+      "evidence": [
+        "tracePair: a record of the pre-flip CPS hook and terminate form replays byte-exact against the machine form, arms equal, zero divergence",
+        "census zero: hookEAsync, runHookAction, ioAct and captureError absent from the transport and demos; HookInterface has no CPS continuation fields",
+        "the transport suite green (live TX9 handshake and 100-cycle TX10 stress included), the full gate green, and both demos live-run green",
+        "sc-omp-rpc-lean#4 updated at landing citing leanin#225 and leanin#226 as landed with the seam re-census"
+      ],
+      "commit": "refactor: compile the hook interface to machine entries"
+    },
+    {
+      "id": "P35",
+      "title": "Transport check harness in machine form",
+      "outcome": "TransportCheck.lean and RaceTraceDriver.lean drive the fake-child scenarios through compiled async def entries instead of CPS EAsync/hookEAsync drivers, the transport suite (TX1-TX17, SX1-SX4 and the record/replay checks) stays green with every pinned assertion unchanged in substance, and the harness census is zero.",
+      "dependsOn": [
+        "P34"
+      ],
+      "ownedPaths": [
+        "tests/transport/TransportCheck.lean",
+        "tests/transport/RaceTraceDriver.lean"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p35-harness-machines",
+      "evidence": [
+        "tests/transport/run.sh green with every scenario id passing",
+        "census zero of hookEAsync, runHookAction, ioAct and EAsync do drivers in the two files",
+        "the full gate green"
+      ],
+      "commit": "test: compile the transport harness to machine form"
+    },
+    {
+      "id": "P36",
+      "title": "Byte-stream intake machine",
+      "outcome": "Line framing under the 1 MiB cap and EOF remainder, v2 chunk reassembly, frame decode and engine intake run as one stateful machine over raw child-stdout bytes: the transport's read hook yields byte chunks, the driver's pump consumes them incrementally, and the same events and typed failures (parse recovery, chunk reassembly, cap refusal) are produced with byte-split-boundary independence pinned against a record of the current line-shaped behaviour.",
+      "dependsOn": [
+        "P34"
+      ],
+      "ownedPaths": [
+        "OmpRpc/",
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Child.lean",
+        "tests/transport",
+        "tests/session",
+        "tests/chunk",
+        "tests/engine",
+        "tests/message"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/p36-stream-machine",
+      "evidence": [
+        "split-boundary evidence: the same frame stream delivered in arbitrary byte chunk splits produces identical events and settle/teardown behaviour, pinned by a byte-exact replay",
+        "the 1 MiB line cap, EOF remainder, chunk reassembly and parse-recovery semantics pinned unchanged by the existing suites",
+        "the full gate green on the converted pipeline"
+      ],
+      "commit": "refactor: consume the child byte stream in one machine"
+    },
+    {
+      "id": "P37",
+      "title": "Shared carrier-loop executable scaffold",
+      "outcome": "One shared executable scaffold in the transport package owns the LeanIn carrier-loop and executor setup, program execution and typed-error reporting, and both demos' main functions become thin calls to it with their duplicated captureError and withCarrierLoop/runOn boilerplate deleted; the demo package builds, the repl contract check and gate stay green, and both demos live-run green.",
+      "dependsOn": [
+        "P34"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/OmpRpcTransport/LeanIn/Runner.lean",
+        "demo/Repl.lean",
+        "demo/SessionDemo.lean"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/p37-exe-scaffold",
+      "evidence": [
+        "both demo mains call the shared scaffold and no captureError or withCarrierLoop duplication remains in demo/",
+        "demo/repl_check/run.sh green and the full gate green",
+        "both demos live-run green"
+      ],
+      "commit": "refactor: share the carrier-loop executable scaffold"
     },
     {
       "id": "P9",
