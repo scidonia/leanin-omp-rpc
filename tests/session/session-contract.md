@@ -13,7 +13,7 @@ hook-action logs the entry points return. `tests/session/run.sh` builds the libr
 check executable and exits nonzero on any mismatch.
 
 This file is the check area's decision record, maintained with the check area. It
-carries nineteen record sections — the pure submission/correlation core (SS1–SS10), the
+carries twenty record sections — the pure submission/correlation core (SS1–SS10), the
 hook-driven driver (SS11–SS16), teardown with stretch-failure bookkeeping (SS17–SS22),
 abort and cancellation semantics (SS23–SS26), cross-submit settlement (SS27), the
 machine-form driver boundary (SS11–SS27), streaming delta surfacing (SS28–SS29), typed
@@ -21,8 +21,8 @@ completion refusal (SS30–SS31), typed completion accessors (SS32–SS34) with 
 ack amendment (SS35), the tier-3 envelope pass-through (SS36–SS43), session attach (SS44),
 the attach typed refusal (SS45), teardown after attach (SS46), state snapshot and restore
 (SS47) with its decode-limit amendment (SS47b), attach precondition discipline (SS48),
-prompt completion awaiting (SS49), and driver event waits (SS50–SS53).
-The scenarios SS1–SS53 and fixtures
+prompt completion awaiting (SS49), driver event waits (SS50–SS53), and tool-result
+delivery (SS54). The scenarios SS1–SS54 and fixtures
 below are the pinned contract surface; the observed red and green results against each
 base are run records, not recorded here.
 
@@ -2288,3 +2288,34 @@ absence asserted here is a detected absence, not a detector that matches nothing
 - **Historical quotes:** earlier Reachability and Base-observation quotes above remain
   byte-unchanged; this amendment records the current mechanism they predate.
 
+## Decision record — tool-result delivery (SS54)
+
+- **Reachability: `red` at base revision `29dc158cf5e15a89cab2ef708e4d849e4e0d6795`.**
+  The base engine emits nothing for a `toolResult` `message_end`, so the pump of that
+  line returns no event and the queue lacks it.
+- **Mock shape:** the existing scripted `HookInterface`/`runScript` harness; message
+  frames are typed values encoded with `encodeFrame`. No new fixture.
+- **Repository paths:** subject `OmpRpc/Engine.lean` through `OmpRpc/Session.lean`; check
+  source `tests/session/SessionCheck.lean`; runner `tests/session/run.sh`.
+- **Focused command (runs SS1–SS54 in one suite):** `nix develop "path:$PWD" -c bash tests/session/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** the delivery rule itself, including the other roles, is pinned by
+  EN29–EN31.
+
+### SS54 — A tool result reaches the host between two assistant messages
+
+- **Actor:** A session caller driving `Session.handshake`, `Session.send`, and
+  `Session.pump` over the scripted `HookInterface` substrate.
+- **Boundary:** the events each `Session.pump` returns and the queued
+  `SessionDriverState.events`.
+- **Given:** After the handshake and a `.prompt` send (id `2`), scripted lines: the prompt
+  ack; an assistant message `msg-1` (start, one `text_delta`, end); a `toolResult`
+  message `msg-2` (start, end) with structured `details`; an assistant message `msg-3`
+  (start, one `text_delta`, end); and the settled `prompt_result`.
+- **When:** `Session.pump` is called once per line.
+- **Then:** Each pump returns exactly its own line's events: the tool result's
+  `message_start` returns none and its `message_end` returns exactly
+  `[.messageDelivered (some "msg-2") (.toolResult <result>)]` with `details` intact. The
+  queued events are the negotiate completion followed by those same events in line order,
+  so the tool result appears once and no `messageMismatch` appears.
+- **Why:** A host reads a tool's structured result from the session's events, in order
+  with the assistant messages around it.

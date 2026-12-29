@@ -5105,6 +5105,88 @@ private def runSS53 : IO Nat := do
   let (assertions, st) ← runScript program script
   report "SS53" st.setupError assertions
 
+/-- Pump `count` scripted lines, collecting each pump's result in order. -/
+private def pumpCount (count : Nat) (state : SessionDriverState) :
+    ScriptM (Except SessionError (List SessionPump × SessionDriverState)) := do
+  match count with
+  | 0 => pure (.ok ([], state))
+  | remaining + 1 =>
+      match ← pumpM state with
+      | .error err => pure (.error err)
+      | .ok (out, next) =>
+          match ← pumpCount remaining next with
+          | .error err => pure (.error err)
+          | .ok (outs, final) => pure (.ok (out :: outs, final))
+
+private def runSS54 : IO Nat := do
+  let readyBytes ← readBytes "ready_v2_capability.jsonl"
+  let negotiateRespBytes ← readBytes "response_negotiate_protocol_1.jsonl"
+  let negotiateResp ← loadFrame "response_negotiate_protocol_1.jsonl"
+  let promptAck ← loadFrame "response_prompt_ack_2.jsonl"
+  let promptResult ← loadFrame "prompt_result_settled_2.jsonl"
+  let startMessage : AssistantMessage :=
+    { streamMessage "" 0 none with content := [] }
+  let partialMessage (text : String) := streamMessage text 0 none
+  let event (text : String) : AssistantMessageEvent :=
+    .textDelta 0 text (partialMessage text)
+  let endMessage (text : String) := streamMessage text 0 (some 20.0)
+  let assistantFrames (text messageId : String) : List Frame :=
+    [ .message_start (.assistant startMessage) (some messageId),
+      .message_update (.assistant (partialMessage text)) (event text) (some messageId),
+      .message_end (.assistant (endMessage text)) (some messageId) ]
+  let toolResult : ToolResultMessage :=
+    { toolCallId := "call-1"
+      toolName := "lookup"
+      content := [.text { text := "found", textSignature := none }]
+      details := some (Lean.Json.mkObj
+        [("items", .arr #[Lean.Json.mkObj [("id", .str "a")]]), ("next", .null)])
+      isError := false
+      attribution := none
+      prunedAt := none
+      useless := none
+      noop := none
+      timestamp := 30.0 }
+  let frames : List Frame :=
+    [promptAck] ++ assistantFrames "checking" "msg-1" ++
+      [ .message_start (.toolResult toolResult) (some "msg-2"),
+        .message_end (.toolResult toolResult) (some "msg-2") ] ++
+      assistantFrames "done" "msg-3" ++ [promptResult]
+  let script : List ScriptEntry :=
+    [ .spawn (.ok ()),
+      .read (.ok (lineRead readyBytes)),
+      .write (.ok ()),
+      .read (.ok (lineRead negotiateRespBytes)),
+      .write (.ok ()) ] ++
+      frames.map (fun frame => .read (.ok (lineRead (lineBytes frame))))
+  let pumpedEvents : List (List SessionEvent) :=
+    [ [.completed "2" "prompt" promptAck],
+      [],
+      [.messageDelta (some "msg-1") (event "checking")],
+      [.messageDelivered (some "msg-1") (.assistant (endMessage "checking"))],
+      [],
+      [.messageDelivered (some "msg-2") (.toolResult toolResult)],
+      [],
+      [.messageDelta (some "msg-3") (event "done")],
+      [.messageDelivered (some "msg-3") (.assistant (endMessage "done"))],
+      [.promptCompleted "2" (.result true .completed none), .settled] ]
+  let program : ScriptM (List Assertion) :=
+    withOk "handshake succeeds" (handshakeM) fun s0 =>
+      withOk "send prompt succeeds" (sendM s0 (.prompt (messageParams "look up")))
+        fun s1 =>
+        withOk "pump tool loop succeeds" (pumpCount frames.length s1)
+          fun (outs, final) =>
+          pure
+            [ checkEq "each pump emits exactly its frame's events"
+                outs (pumpedEvents.map (fun events => .line events []))
+                (fun outs => String.intercalate "; " (outs.map pumpStr)),
+              checkEq "queued events deliver the tool result once, in frame order"
+                final.events
+                (.completed "1" "negotiate_protocol" negotiateResp ::
+                  pumpedEvents.flatten)
+                eventsStr ]
+  let (assertions, st) ← runScript program script
+  report "SS54" st.setupError assertions
+
 private def run : IO UInt32 := do
   let mut failures := 0
   failures := failures + (← machineSubstrateSmoke)
@@ -5162,6 +5244,7 @@ private def run : IO UInt32 := do
   failures := failures + (← runSS51)
   failures := failures + (← runSS52)
   failures := failures + (← runSS53)
+  failures := failures + (← runSS54)
   if failures == 0 then
     IO.println "session checks: all passed"
     pure 0

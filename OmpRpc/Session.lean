@@ -293,7 +293,9 @@ inductive SessionEvent where
   | yielded
   /-- The session settled. -/
   | settled
-  /-- A streamed message was delivered. -/
+  /-- A streamed assistant message or a tool result was delivered. A tool result arrives
+  as `AgentMessage.toolResult`, with the tool's structured result in
+  `ToolResultMessage.details`. -/
   | messageDelivered (messageId : Option String) (message : AgentMessage)
   /-- A streamed message's end frame differed from its in-flight assembly beyond the
   end-only completion metadata. -/
