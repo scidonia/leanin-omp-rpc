@@ -148,8 +148,9 @@ builds the library and check executable and exits nonzero on any mismatch.
 - **Why:** The engine reduces a fragmented `message_start`/`message_update`/
   `message_end` stream to one delivered message, passes each `message_update`'s typed
   event through as a raw delta outcome, drops the in-flight assembly at `message_end`,
-  and handles orphan end and update frames without emitting spurious outcomes or
-  leaving state behind.
+  and handles orphan assistant end and update frames without emitting spurious outcomes
+  or leaving state behind. A `toolResult` end needs no assembly; the engine area's
+  EN29–EN31 pin its delivery.
 
 ### M6 — Reassembly divergence is observed, not silent
 

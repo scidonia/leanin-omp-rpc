@@ -1,0 +1,2 @@
+{"type":"message_start","message":{"role":"toolResult","toolCallId":"call-1","toolName":"lookup","content":[{"type":"text","text":"found 2 items"}],"details":{"items":[{"id":"a","span":[0,4]},{"id":"b","span":[6,9]}],"next":null},"isError":false,"timestamp":30},"messageId":"msg-2"}
+{"type":"message_end","message":{"role":"toolResult","toolCallId":"call-1","toolName":"lookup","content":[{"type":"text","text":"found 2 items"}],"details":{"items":[{"id":"a","span":[0,4]},{"id":"b","span":[6,9]}],"next":null},"isError":false,"timestamp":30},"messageId":"msg-2"}

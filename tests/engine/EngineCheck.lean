@@ -483,6 +483,114 @@ private def runE4 : IO Nat := do
     s!"assembly={assembledStr (toolStep.state.messageAssembly.assemble? none)}"
   pure failures
 
+private def withMessageId (messageId : Option String) : Frame → Frame
+  | .message_start message _ => .message_start message messageId
+  | .message_update message event _ => .message_update message event messageId
+  | .message_end message _ => .message_end message messageId
+  | frame => frame
+
+private def lookupDetails : Lean.Json :=
+  let item (id : String) (first last : Int) : Lean.Json :=
+    Lean.Json.mkObj
+      [("id", .str id), ("span", .arr #[Lean.toJson first, Lean.toJson last])]
+  Lean.Json.mkObj [("items", .arr #[item "a" 0 4, item "b" 6 9]), ("next", .null)]
+
+private def lookupResult : ToolResultMessage :=
+  { toolCallId := "call-1"
+    toolName := "lookup"
+    content := [.text { text := "found 2 items", textSignature := none }]
+    details := some lookupDetails
+    isError := false
+    attribution := none
+    prunedAt := none
+    useless := none
+    noop := none
+    timestamp := 30.0 }
+
+private def runE7 : IO Nat := do
+  let mut failures := 0
+  let assistantFrames ← loadFrames "message_stream_completed.jsonl"
+  let toolFrames ← loadFrames "tool_result_message.jsonl"
+  let completedMessage : AssistantMessage :=
+    streamMessage "hello world" 0 (some 20.0)
+  let deltas (messageId : Option String) : List EngineOutcome :=
+    (faithfulStreamEvents "hello" " world").map (.messageDelta messageId)
+
+  -- EN29: a tool result is delivered once, between the assistant messages around it.
+  let r ← stepFrames failures "EN29 tool loop" EngineState.new
+    (assistantFrames ++ toolFrames ++
+      assistantFrames.map (withMessageId (some "msg-3")))
+  failures := r.1
+  let step29 : EngineStep :=
+    { outcomes := r.2.2.1, replies := r.2.2.2, state := r.2.1 }
+  failures ← expectOutcomes failures
+    "EN29 tool result with details is delivered once between assistant messages"
+    step29
+    (deltas (some "msg-1") ++
+      [.messageDelivered (some "msg-1") (.assistant completedMessage),
+       .messageDelivered (some "msg-2") (.toolResult lookupResult)] ++
+      deltas (some "msg-3") ++
+      [.messageDelivered (some "msg-3") (.assistant completedMessage)])
+  failures ← check failures "EN29 emits no replies and leaves a fresh state"
+    (step29.replies == [] && step29.state == EngineState.new)
+    (stateStrE3 step29.state)
+
+  -- EN30: a tool result sharing the absent messageId of an open assistant stream leaves
+  -- that stream's assembly alone.
+  let open30 := (assistantFrames.take 5).map (withMessageId none)
+  let end30 := (assistantFrames.drop 5).map (withMessageId none)
+  let r ← stepFrames failures "EN30 open assistant stream" EngineState.new open30
+  failures := r.1
+  let opened30 := r.2.1
+  let r ← stepFrames failures "EN30 tool result" opened30
+    (toolFrames.map (withMessageId none))
+  failures := r.1
+  let step30 : EngineStep :=
+    { outcomes := r.2.2.1, replies := r.2.2.2, state := r.2.1 }
+  failures ← expectOutcomes failures
+    "EN30 tool result is delivered without a mismatch against the open stream"
+    step30 [.messageDelivered none (.toolResult lookupResult)]
+  failures ← check failures "EN30 tool result leaves the open assembly unchanged"
+    (step30.replies == [] && step30.state == opened30 &&
+      opened30.messageAssembly.assemble? none != none)
+    s!"assembly={assembledStr (step30.state.messageAssembly.assemble? none)}"
+  let r ← stepFrames failures "EN30 assistant end" step30.state end30
+  failures := r.1
+  failures ← expectOutcomes failures
+    "EN30 interrupted assistant message still delivers without a mismatch"
+    { outcomes := r.2.2.1, replies := r.2.2.2, state := r.2.1 }
+    [.messageDelivered none (.assistant completedMessage)]
+
+  -- EN31: only tool results are delivered without an in-flight assembly.
+  let userMessage : AgentMessage :=
+    .user
+      { content := .text "ping"
+        parentIrc := none
+        synthetic := none
+        steering := none
+        liveSteered := none
+        historyRewriteAt := none
+        attribution := none
+        providerPayload := none
+        timestamp := 0.0 }
+  let r ← stepFrames failures "EN31 user message" EngineState.new
+    [.message_start userMessage (some "msg-1"), .message_end userMessage (some "msg-1")]
+  failures := r.1
+  let step31 : EngineStep :=
+    { outcomes := r.2.2.1, replies := r.2.2.2, state := r.2.1 }
+  failures ← expectOutcomes failures "EN31 user message emits no outcome" step31 []
+  failures ← check failures "EN31 user message leaves a fresh state"
+    (step31.replies == [] && step31.state == EngineState.new)
+    (stateStrE3 step31.state)
+  let r ← stepFrames failures "EN31 tool result without a start" EngineState.new
+    (toolFrames.drop 1)
+  failures := r.1
+  failures ← expectOutcomes failures
+    "EN31 tool result without a message_start is delivered"
+    { outcomes := r.2.2.1, replies := r.2.2.2, state := r.2.1 }
+    [.messageDelivered (some "msg-2") (.toolResult lookupResult)]
+  pure failures
+
 private def rawTypeMember? (raw : Lean.Json) : Option Lean.Json :=
   match raw with
   | .obj o => o.get? "type"
@@ -1159,6 +1267,8 @@ private def run : IO UInt32 := do
   failures := failures + e4Failures
   let e6Failures ← runE6
   failures := failures + e6Failures
+  let e7Failures ← runE7
+  failures := failures + e7Failures
 
   if failures == 0 then
     IO.println "engine checks: all passed"

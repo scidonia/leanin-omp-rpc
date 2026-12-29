@@ -42,7 +42,10 @@ from the assembled assistant message beyond the end-only completion metadata omp
 only at completion (`completedAt`, excluded from both sides by
 `AssistantMessage.matchesStream`), the engine appends a `messageMismatch` observation
 naming the messageId and the unmasked assembly; the end frame stays authoritative and
-the mismatch is never a refusal. Message frames are never refused. Frames outside the
+the mismatch is never a refusal. A tool result is not streamed: its `message_end` always
+emits `messageDelivered` with the full message, including `details`, and neither compares
+with nor drops an in-flight assembly. For every other role a `message_end` without an
+in-flight assembly emits nothing. Message frames are never refused. Frames outside the
 typed tiers decode to `unknown_frame` carrying the raw frame JSON, and the engine
 observes those whose `type` member names one of the seven tier-3 protocol events
 (`model_changed`, `thinking_level_changed`, `retry_fallback_applied`,
@@ -195,8 +198,10 @@ inductive EngineOutcome where
   twin of an earlier settlement and produces no outcome. Emitted at most once per
   state. -/
   | settled
-  /-- A `message_end` frame delivered its message while an in-flight assembly existed
-  for its `messageId`. `message` is the frame's delivered message. -/
+  /-- A `message_end` frame delivered its message: either a tool result, or a message
+  whose `messageId` had an in-flight assembly. `message` is the frame's delivered
+  message; a tool result arrives as `AgentMessage.toolResult`, with the tool's structured
+  result in `ToolResultMessage.details`. -/
   | messageDelivered (messageId : Option String) (message : AgentMessage)
   /-- A `message_end` frame's delivered message differed from the in-flight assembly
   accumulated for its `messageId` beyond the end-only completion metadata omp stamps only
@@ -443,6 +448,11 @@ private def handleFrame (state : EngineState) (frame : Frame) :
             state := { state with
               messageAssembly :=
                 state.messageAssembly.apply messageId assistantMessageEvent } }
+  | .message_end (.toolResult result) messageId =>
+      -- A tool result is never streamed, so no in-flight assembly belongs to it.
+      .ok { outcomes := [.messageDelivered messageId (.toolResult result)]
+            replies := []
+            state := state }
   | .message_end message messageId =>
       match state.messageAssembly.assemble? messageId with
       | none => .ok { outcomes := [], replies := [], state := state }
@@ -501,7 +511,9 @@ unmasked assembly when the frame's message differs from that assembled assistant
 beyond the end-only completion metadata (`completedAt`, excluded from both sides), and
 drops the assembly; the end frame remains authoritative and the mismatch is an
 observation, not a refusal. A `message_update` without a prior start seeds from its event
-snapshot; a `message_end` without an in-flight assembly produces no outcome. An
+snapshot. A `message_end` carrying a tool result always emits `messageDelivered`, never
+`messageMismatch`, and leaves `messageAssembly` unchanged; for every other role a
+`message_end` without an in-flight assembly produces no outcome. An
 `unknown_frame` whose raw frame JSON has a `type` member naming one of the seven tier-3
 protocol events (`model_changed`, `thinking_level_changed`, `retry_fallback_applied`,
 `retry_fallback_succeeded`, `auto_retry_start`, `auto_retry_end`, `extension_ui_request`)

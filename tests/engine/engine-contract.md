@@ -886,3 +886,74 @@ boundary, given, when, and observable outcome.
 Affirmative control in the same run: EN21's named-kind fixture produces exactly one
 `.tier3Event` outcome through the same step path and the same assertion helper, so the
 absence asserted here is a detected absence, not a detector that matches nothing.
+
+## E7 decision record — tool-result delivery
+
+Fields shared by scenarios EN29–EN31; each scenario's own section states its actor,
+boundary, given, when, and observable outcome.
+
+- **Rule:** a `message_end` whose message is a `toolResult` is delivered whether or not
+  an assembly is in flight for its `messageId`. A tool result is never streamed as
+  deltas, so there is nothing to compare: it fires no `messageMismatch`, and it neither
+  consumes nor changes an in-flight assistant assembly.
+- **Other roles:** the rule covers `toolResult` only. An orphan assistant `message_end`
+  still emits nothing (pinned by M5). User, developer, custom and the remaining roles
+  keep their behavior too: they are the host's own input or session records rather than
+  the result of a step the host is waiting on, and delivering them would add an event to
+  every prompt for existing hosts.
+- **Reachability: `red` for EN29, EN30 and EN31's tool-result step at base revision
+  `29dc158cf5e15a89cab2ef708e4d849e4e0d6795`.** The base's `message_end` arm emits
+  nothing when `messageAssembly.assemble?` is `none`, and otherwise delivers the message
+  with a `messageMismatch` and forgets the assembly. EN31's user-message step is green at
+  the base and is the control that the rule is not wider than stated.
+- **Mock shape:** none. Every scenario drives `Engine.step` over frames decoded from
+  hand-written sanitized JSONL fixtures through the public `decodeFrame`, re-keyed to
+  another `messageId` in Lean where stated, or built from typed values.
+- **Repository paths:** subject `OmpRpc/Engine.lean`; check source
+  `tests/engine/EngineCheck.lean`; fixtures
+  `tests/engine/fixtures/tool_result_message.jsonl` (new) and
+  `tests/engine/fixtures/message_stream_completed.jsonl`; runner `tests/engine/run.sh`.
+- **Focused command (runs EN1–EN31 in one suite):** `nix develop "path:$PWD" -c tests/engine/run.sh` from the worktree root; exits nonzero on any mismatch.
+- **Scope fences:** assistant reassembly, mismatch detection and delivery keep their
+  pinned EN17–EN20 and M5–M6 behavior. Scenario ids are `EN`-prefixed.
+
+### EN29 — A tool result is delivered once between the assistant messages around it
+
+- **Actor:** A protocol client consuming an agent loop with one tool call.
+- **Boundary:** `Engine.step` on the public `OmpRpc.Engine` surface.
+- **Given:** A fresh `EngineState.new`; the six frames of `message_stream_completed.jsonl`
+  (`msg-1`); the `message_start` and `message_end` of `tool_result_message.jsonl`
+  (`msg-2`, a `toolResult` whose `details` holds a nested array, objects and a `null`);
+  and the six assistant frames again, re-keyed to `msg-3`.
+- **When:** The fourteen frames are stepped in order, threading the state.
+- **Then:** The outcomes are exactly the four `msg-1` deltas, `messageDelivered` for
+  `msg-1`, one `.messageDelivered (some "msg-2") (.toolResult <result>)` equal in every
+  field including `details`, the four `msg-3` deltas, and `messageDelivered` for `msg-3`.
+  There is no `messageMismatch` and no reply, and the final state equals
+  `EngineState.new`.
+- **Why:** A host receives a tool's structured result in the stream, in order, without
+  fetching the messages after the turn.
+
+### EN30 — A tool result leaves an open assistant stream alone
+
+- **Actor / boundary:** as EN29.
+- **Given:** The first five frames of `message_stream_completed.jsonl`, the two
+  tool-result frames, and the assistant `message_end`, all with `messageId := none`.
+- **When:** The frames are stepped in that order.
+- **Then:** The tool-result frames emit exactly
+  `[.messageDelivered none (.toolResult <result>)]` and leave the state equal to the one
+  before them, with the assistant assembly still present; the assistant `message_end`
+  then emits exactly its `messageDelivered`, with no `messageMismatch`.
+- **Why:** `messageId` is optional on the wire, so a tool result can share the key of an
+  assistant stream; it must not be compared with that stream or discard it.
+
+### EN31 — Only tool results are delivered without an in-flight assembly
+
+- **Actor / boundary:** as EN29.
+- **Given:** A user message's `message_start` and `message_end`; and, separately, the
+  tool-result `message_end` without its `message_start`.
+- **When:** Each sequence is stepped from a fresh `EngineState.new`.
+- **Then:** The user message emits nothing and leaves the state fresh; the tool result
+  emits exactly one `messageDelivered` with the full message.
+- **Why:** Delivery of a tool result depends only on its end frame, and other roles gain
+  no new event.
